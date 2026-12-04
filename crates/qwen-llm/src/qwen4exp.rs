@@ -183,6 +183,32 @@ impl Qwen4ExpConfig {
                 ));
             }
         }
+        if let Some(recurrent) =
+            gguf.get_bool_array(&metadata_key(gguf, "qwen4exp.attention.recurrent_layers"))?
+        {
+            if recurrent.len() != total_layers as usize {
+                return Err(invalid(
+                    "qwen4exp.attention.recurrent_layers",
+                    format!(
+                        "expected {total_layers} entries for every trunk and MTP layer, got {}",
+                        recurrent.len()
+                    ),
+                ));
+            }
+            for (layer, (&recurrent, &ratio)) in recurrent.iter().zip(&compress_ratios).enumerate()
+            {
+                if recurrent != (ratio == 0) {
+                    return Err(invalid(
+                        "qwen4exp.attention.recurrent_layers",
+                        format!(
+                            "layer {layer} marks {} attention but compression ratio {ratio} derives {} attention",
+                            if recurrent { "recurrent" } else { "full" },
+                            if ratio == 0 { "recurrent" } else { "full" },
+                        ),
+                    ));
+                }
+            }
+        }
         compress_ratios.truncate(layer_count as usize);
         let vocab_size = required_array_len_u32(gguf, "tokenizer.ggml.tokens")?;
         let ple_layers = optional_nonnegative_u32_array(gguf, "qwen4exp.ple.layers")?;
@@ -1277,7 +1303,7 @@ pub(crate) mod tests {
         tail: Option<u32>,
         mutate: impl FnOnce(&mut Qwen4ExpConfig),
     ) -> GgufFile {
-        metadata_fixture_with_inventory(architecture, mtp, tail, mutate, &[])
+        metadata_fixture_full(architecture, mtp, tail, mutate, &[], None)
     }
 
     pub(crate) fn metadata_fixture_with_inventory(
@@ -1286,6 +1312,26 @@ pub(crate) mod tests {
         tail: Option<u32>,
         mutate: impl FnOnce(&mut Qwen4ExpConfig),
         inventory: &[crate::tensor::TensorDesc],
+    ) -> GgufFile {
+        metadata_fixture_full(architecture, mtp, tail, mutate, inventory, None)
+    }
+
+    fn metadata_fixture_with_recurrent(
+        architecture: &str,
+        mtp: bool,
+        recurrent: &[bool],
+        mutate: impl FnOnce(&mut Qwen4ExpConfig),
+    ) -> GgufFile {
+        metadata_fixture_full(architecture, mtp, None, mutate, &[], Some(recurrent))
+    }
+
+    fn metadata_fixture_full(
+        architecture: &str,
+        mtp: bool,
+        tail: Option<u32>,
+        mutate: impl FnOnce(&mut Qwen4ExpConfig),
+        inventory: &[crate::tensor::TensorDesc],
+        recurrent: Option<&[bool]>,
     ) -> GgufFile {
         fn string(bytes: &mut Vec<u8>, value: &str) {
             bytes.extend((value.len() as u64).to_le_bytes());
@@ -1378,6 +1424,15 @@ pub(crate) mod tests {
             ("ple.head_vocab_sizes", ple.head_vocab_sizes.clone()),
         ] {
             fields.push((format!("{architecture}.{key}"), array(&values)));
+        }
+        if let Some(recurrent) = recurrent {
+            let mut bytes = 9u32.to_le_bytes().to_vec();
+            bytes.extend(7u32.to_le_bytes());
+            bytes.extend((recurrent.len() as u64).to_le_bytes());
+            for &value in recurrent {
+                bytes.push(u8::from(value));
+            }
+            fields.push((format!("{architecture}.attention.recurrent_layers"), bytes));
         }
         let mut tokens = 9u32.to_le_bytes().to_vec();
         tokens.extend(8u32.to_le_bytes());
@@ -1720,6 +1775,63 @@ pub(crate) mod tests {
             .index_score(&[1.0, 0.0, -1.0, 0.0], &[2.0, 0.0])
             .unwrap();
         assert!((score - 2.0_f32.sqrt()).abs() < 1e-6);
+    }
+
+    fn qwen4_schedule(config: &mut Qwen4ExpConfig) {
+        config.layer_count = 40;
+        config.compress_ratios = (0..config.layer_count)
+            .map(|layer| if layer % 4 == 3 { 4 } else { 0 })
+            .collect();
+    }
+
+    #[test]
+    fn recurrent_layer_bitmap_must_agree_with_the_derived_schedule() {
+        let gguf = metadata_fixture_with("qwen4exp", true, qwen4_schedule);
+        assert!(Qwen4ExpConfig::from_gguf(&gguf).is_ok());
+
+        let mut ratios: Vec<_> = Qwen4ExpConfig::flash_next_reference()
+            .compress_ratios
+            .into_iter()
+            .take(40)
+            .collect();
+        ratios.push(4);
+        assert_eq!(ratios.len(), 41);
+        let recurrent: Vec<_> = ratios.iter().map(|&ratio| ratio == 0).collect();
+        let gguf = metadata_fixture_with_recurrent("qwen4exp", true, &recurrent, qwen4_schedule);
+        let config = Qwen4ExpConfig::from_gguf(&gguf).unwrap();
+        assert_eq!(config.layer_count, 40);
+        assert_eq!(config.compress_ratios.len(), 40);
+
+        for (label, bitmap) in [
+            ("short", recurrent[..40].to_vec()),
+            ("recurrent-layer-marked-full", {
+                let mut bitmap = recurrent.clone();
+                bitmap[0] = false;
+                bitmap
+            }),
+            ("full-layer-marked-recurrent", {
+                let mut bitmap = recurrent.clone();
+                bitmap[3] = true;
+                bitmap
+            }),
+            ("mtp-layer-marked-recurrent", {
+                let mut bitmap = recurrent.clone();
+                bitmap[40] = true;
+                bitmap
+            }),
+        ] {
+            let gguf = metadata_fixture_with_recurrent("qwen4exp", true, &bitmap, qwen4_schedule);
+            assert!(
+                matches!(
+                    Qwen4ExpConfig::from_gguf(&gguf),
+                    Err(Qwen4ExpError::InvalidMetadata {
+                        key: "qwen4exp.attention.recurrent_layers",
+                        ..
+                    })
+                ),
+                "{label}"
+            );
+        }
     }
 
     #[test]

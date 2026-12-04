@@ -7,6 +7,7 @@ use objc2_metal::MTLCommandQueue;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+mod decode_batch_parity;
 mod decode_selector;
 mod member_grid;
 mod pool_publish;

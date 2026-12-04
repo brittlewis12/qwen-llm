@@ -190,8 +190,22 @@ the published preset, the difference is stated.
 
 ## 4. Phases and gates
 
-Gate bounds are frozen on a calibration corpus, committed with the harness
-that applies them, and only then used to judge native output.
+Status, 2026-12-04: G1a and G5 (native tokenizer, ordinary encode, reserved
+slots, Qwen4 stops) landed, exact on every fixture case and special slot.
+The llama.cpp oracle, the native scalar path, the chat protocol module and
+the G0 fix are in review on their branches.
+
+Gate bounds are fixed in advance, committed with the harness that applies
+them, and only then used to judge native output.
+
+What the llama.cpp comparison can and cannot show: agreement with llama.cpp
+on the same GGUF shows that native executes llama.cpp's `qwen4exp` graph
+faithfully. It cannot reveal an error both share, because both read tensors
+written by the same converter and follow its reading of the HF architecture
+(PLE hash constants and head order, HC wiring, QSA pooling and selection,
+rope sections, norm conventions, tensor transforms). Those semantics are
+checked separately against HF transformers' own `qwen4_moe` code (P0, "HF
+semantics").
 
 **P0: references.**
 - Done: UD-Q4_K_XL (hash-verified), the official tokenizer and encoder files,
@@ -212,20 +226,60 @@ that applies them, and only then used to judge native output.
   history). QSA: llama.cpp comparisons at positions 2050-2055 and 4095,
   comparing selected block sets (llama.cpp's top-k is unordered) and
   incomplete-tail membership.
-- Calibration: the engines differ by construction. llama.cpp caches raw
-  index keys before pooling while native pools F32 keys into F16; CPU K-quant
-  dots quantize activations to Q8_K; Metal kernels stage half operands. The
-  primary comparison is same-file serial llama.cpp on Metal, with llama.cpp
-  on CPU as an independent numerical reference and one capture-off run to
-  show captures do not change results. Recorded per comparison: full-vocabulary
-  KL(reference, native), worst-row and percentile logit errors, per-stream
-  relative RMS, and the reference-logit regret of native's choice. Top-1 must
-  agree wherever the reference margin exceeds twice the calibrated maximum
-  logit error. The Flash-Next precedent is equal argmax at a relative RMS of
-  0.084 (`docs/bench/2026-08-28-qwen4exp-n4099-decision-trace/README.md`).
+- HF semantics, independent of the converter: HF's PLE hash applied to the
+  forced ids, compared exactly with llama.cpp's PLE row ids (including the
+  reset at `<|endoftext|>`); a tensor-by-tensor comparison of the BF16
+  checkpoint, interpreted through HF's modeling code, with the GGUF
+  dequantized by `gguf-py` (layers 0, 1 and 3 in full, the indexer, HC, A and
+  dt, every norm, PLE convolution and projections, sampled experts and
+  rows); and an HF CPU BF16 forward pass on about 64 tokens with an EOS and
+  about 2,100 tokens past the selection frontier, compared with llama.cpp on
+  UD-Q8_K_XL. A semantic error shows as a jump at one layer or KL of 0.1 or
+  more; agreement is expected near KL 1e-3 to 1e-2.
+- Whole-tensor decode: every routed expert and the `token_embd` gather
+  checked against `gguf-py` dequantization, since per-token comparisons only
+  touch the experts a corpus happens to route to.
+- References: llama.cpp on Metal is the primary reference. llama.cpp on CPU
+  differs from it by KL up to 0.21 on 29 positions (it quantizes activations
+  to Q8_K for K-quant dot products, and already differs by 4% relative RMS
+  at layer 0), so it is used only for exact discrete records, not to set
+  bounds. Capture-on and logits-only Metal runs are bitwise identical.
+- Serial bounds, native scalar serial against llama.cpp Metal, on worst
+  values: KL(reference, native) in F64 at most 1e-5 (mean at most 1e-6),
+  logit relative RMS at most 1e-3, every captured HC stream at most 1e-3
+  relative RMS, and the same top-1 wherever the reference margin exceeds
+  max(2 x calibrated maximum logit error, 1e-2). These are about ten times
+  the 29-position pilot's worst values (KL 1.6e-8, logit relative RMS
+  8.6e-5, stream relative RMS 9e-5); the 512- and 4,200-position corpora
+  only judge, and error that grows with position is a finding, not a reason
+  to loosen.
+- Fast-path bounds, packed prefill, GPU token loop and batched decode
+  against native serial: each path declares its class before measurement
+  (bitwise, reduction order only, or precision change). A precision change
+  takes its bound from a perturbation experiment (serial with F16 rounding
+  injected at the path's staging points), gated at three times that
+  experiment's maximum.
+- QSA selection: both engines export indexer scores. With tau the 512th
+  reference score, selected block sets may differ only in blocks within
+  delta of tau, delta being four times the calibrated score error (nonzero:
+  native pools keys into F16 where llama.cpp caches raw keys); exact ties
+  break deterministically and count as near-ties. Selection injection (native
+  forced to the reference set) keeps the continuous bounds meaningful where
+  sets differ.
+- Planted bugs: before any corpus is judged, each of these must fail the gate
+  by at least ten times its bound: PLE dropped, two HC streams swapped, PLE
+  history off by one, history carried across EOS, a wrong rope section, the
+  tail block off by one, and one expert's down projection read from the
+  wrong row.
+- Frozen before judging: corpus id hashes, reference commit and flags,
+  capture points, metric definitions (KL direction, percentiles), bound
+  formulas and multipliers, the delta rule, and the planted-bug list with
+  expected outcomes.
 - Needle: extend `frontier_retrieval_v2` with frozen raw Qwen4 ids, early,
   middle and late placements, and both stops. A case qualifies only if the
-  reference recovers the right nonce.
+  reference recovers the right nonce. One 16K to 32K case also runs against
+  llama.cpp, since the 4,200-position corpus selects at most about 1,025
+  blocks and does not reach large indices or buffer growth.
 
 **P1: first correct tokens.** Raw ids and `--raw-prompt`, greedy. Chat stays
 refused.
@@ -252,6 +306,10 @@ Gate:
   PLE history fills, force several suffix tokens on a different branch, and
   compare full logits and the causal-state digest (the first restored row
   alone can be copied from the checkpoint);
+- boundaries through every path, not only serial: an `<|endoftext|>` reset,
+  a compressed block straddling a prefill chunk or a snapshot, and GDN chunk
+  state at offsets that are not chunk-aligned;
+- the HF semantics checks and the whole-tensor decode check;
 - the needle cases.
 Greedy continuation equality is reported, not gated.
 

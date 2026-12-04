@@ -378,6 +378,26 @@ pub struct Qwen4ExpTextSessionMetalWeights<'a> {
 }
 
 impl<'a> Qwen4ExpTextSessionMetalWeights<'a> {
+    /// Reject weights whose supported forward paths are narrower than the
+    /// incumbent Flash-Next dtype set.
+    pub(crate) fn require_incumbent_dtypes(
+        &self,
+        path: &str,
+    ) -> Result<(), Qwen4ExpTextSessionError> {
+        if self.zero_one.layer_zero.token_embedding.dtype == GgmlType::IQ4_NL {
+            return invalid(format!(
+                "{path} does not support IQ4_NL token embeddings; use scalar decode"
+            ));
+        }
+        for moe in [self.zero_one.layer_zero.moe, self.zero_one.layer_one_moe]
+            .into_iter()
+            .chain(self.post_ple.iter().map(|block| block.moe))
+        {
+            crate::qwen4exp_moe::validate_non_scalar_experts(moe, path)?;
+        }
+        Ok(())
+    }
+
     pub fn bind(
         weights: &'a Qwen4ExpMetalWeights,
         capacity: usize,
@@ -1730,6 +1750,8 @@ fn encode_qwen4exp_text_token_inner<'a>(
 ) -> Result<Qwen4ExpTextSessionPending<'a>, Qwen4ExpTextSessionError> {
     #[cfg(test)]
     let _child_command = crate::qwen4exp_child_profile::command(enc);
+    #[cfg(test)]
+    crate::qwen4exp_composition_trace::observe_qwen4exp_serial_replay_encoder(enc, position);
     if let Some(probe) = probe {
         validate_post_layer_hyper_probe(
             ctx,
@@ -2801,6 +2823,9 @@ fn validate_and_preflight(
     weights: &Qwen4ExpTextSessionMetalWeights<'_>,
     workspace: &Qwen4ExpTextSessionMetalWorkspace,
 ) -> Result<(), Qwen4ExpTextSessionError> {
+    if enc.causal_mode {
+        weights.require_incumbent_dtypes("causal forward")?;
+    }
     if workspace.state_poisoned {
         return invalid("workspace causal state is indeterminate; reset it before reuse");
     }
@@ -2986,7 +3011,9 @@ fn encode_step(
         }
     }
     let hyper_residual = workspace.hyper_residual.clone();
-    encode_tail_stage(ctx, enc, &hyper_residual, weights, workspace, true)?;
+    with_diagnostic_execution_range(position, 1, || {
+        encode_tail_stage(ctx, enc, &hyper_residual, weights, workspace, true)
+    })?;
     if let Some(logits) = row_logits {
         logits.encode_row(ctx, enc, position, &workspace.logits)?;
     }
@@ -3148,6 +3175,12 @@ fn encode_tail_stage(
         weights.final_read,
         &mut workspace.final_read,
         allow_hc_up_mix,
+    )?;
+    #[cfg(test)]
+    crate::qwen4exp_composition_trace::encode_qwen4exp_replay_result_norm(
+        ctx,
+        enc,
+        final_read.mixed(),
     )?;
     encode_mat_vec_dispatch(
         ctx,
@@ -5163,6 +5196,84 @@ mod migrated_text_session_coverage {
         assert_eq!(argmax(&packed_logits), argmax(&scalar_logits));
         assert_eq!(packed.committed_length(), tokens.len() + 1);
         assert_eq!(packed.qsa_committed_lengths(), vec![(3, tokens.len() + 1)]);
+    }
+
+    #[test]
+    fn cpu_staged_decode_batch_refuses_scalar_dtypes_before_either_member_starts() {
+        let Some(ctx) = context() else { return };
+        let fixture = SyntheticFixture::new(&ctx);
+        let tail = TextSessionTailFixture::new(&ctx);
+        let geometry =
+            Qwen4ExpTextSessionMetalGeometry::from_config(&fixture.config, CAPACITY).unwrap();
+        let embedding = weight_quant(
+            &ctx,
+            HIDDEN * VOCAB,
+            vec![HIDDEN as u64, VOCAB as u64],
+            GgmlType::IQ4_NL,
+            HIDDEN,
+            17,
+        );
+        let gate = |seed| {
+            weight_quant(
+                &ctx,
+                HIDDEN * FFN * EXPERTS,
+                vec![HIDDEN as u64, FFN as u64, EXPERTS as u64],
+                GgmlType::Q4_K,
+                HIDDEN,
+                seed,
+            )
+        };
+        let (routed_gate, routed_up) = (gate(41), gate(43));
+        let mut iq4 = fixture.text_weights(&tail, &geometry);
+        iq4.zero_one.layer_zero.token_embedding = &embedding;
+        let mut k_quant = fixture.text_weights(&tail, &geometry);
+        let last_moe = &mut k_quant.post_ple.last_mut().unwrap().moe;
+        last_moe.routed_gate = &routed_gate;
+        last_moe.routed_up = &routed_up;
+
+        let mut left =
+            Qwen4ExpTextSessionMetalWorkspace::new_for_tests(&ctx, geometry.clone()).unwrap();
+        let mut right = Qwen4ExpTextSessionMetalWorkspace::new_for_tests(&ctx, geometry).unwrap();
+        let inputs = MetalTensor::zeros_f32(&ctx, vec![HIDDEN as u64, 2]).unwrap();
+        let logits = MetalTensor::zeros_f32(&ctx, vec![VOCAB as u64, 2]).unwrap();
+        let projection = crate::qwen4exp_metal::decode_projection::Scratch {
+            inputs: MetalTensor::zeros_f32(&ctx, vec![HIDDEN as u64, 2]).unwrap(),
+            outputs: MetalTensor::zeros_f32(&ctx, vec![HIDDEN as u64, 2]).unwrap(),
+        };
+        for (weights, expected) in [
+            (
+                iq4,
+                "batched decode does not support IQ4_NL token embeddings",
+            ),
+            (
+                k_quant,
+                "batched decode does not support routed K-quant experts",
+            ),
+        ] {
+            let command = ctx.queue.commandBuffer().unwrap();
+            let encoder = KernelEncoder::begin(&command);
+            let mut started = false;
+            let result = decode_batch::encode(
+                &ctx,
+                &encoder,
+                &[1, 7],
+                fixture.table.table(),
+                &weights,
+                &mut [&mut left, &mut right],
+                &inputs,
+                &logits,
+                &mut started,
+                &projection,
+            );
+            encoder.end();
+            assert!(result.unwrap_err().to_string().contains(expected));
+            assert!(!started);
+            for member in [&left, &right] {
+                member.require_idle().unwrap();
+                assert_eq!(member.committed_length(), 0);
+                assert!(!member.is_poisoned());
+            }
+        }
     }
 
     #[test]

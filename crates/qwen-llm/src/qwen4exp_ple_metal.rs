@@ -1394,7 +1394,17 @@ fn encode_gate(
     workspace: &Qwen4ExpPleMetalWorkspace,
     geometry: Qwen4ExpPleMetalGeometry,
 ) -> Result<(), Qwen4ExpPleMetalError> {
-    let pipeline = ctx.pipeline("kernel_qwen4exp_ple_gate_f32")?;
+    #[cfg(test)]
+    let capture = crate::qwen4exp_composition_trace::qwen4exp_replay_ple_gate();
+    #[cfg(test)]
+    let kernel = if capture.is_some() {
+        "kernel_qwen4exp_ple_gate_capture_f32"
+    } else {
+        "kernel_qwen4exp_ple_gate_f32"
+    };
+    #[cfg(not(test))]
+    let kernel = "kernel_qwen4exp_ple_gate_f32";
+    let pipeline = ctx.pipeline(kernel)?;
     enc.set_pipeline(&pipeline);
     enc.set_bytes(
         0,
@@ -1407,6 +1417,10 @@ fn encode_gate(
     enc.set_tensor(2, &workspace.query_norm);
     enc.set_tensor(3, &workspace.value);
     enc.set_tensor(4, &workspace.gated);
+    #[cfg(test)]
+    if let Some(capture) = &capture {
+        enc.set_tensor(5, capture);
+    }
     enc.set_threadgroup_memory(0, (PLE_THREADS / SIMD_WIDTH) * size_of::<f32>());
     enc.dispatch(
         MTLSize {

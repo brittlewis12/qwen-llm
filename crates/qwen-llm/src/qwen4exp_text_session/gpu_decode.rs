@@ -183,6 +183,9 @@ pub(crate) fn generate(
     if max_tokens - 1 > workspace.geometry.capacity().saturating_sub(start) {
         return invalid("GPU generation exceeds session capacity");
     }
+    if max_tokens > 1 && workspace.causal_executor {
+        weights.require_incumbent_dtypes("causal forward")?;
+    }
     let check = ctx.queue.commandBuffer().ok_or_else(|| {
         Qwen4ExpTextSessionError::Invalid("GPU preflight command allocation failed".into())
     })?;

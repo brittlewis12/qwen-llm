@@ -237,6 +237,10 @@ impl<'run, 'head, 'ctx, 'model, 'gguf> Qwen4ExpDFlashAdapter<'run, 'head, 'ctx, 
         max_new_tokens: usize,
         extra_cpu_reserve: u64,
     ) -> Result<(), Qwen4ExpDFlashError> {
+        runner
+            .weights
+            .require_incumbent_dtypes("DFlash")
+            .map_err(Qwen4ExpRuntimeError::from)?;
         let width = request_extent(
             prompt_len,
             max_new_tokens,
@@ -312,6 +316,10 @@ impl<'run, 'head, 'ctx, 'model, 'gguf> Qwen4ExpDFlashAdapter<'run, 'head, 'ctx, 
     ) -> Result<(Self, Qwen4ExpDFlashPacket), Qwen4ExpDFlashError> {
         let started = Instant::now();
         on_checkpoint()?;
+        runner
+            .weights
+            .require_incumbent_dtypes("DFlash")
+            .map_err(Qwen4ExpRuntimeError::from)?;
         if runner.next_position() != 0 || runner.is_poisoned() {
             return Err(Qwen4ExpDFlashError::Invalid(
                 "start requires an empty healthy runner",

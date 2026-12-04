@@ -14,6 +14,7 @@ pub(crate) fn encode(
     started: &mut bool,
     projection: &crate::qwen4exp_metal::decode_projection::Scratch,
 ) -> Result<(), Qwen4ExpTextSessionError> {
+    weights.require_incumbent_dtypes("batched decode")?;
     validate_encoder(ctx, enc)?;
     let h = weights.geometry.hidden_size();
     let v = weights.geometry.vocab_size();
@@ -101,6 +102,7 @@ pub(crate) fn encode_gpu(
     projection: &crate::qwen4exp_metal::decode_projection::Scratch,
     validate: bool,
 ) -> Result<(), Qwen4ExpTextSessionError> {
+    weights.require_incumbent_dtypes("batched decode")?;
     validate_encoder(ctx, enc)?;
     let h = weights.geometry.hidden_size();
     let v = weights.geometry.vocab_size();

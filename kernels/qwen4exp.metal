@@ -224,19 +224,18 @@ struct qwen4exp_ple_gate_args {
     uint hidden_size;
 };
 
-kernel void kernel_qwen4exp_ple_gate_f32(
-        constant qwen4exp_ple_gate_args & args [[buffer(0)]],
-        device const float * key [[buffer(1)]],
-        device const float * query [[buffer(2)]],
-        device const float * value [[buffer(3)]],
-        device float * gated [[buffer(4)]],
-        threadgroup float * partial [[threadgroup(0)]],
-        uint branch [[threadgroup_position_in_grid]],
-        uint tid [[thread_position_in_threadgroup]],
-        ushort simdgroup [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]],
-        uint thread_count [[threads_per_threadgroup]]) {
-    if (branch >= args.branch_count) return;
+inline float qwen4exp_ple_apply_gate(
+        constant qwen4exp_ple_gate_args & args,
+        device const float * key,
+        device const float * query,
+        device const float * value,
+        device float * gated,
+        threadgroup float * partial,
+        uint branch,
+        uint tid,
+        ushort simdgroup,
+        ushort lane,
+        uint thread_count) {
     const ulong base = (ulong)branch * args.hidden_size;
     float dot = 0.0f;
     for (uint hidden = tid; hidden < args.hidden_size; hidden += thread_count) {
@@ -265,6 +264,42 @@ kernel void kernel_qwen4exp_ple_gate_f32(
     for (uint hidden = tid; hidden < args.hidden_size; hidden += thread_count) {
         gated[base + hidden] = value[hidden] * gate;
     }
+    return gate;
+}
+
+kernel void kernel_qwen4exp_ple_gate_f32(
+        constant qwen4exp_ple_gate_args & args [[buffer(0)]],
+        device const float * key [[buffer(1)]],
+        device const float * query [[buffer(2)]],
+        device const float * value [[buffer(3)]],
+        device float * gated [[buffer(4)]],
+        threadgroup float * partial [[threadgroup(0)]],
+        uint branch [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]],
+        ushort simdgroup [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        uint thread_count [[threads_per_threadgroup]]) {
+    if (branch >= args.branch_count) return;
+    qwen4exp_ple_apply_gate(args, key, query, value, gated, partial, branch, tid, simdgroup, lane, thread_count);
+}
+
+kernel void kernel_qwen4exp_ple_gate_capture_f32(
+        constant qwen4exp_ple_gate_args & args [[buffer(0)]],
+        device const float * key [[buffer(1)]],
+        device const float * query [[buffer(2)]],
+        device const float * value [[buffer(3)]],
+        device float * gated [[buffer(4)]],
+        device float * branch_gates [[buffer(5)]],
+        threadgroup float * partial [[threadgroup(0)]],
+        uint branch [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]],
+        ushort simdgroup [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        uint thread_count [[threads_per_threadgroup]]) {
+    if (branch >= args.branch_count) return;
+    const float gate = qwen4exp_ple_apply_gate(
+        args, key, query, value, gated, partial, branch, tid, simdgroup, lane, thread_count);
+    if (tid == 0) branch_gates[branch] = gate;
 }
 
 struct qwen4exp_ple_packed_norm_args {

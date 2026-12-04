@@ -18,8 +18,10 @@ pub(crate) enum Qwen4ExpCompositionTracePhase {
     LayerOutput,
     PleOutput,
     PleEmbedding,
+    PleGate,
     PleGatedValue,
     PleConvOut,
+    ResultNorm,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -41,7 +43,13 @@ pub(crate) struct Qwen4ExpCompositionTraceBanks {
     pub maximum_width: usize,
     pub maximum_records: usize,
     pub values: MetalTensor,
-    replay_ple_row_ids: Option<Rc<RefCell<Option<Vec<u32>>>>>,
+    replay_ple: Option<ReplayPleCapture>,
+}
+
+#[derive(Clone)]
+struct ReplayPleCapture {
+    row_ids: Rc<RefCell<Option<Vec<u32>>>>,
+    gate: MetalTensor,
 }
 
 impl Qwen4ExpCompositionTraceBanks {
@@ -65,7 +73,7 @@ impl Qwen4ExpCompositionTraceBanks {
                 ctx,
                 vec![maximum_width as u64, maximum_records as u64],
             )?,
-            replay_ple_row_ids: None,
+            replay_ple: None,
         })
     }
 
@@ -92,6 +100,36 @@ thread_local! {
     static QWEN4EXP_COMPOSITION_TRACE: std::cell::RefCell<Option<Qwen4ExpCompositionTraceBinding>> = const {
         std::cell::RefCell::new(None)
     };
+    static QWEN4EXP_SERIAL_REPLAY_ENCODER: std::cell::Cell<Option<(usize, bool)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+fn with_qwen4exp_serial_replay_encoder<R>(position: usize, forward: impl FnOnce() -> R) -> R {
+    struct EndObservation;
+    impl Drop for EndObservation {
+        fn drop(&mut self) {
+            QWEN4EXP_SERIAL_REPLAY_ENCODER.set(None);
+        }
+    }
+    assert!(QWEN4EXP_SERIAL_REPLAY_ENCODER.get().is_none());
+    QWEN4EXP_SERIAL_REPLAY_ENCODER.set(Some((position, false)));
+    let _end = EndObservation;
+    let output = forward();
+    assert_eq!(
+        QWEN4EXP_SERIAL_REPLAY_ENCODER.get(),
+        Some((position, true)),
+        "replay must reach a CPU-owned serial encoder at position {position}",
+    );
+    output
+}
+
+pub(crate) fn observe_qwen4exp_serial_replay_encoder(enc: &KernelEncoder, position: usize) {
+    if let Some(expected) = QWEN4EXP_SERIAL_REPLAY_ENCODER.get() {
+        assert_eq!(expected, (position, false), "unexpected replay forward");
+        assert!(!enc.is_concurrent() && !enc.causal_mode && !enc.gpu_owned());
+        QWEN4EXP_SERIAL_REPLAY_ENCODER.set(Some((position, true)));
+    }
 }
 
 pub(crate) fn with_qwen4exp_composition_trace<R>(
@@ -179,9 +217,15 @@ pub(crate) fn capture_qwen4exp_replay_ple_row_ids(position: u64, row_ids: &[u32]
         let binding = slot.borrow();
         if let Some(binding) = binding.as_ref()
             && binding.banks.target_position as u64 == position
-            && let Some(ids) = &binding.banks.replay_ple_row_ids
+            && let Some(replay) = &binding.banks.replay_ple
         {
-            assert!(ids.borrow_mut().replace(row_ids.to_vec()).is_none());
+            assert!(
+                replay
+                    .row_ids
+                    .borrow_mut()
+                    .replace(row_ids.to_vec())
+                    .is_none()
+            );
         }
     });
 }
@@ -193,14 +237,10 @@ pub(crate) fn encode_qwen4exp_replay_ple(
     gated: &MetalTensor,
     conv_raw: &MetalTensor,
 ) -> Result<(), MetalError> {
-    let replay = QWEN4EXP_COMPOSITION_TRACE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|binding| binding.banks.replay_ple_row_ids.is_some())
-    });
-    if replay {
+    if let Some(gate) = qwen4exp_replay_ple_gate() {
         for (phase, source) in [
             (Qwen4ExpCompositionTracePhase::PleEmbedding, embedding),
+            (Qwen4ExpCompositionTracePhase::PleGate, &gate),
             (Qwen4ExpCompositionTracePhase::PleGatedValue, gated),
             (Qwen4ExpCompositionTracePhase::PleConvOut, conv_raw),
         ] {
@@ -214,6 +254,38 @@ pub(crate) fn encode_qwen4exp_replay_ple(
         }
     }
     Ok(())
+}
+
+pub(crate) fn qwen4exp_replay_ple_gate() -> Option<MetalTensor> {
+    QWEN4EXP_COMPOSITION_TRACE.with(|slot| {
+        let binding = slot.borrow();
+        let banks = &binding.as_ref()?.banks;
+        let (start, rows) = qwen4exp_diagnostic_execution_range()?;
+        if rows != 1 || start != banks.target_position {
+            return None;
+        }
+        Some(banks.replay_ple.as_ref()?.gate.clone())
+    })
+}
+
+pub(crate) fn encode_qwen4exp_replay_result_norm(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    hidden: &MetalTensor,
+) -> Result<(), MetalError> {
+    if qwen4exp_replay_ple_gate().is_none() {
+        return Ok(());
+    }
+    encode_qwen4exp_composition_trace(
+        ctx,
+        enc,
+        Qwen4ExpCompositionTraceStage {
+            layer: u32::MAX,
+            phase: Qwen4ExpCompositionTracePhase::ResultNorm,
+        },
+        hidden,
+        hidden.n_elements() as usize,
+    )
 }
 
 fn trace_error(detail: impl Into<String>) -> MetalError {
@@ -235,12 +307,14 @@ pub(crate) fn encode_qwen4exp_composition_trace(
         let Some(binding) = binding.as_ref() else {
             return Ok(());
         };
-        if binding.banks.replay_ple_row_ids.is_some()
+        if binding.banks.replay_ple.is_some()
             && !match stage.phase {
                 Qwen4ExpCompositionTracePhase::LayerOutput => REPLAY_LAYERS.contains(&stage.layer),
                 Qwen4ExpCompositionTracePhase::PleEmbedding
+                | Qwen4ExpCompositionTracePhase::PleGate
                 | Qwen4ExpCompositionTracePhase::PleGatedValue
-                | Qwen4ExpCompositionTracePhase::PleConvOut => true,
+                | Qwen4ExpCompositionTracePhase::PleConvOut
+                | Qwen4ExpCompositionTracePhase::ResultNorm => true,
                 _ => false,
             }
         {
@@ -327,13 +401,20 @@ pub(crate) fn encode_qwen4exp_composition_trace(
 mod replay {
     use super::*;
     use crate::gguf::GgufFile;
-    use crate::qwen4exp::Qwen4ExpConfig;
-    use crate::qwen4exp_runtime::{
-        Qwen4ExpDecodeOptions, Qwen4ExpLoadedModel, Qwen4ExpSessionCapacity,
+    use crate::qwen4exp::{MixerKind, Qwen4ExpConfig};
+    use crate::qwen4exp_qsa::{
+        Qwen4ExpQsaDecisionCaptureBanks, QwenSparseAttentionMetalGeometry,
+        with_qwen4exp_qsa_decision_capture,
     };
+    use crate::qwen4exp_runtime::{
+        Qwen4ExpDecodeBatch, Qwen4ExpDecodeOptions, Qwen4ExpLoadedModel, Qwen4ExpRuntimeError,
+        Qwen4ExpSessionCapacity, Qwen4ExpTextRunner,
+    };
+    use crate::qwen4exp_text_session::Qwen4ExpCompletedLogits;
     use crate::test_fixtures::Fixture;
     use objc2_metal::MTLBuffer;
-    use std::fs::File;
+    use std::collections::BTreeSet;
+    use std::fs::{File, read_to_string};
     use std::io::{self, BufReader, BufWriter, Read, Write};
     use std::path::{Path, PathBuf};
 
@@ -342,11 +423,12 @@ mod replay {
         env: &[],
         filename: "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
     };
-    // Official default-effort user turn ending in <think>, from forced-ids-v1.
-    const FORCED_IDS: [u32; 29] = [
-        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846,
-        198, 3710, 579, 279, 8831, 303, 11751, 30, 248046, 198, 248045, 74455, 198, 248068,
-    ];
+    /// Whitespace-separated forced token IDs for the Qwen4 replay. Defaults
+    /// to tests/fixtures/forced-ids-v1.txt.
+    const QWEN4_REPLAY_IDS_ENV: &str = "QWEN_QWEN4_REPLAY_IDS";
+    /// Comma-separated zero-based capture positions. The replay writes logits
+    /// at every position. With the variable unset, it captures every step.
+    const QWEN4_REPLAY_STEPS_ENV: &str = "QWEN_QWEN4_REPLAY_STEPS";
     /// Logits file for the ignored Qwen4 forced-ID witness; its sibling ends in
     /// .captures. Defaults to a process-specific file in the system temp dir.
     const QWEN4_REPLAY_OUTPUT_ENV: &str = "QWEN_QWEN4_REPLAY_OUTPUT";
@@ -354,6 +436,7 @@ mod replay {
     const HIDDEN: usize = 2048;
     const STREAMS: usize = 4;
     const PLE_HEADS: usize = 16;
+    const REPLAY_F32_RECORDS: usize = REPLAY_LAYERS.len() + 5;
 
     #[test]
     #[ignore = "model witness: qwen4-35b-a3b-ud-q4_k_xl"]
@@ -366,9 +449,37 @@ mod replay {
         assert_eq!(config.hidden_size as usize, HIDDEN);
         assert_eq!(config.vocab_size as usize, vocab.len());
         assert_eq!(vocab.len(), 248_320);
+        let ids_path = std::env::var_os(QWEN4_REPLAY_IDS_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forced-ids-v1.txt")
+            });
+        let ids = parse_ids(&read_to_string(&ids_path)?, vocab.len())?;
+        let capture_steps = std::env::var_os(QWEN4_REPLAY_STEPS_ENV)
+            .map(|steps| parse_capture_steps(&steps.to_string_lossy(), ids.len()))
+            .transpose()?;
+        let capture_at = |position| {
+            capture_steps
+                .as_ref()
+                .is_none_or(|steps| steps.contains(&position))
+        };
 
         let ctx = MetalContext::new()?;
-        let capacity = Qwen4ExpSessionCapacity::for_forward_limit(&config, FORCED_IDS.len())?;
+        let capacity = Qwen4ExpSessionCapacity::for_forward_limit(&config, ids.len())?;
+        let qsa_layers: Vec<_> = (0..config.layer_count)
+            .filter(|&layer| config.mixer_kind(layer) == Some(MixerKind::QwenSparseAttention))
+            .collect();
+        let qsa_capacity = capacity.qsa_physical_capacity();
+        let qsa =
+            QwenSparseAttentionMetalGeometry::from_config(&config, qsa_layers[0], qsa_capacity)?;
+        let uses_selector =
+            |position: usize| (position + 1) / qsa.compression_ratio() > qsa.block_budget();
+        let mut decision = (0..ids.len())
+            .find(|&position| capture_at(position) && uses_selector(position))
+            .map(|position| {
+                Qwen4ExpQsaDecisionCaptureBanks::new(&ctx, &config, qsa_capacity, position, 1)
+            })
+            .transpose()?;
         let mut loaded = Qwen4ExpLoadedModel::load_with_decode_options(
             &ctx,
             &gguf,
@@ -383,6 +494,15 @@ mod replay {
         let mut runner = loaded.create_runner(&ctx)?;
         assert_eq!(runner.packed_prefill_capacity(), None);
         assert!(!runner.gpu_token_loop_enabled());
+        let Err(error) = Qwen4ExpDecodeBatch::new(&runner, 2) else {
+            panic!("batch constructor admitted unqualified dtypes");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("batched decode does not support IQ4_NL token embeddings"),
+            "{error}"
+        );
 
         let output = replay_output_path()?;
         let mut captures_path = output.as_os_str().to_os_string();
@@ -399,19 +519,49 @@ mod replay {
         let mut captures_file = create(&captures_path)?;
         logits_file.write_all(b"GLMREF01")?;
         logits_file.write_all(&(vocab.len() as u32).to_le_bytes())?;
-        logits_file.write_all(&(FORCED_IDS.len() as u32).to_le_bytes())?;
+        logits_file.write_all(&(ids.len() as u32).to_le_bytes())?;
         captures_file.write_all(b"GLMCAP01")?;
         eprintln!("Logits: {}", output.display());
         eprintln!("Captures: {}", captures_path.display());
 
         let mut banks =
-            Qwen4ExpCompositionTraceBanks::new(&ctx, 0, HIDDEN * STREAMS, REPLAY_LAYERS.len() + 3)?;
+            Qwen4ExpCompositionTraceBanks::new(&ctx, 0, HIDDEN * STREAMS, REPLAY_F32_RECORDS)?;
         let row_ids = Rc::new(RefCell::new(None));
-        banks.replay_ple_row_ids = Some(row_ids.clone());
-        for (position, token) in FORCED_IDS.into_iter().enumerate() {
-            banks.target_position = position;
-            let (logits, records) =
-                with_qwen4exp_composition_trace(&banks, || runner.forward_token(token));
+        banks.replay_ple = Some(ReplayPleCapture {
+            row_ids: row_ids.clone(),
+            gate: MetalTensor::zeros_f32(&ctx, vec![STREAMS as u64])?,
+        });
+        for (position, &token) in ids.iter().enumerate() {
+            let mut selected_capture = decision
+                .as_mut()
+                .filter(|_| capture_at(position) && uses_selector(position));
+            let (logits, records) = if capture_at(position) {
+                banks.target_position = position;
+                let (logits, records) = if let Some(decision) = selected_capture.as_deref_mut() {
+                    decision.start_position = position;
+                    let (result, selected) = with_qwen4exp_qsa_decision_capture(decision, || {
+                        with_qwen4exp_composition_trace(&banks, || {
+                            replay_token(&mut runner, position, token)
+                        })
+                    });
+                    let layers: BTreeSet<_> = selected.iter().map(|record| record.layer).collect();
+                    assert_eq!(layers.into_iter().collect::<Vec<_>>(), qsa_layers);
+                    assert_eq!(selected.len(), qsa_layers.len());
+                    assert!(
+                        selected
+                            .iter()
+                            .all(|r| r.start_position == position && r.query_count == 1)
+                    );
+                    result
+                } else {
+                    with_qwen4exp_composition_trace(&banks, || {
+                        replay_token(&mut runner, position, token)
+                    })
+                };
+                (logits, Some(records))
+            } else {
+                (replay_token(&mut runner, position, token), None)
+            };
             let logits = logits?;
             assert_eq!(logits.position(), position);
             assert_eq!(logits.as_slice().len(), vocab.len());
@@ -422,21 +572,29 @@ mod replay {
             logits_file.write_all(&(position as u32).to_le_bytes())?;
             logits_file.write_all(&token.to_le_bytes())?;
             logits_file.write_all(bytemuck::cast_slice(logits.as_slice()))?;
-            write_captures(&mut captures_file, position as u32, &banks, &records)?;
-
-            let ids = row_ids.borrow_mut().take().expect("missing PLE row IDs");
-            assert_eq!(ids.len(), PLE_HEADS);
-            assert!(ids.iter().all(|&id| i32::try_from(id).is_ok()));
-            write_record(
-                &mut captures_file,
-                position as u32,
-                u32::MAX,
-                "ple_row_ids",
-                GgmlType::I32,
-                [PLE_HEADS as i64, 1, 1, 1],
-                bytemuck::cast_slice(&ids),
-            )?;
-            if position + 1 == FORCED_IDS.len() {
+            if let Some(records) = records {
+                write_captures(&mut captures_file, position as u32, &banks, &records)?;
+                let rows = row_ids.borrow_mut().take().expect("missing PLE row IDs");
+                assert_eq!(rows.len(), PLE_HEADS);
+                assert!(rows.iter().all(|&id| i32::try_from(id).is_ok()));
+                write_record(
+                    &mut captures_file,
+                    position as u32,
+                    u32::MAX,
+                    "ple_rows",
+                    GgmlType::I32,
+                    [PLE_HEADS as i64, 1, 1, 1],
+                    bytemuck::cast_slice(&rows),
+                )?;
+                write_qsa_captures(
+                    &mut captures_file,
+                    position,
+                    &qsa_layers,
+                    qsa,
+                    selected_capture.as_deref(),
+                )?;
+            }
+            if position + 1 == ids.len() {
                 print_top_ten(logits.as_slice(), &vocab);
             }
         }
@@ -449,16 +607,28 @@ mod replay {
         let mut header = [0u8; 16];
         captured_logits.read_exact(&mut header)?;
         let mut row = vec![0u8; vocab.len() * size_of::<f32>()];
-        for (position, token) in FORCED_IDS.into_iter().enumerate() {
+        for (position, &token) in ids.iter().enumerate() {
             let mut step = [0u8; 8];
             captured_logits.read_exact(&mut step)?;
             captured_logits.read_exact(&mut row)?;
-            let logits = runner.forward_token(token)?;
+            let logits = replay_token(&mut runner, position, token)?;
             assert!(
                 row == bytemuck::cast_slice::<f32, u8>(logits.as_slice()),
                 "composition tracing changed logits at position {position}"
             );
-            if position == 0 {
+            if position == 0 && ids.len() > 1 {
+                runner.configure_causal_executor(true);
+                let Err(error) = runner.forward_token(ids[1]) else {
+                    panic!("causal forward admitted unqualified dtypes");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("causal forward does not support IQ4_NL token embeddings"),
+                    "{error}"
+                );
+                runner.configure_causal_executor(false);
+                assert_eq!(runner.next_position(), 1);
                 runner.configure_gpu_token_loop(true);
                 let mut sampler = crate::sampling::Sampler::new(Default::default())?;
                 let error = runner
@@ -476,11 +646,65 @@ mod replay {
                 assert_eq!(runner.next_position(), 1);
             }
         }
-        eprintln!(
-            "All {} rows matched with capture disabled",
-            FORCED_IDS.len()
-        );
+        eprintln!("All {} rows matched with capture disabled", ids.len());
         Ok(())
+    }
+
+    fn replay_token<'run>(
+        runner: &'run mut Qwen4ExpTextRunner<'_, '_, '_>,
+        position: usize,
+        token: u32,
+    ) -> Result<Qwen4ExpCompletedLogits<'run>, Qwen4ExpRuntimeError> {
+        with_qwen4exp_serial_replay_encoder(position, || runner.forward_token(token))
+    }
+
+    fn parse_ids(text: &str, vocab: usize) -> io::Result<Vec<u32>> {
+        let ids: Vec<_> = text
+            .split_ascii_whitespace()
+            .enumerate()
+            .map(|(position, id)| {
+                id.parse::<u32>()
+                    .ok()
+                    .filter(|&id| (id as usize) < vocab)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid forced token {id:?} at position {position}"),
+                        )
+                    })
+            })
+            .collect::<io::Result<_>>()?;
+        if ids.is_empty() || u32::try_from(ids.len()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid forced token count",
+            ));
+        }
+        Ok(ids)
+    }
+
+    fn parse_capture_steps(text: &str, count: usize) -> io::Result<BTreeSet<usize>> {
+        let mut steps = BTreeSet::new();
+        for step in text.split(',') {
+            let position = step
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&pos| pos < count)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("capture position {step:?} outside 0..{count}"),
+                    )
+                })?;
+            if !steps.insert(position) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate capture position {position}"),
+                ));
+            }
+        }
+        Ok(steps)
     }
 
     fn replay_output_path() -> io::Result<PathBuf> {
@@ -516,31 +740,20 @@ mod replay {
         records: &[Qwen4ExpCompositionTraceRecord],
     ) -> io::Result<()> {
         use Qwen4ExpCompositionTracePhase::*;
-        assert_eq!(records.len(), REPLAY_LAYERS.len() + 3);
+        assert_eq!(records.len(), REPLAY_F32_RECORDS);
         for &record in records {
-            let (name, layer, streams) = match record.stage.phase {
-                LayerOutput => ("l_last", record.stage.layer, STREAMS),
-                PleEmbedding => ("ple_embd", u32::MAX, 1),
-                PleGatedValue => ("ple_gated_value", 1, STREAMS),
-                PleConvOut => ("ple_conv_out", 1, STREAMS),
+            let (name, layer, width, streams) = match record.stage.phase {
+                LayerOutput => ("l_last", record.stage.layer, HIDDEN, STREAMS),
+                PleEmbedding => ("ple_embd", u32::MAX, HIDDEN, 1),
+                PleGate => ("ple_gate", 1, 1, STREAMS),
+                PleGatedValue => ("ple_gated_value", 1, HIDDEN, STREAMS),
+                PleConvOut => ("ple_conv_out", 1, HIDDEN, STREAMS),
+                ResultNorm => ("result_norm", u32::MAX, HIDDEN, 1),
                 phase => panic!("unexpected replay capture phase {phase:?}"),
             };
-            assert_eq!(record.width, HIDDEN * streams);
+            assert_eq!(record.width, width * streams);
             let tensor = banks.record_values(record);
-            // The recorded range belongs to the trace allocation and the
-            // scalar forward has already released its completed command.
-            let values = unsafe {
-                std::slice::from_raw_parts(
-                    tensor
-                        .buffer
-                        .contents()
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(tensor.offset as usize)
-                        .cast::<f32>(),
-                    record.width,
-                )
-            };
+            let values = capture_values::<f32>(&tensor, GgmlType::F32);
             assert!(
                 values.iter().all(|value| value.is_finite()),
                 "{name} at {position}"
@@ -551,11 +764,169 @@ mod replay {
                 layer,
                 name,
                 GgmlType::F32,
-                [HIDDEN as i64, streams as i64, 1, 1],
+                [width as i64, streams as i64, 1, 1],
                 bytemuck::cast_slice(values),
             )?;
         }
         Ok(())
+    }
+
+    fn capture_values<T: bytemuck::Pod>(tensor: &MetalTensor, dtype: GgmlType) -> &[T] {
+        assert_eq!(tensor.dtype, dtype);
+        assert!(matches!(dtype, GgmlType::I32 | GgmlType::F32));
+        assert_eq!(size_of::<T>(), 4);
+        // The trace owns the allocation and the scalar forward has released
+        // its completed command before serialization.
+        unsafe {
+            std::slice::from_raw_parts(
+                tensor
+                    .buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(tensor.offset as usize)
+                    .cast::<T>(),
+                tensor.n_elements() as usize,
+            )
+        }
+    }
+
+    fn oracle_qsa_extents(length: usize, ratio: usize, budget: usize) -> (usize, usize) {
+        // llama.cpp pads the KV extent in blocks of 256 and the pool count
+        // (including a sentinel) in blocks of 64 for serial Metal decoding.
+        let padded_pools = (length / ratio + 1).next_multiple_of(64);
+        (padded_pools.min(budget), length.next_multiple_of(256))
+    }
+
+    fn oracle_qsa_mask(
+        length: usize,
+        ratio: usize,
+        kv_extent: usize,
+        selected_pools: Option<&[i32]>,
+    ) -> Vec<f32> {
+        let mut mask = vec![f32::NEG_INFINITY; kv_extent];
+        if let Some(blocks) = selected_pools {
+            let visible = length / ratio;
+            for &block in blocks {
+                assert!(block >= 0 && (block as usize) < visible);
+                let start = block as usize * ratio;
+                mask[start..start + ratio].fill(0.0);
+            }
+            mask[visible * ratio..length].fill(0.0);
+        } else {
+            mask[..length].fill(0.0);
+        }
+        mask
+    }
+
+    fn write_qsa_captures(
+        file: &mut impl Write,
+        position: usize,
+        layers: &[u32],
+        geometry: QwenSparseAttentionMetalGeometry,
+        capture: Option<&Qwen4ExpQsaDecisionCaptureBanks>,
+    ) -> io::Result<()> {
+        let length = position + 1;
+        let ratio = geometry.compression_ratio();
+        let budget = geometry.block_budget();
+        let visible = length / ratio;
+        let (top_count, kv_extent) = oracle_qsa_extents(length, ratio, budget);
+        let dense_pools = (0..top_count as i32).collect::<Vec<_>>();
+        for (ordinal, &layer) in layers.iter().enumerate() {
+            let pools = if let Some(capture) = capture {
+                assert_eq!(top_count, budget);
+                assert_eq!(
+                    capture_values::<i32>(&capture.visible_blocks, GgmlType::I32)[ordinal],
+                    visible as i32
+                );
+                assert_eq!(
+                    capture_values::<i32>(&capture.selected_count, GgmlType::I32)[ordinal],
+                    budget as i32
+                );
+                assert_eq!(
+                    capture_values::<i32>(&capture.selector_status, GgmlType::I32)[ordinal],
+                    0
+                );
+                let blocks = capture_values::<i32>(&capture.selected_blocks, GgmlType::I32);
+                let blocks = &blocks[ordinal * budget..(ordinal + 1) * budget];
+                assert_eq!(blocks.iter().collect::<BTreeSet<_>>().len(), budget);
+                blocks
+            } else {
+                assert!(visible <= budget);
+                // All live pools and the tail participate in native dense
+                // attention. The oracle includes padded pool IDs to fill top-k.
+                &dense_pools
+            };
+            let mask = oracle_qsa_mask(length, ratio, kv_extent, capture.map(|_| pools));
+            for (name, dtype, width, payload) in [
+                (
+                    "indexer_top_k",
+                    GgmlType::I32,
+                    pools.len(),
+                    bytemuck::cast_slice(pools),
+                ),
+                (
+                    "indexer_sel",
+                    GgmlType::F32,
+                    mask.len(),
+                    bytemuck::cast_slice(&mask),
+                ),
+            ] {
+                write_record(
+                    file,
+                    position as u32,
+                    layer,
+                    name,
+                    dtype,
+                    [width as i64, 1, 1, 1],
+                    payload,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_inputs_and_qsa_padding_cover_capture_boundaries() {
+        assert_eq!(
+            parse_ids("0 3\n248044\t1", 248320).unwrap(),
+            [0, 3, 248044, 1]
+        );
+        assert!(parse_ids("", 248320).is_err());
+        assert!(parse_ids("1 248320", 248320).is_err());
+        assert!(parse_ids("1 -1", 248320).is_err());
+        assert_eq!(
+            parse_capture_steps("3, 0", 4)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [0, 3]
+        );
+        for invalid in ["", "4", "2,2", "-1", "0,"] {
+            assert!(parse_capture_steps(invalid, 4).is_err(), "{invalid:?}");
+        }
+        for (length, expected) in [
+            (1, (64, 256)),
+            (255, (64, 256)),
+            (256, (128, 256)),
+            (257, (128, 512)),
+            (2048, (512, 2048)),
+            (2051, (512, 2304)),
+            (2052, (512, 2304)),
+        ] {
+            assert_eq!(oracle_qsa_extents(length, 4, 512), expected);
+        }
+        let dense = oracle_qsa_mask(5, 4, 256, None);
+        assert_eq!(&dense[..6], &[0.0, 0.0, 0.0, 0.0, 0.0, f32::NEG_INFINITY]);
+        let sparse = oracle_qsa_mask(11, 4, 256, Some(&[1]));
+        assert_eq!(
+            sparse
+                .iter()
+                .enumerate()
+                .filter_map(|(cell, &value)| (value == 0.0).then_some(cell))
+                .collect::<Vec<_>>(),
+            [4, 5, 6, 7, 8, 9, 10]
+        );
     }
 
     // Match the oracle's enum values and base-name + layer representation.

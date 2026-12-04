@@ -53,6 +53,7 @@ impl Qwen4ExpDecodeBatch {
         runner: &Qwen4ExpTextRunner<'_, '_, '_>,
         maximum: usize,
     ) -> Result<Self, Qwen4ExpRuntimeError> {
+        runner.weights.require_incumbent_dtypes("batched decode")?;
         if !(1..=4).contains(&maximum)
             || !runner.ctx.tensor_ops_status().is_available()
             || runner.weights.output.dtype != GgmlType::Q6_K

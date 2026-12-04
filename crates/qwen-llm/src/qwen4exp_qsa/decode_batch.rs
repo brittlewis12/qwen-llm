@@ -3,6 +3,46 @@ pub(super) mod attention;
 pub(super) mod norms;
 pub(super) mod selection;
 use crate::qwen4exp_metal::decode_projection::Scratch;
+
+/// Exactly one of these owns each member's attention for a batched step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttentionOwner {
+    /// Encoded inside each member's step, after that member's own selection
+    /// and KV publish.
+    MemberStep,
+    /// Encoded per member after the batched selection pass has written every
+    /// member's token ids.
+    AfterBatchedSelection,
+    /// Encoded once for the whole batch.
+    Batch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Schedule {
+    norms: bool,
+    selection: bool,
+    attention: AttentionOwner,
+}
+
+/// The batched-norm, batched-selection and batched-attention predicates only
+/// choose which kernels run; they must never choose whether attention runs.
+fn schedule(batch_norms: bool, batch_selection: bool, batch_attention: bool) -> Schedule {
+    let attention = if batch_attention {
+        AttentionOwner::Batch
+    } else if batch_selection {
+        // Batched selection has not written token ids yet, so attention must
+        // wait until after that pass.
+        AttentionOwner::AfterBatchedSelection
+    } else {
+        AttentionOwner::MemberStep
+    };
+    Schedule {
+        norms: batch_norms,
+        selection: batch_selection,
+        attention,
+    }
+}
+
 pub(crate) fn encode_into<'a>(
     ctx: &MetalContext,
     enc: &KernelEncoder,
@@ -72,39 +112,38 @@ pub(crate) fn encode_into<'a>(
         scratch.project(ctx, enc, weight, inputs, &outputs)?;
     }
     let batch_norms = norms::eligible(ctx, weights.geometry, members.len());
-    if batch_norms {
+    let batch_selection = selection::eligible(ctx, weights.geometry, &controls);
+    let batch_attention = attention::eligible(weights.geometry, &members, &controls);
+    let schedule = schedule(batch_norms, batch_selection, batch_attention);
+    if schedule.norms {
         norms::encode(ctx, enc, weights, &members, &controls)?;
     }
-    let batch_attention = attention::eligible(weights.geometry, &members, &controls);
-    let batch_selection = selection::eligible(ctx, weights.geometry, &controls);
     for ((w, x), &(p, n)) in members.iter_mut().zip(inputs).zip(&controls) {
-        if batch_attention || batch_selection || batch_norms {
-            encode_step_parts(
-                ctx,
-                enc,
-                x,
-                weights,
-                w,
-                p,
-                n,
-                true,
-                false,
-                !batch_selection,
-                batch_norms,
-            )?;
-        } else {
-            encode_step_inner(ctx, enc, x, weights, w, p, n, true)?;
-        }
+        encode_step_parts(
+            ctx,
+            enc,
+            x,
+            weights,
+            w,
+            p,
+            n,
+            true,
+            schedule.attention == AttentionOwner::MemberStep,
+            !schedule.selection,
+            schedule.norms,
+        )?;
     }
-    if batch_selection {
+    if schedule.selection {
         selection::encode(ctx, enc, &members, &controls)?;
     }
-    if batch_attention {
-        attention::encode(ctx, enc, &members, &controls)?;
-    } else if batch_selection {
-        for (w, &(p, n)) in members.iter().zip(&controls) {
-            encode_attention_step(ctx, enc, w, p, n)?;
+    match schedule.attention {
+        AttentionOwner::Batch => attention::encode(ctx, enc, &members, &controls)?,
+        AttentionOwner::AfterBatchedSelection => {
+            for (w, &(p, n)) in members.iter().zip(&controls) {
+                encode_attention_step(ctx, enc, w, p, n)?;
+            }
         }
+        AttentionOwner::MemberStep => {}
     }
     let attention: Vec<_> = members.iter().map(|w| &w.attention).collect();
     let private: Vec<_> = if direct {
@@ -136,4 +175,34 @@ pub(crate) fn encode_into<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_predicate_combination_has_exactly_one_attention_owner() {
+        for batch_norms in [false, true] {
+            for batch_selection in [false, true] {
+                for batch_attention in [false, true] {
+                    let schedule = schedule(batch_norms, batch_selection, batch_attention);
+                    assert_eq!(schedule.norms, batch_norms);
+                    assert_eq!(schedule.selection, batch_selection);
+                    let expected = match (batch_selection, batch_attention) {
+                        (_, true) => AttentionOwner::Batch,
+                        (true, false) => AttentionOwner::AfterBatchedSelection,
+                        (false, false) => AttentionOwner::MemberStep,
+                    };
+                    assert_eq!(schedule.attention, expected);
+                    let owners = [
+                        (schedule.attention == AttentionOwner::MemberStep) as u8,
+                        (schedule.attention == AttentionOwner::AfterBatchedSelection) as u8,
+                        (schedule.attention == AttentionOwner::Batch) as u8,
+                    ];
+                    assert_eq!(owners.iter().sum::<u8>(), 1);
+                }
+            }
+        }
+    }
 }

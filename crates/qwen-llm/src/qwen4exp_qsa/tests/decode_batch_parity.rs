@@ -74,8 +74,9 @@ fn destination(ctx: &MetalContext, g: QwenSparseAttentionMetalGeometry) -> Metal
     MetalTensor::zeros_f32(ctx, vec![g.hidden_size() as u64]).unwrap()
 }
 
-/// Seed every causal buffer a decode step reads from. `history` rows are
-/// visible, then a prior step advances each workspace onto the tested step.
+/// Seed every causal buffer a decode step reads from. The compared step ends
+/// at sequence length `history`: seed `history - 2` rows, run the prior step at
+/// `history - 1`, then compare the step at `history`.
 /// Attention gets a nonzero sentinel so a skipped attention launch cannot hide
 /// behind a zero-initialized buffer (a reused workspace has stale contents).
 fn seed(w: &mut QwenSparseAttentionMetalWorkspace, history: usize, seed: usize) {
@@ -182,7 +183,7 @@ fn run_case(
         .enumerate()
         .map(|(member, &history)| {
             let mut w = QwenSparseAttentionMetalWorkspace::new(ctx, g).unwrap();
-            seed(&mut w, history - 1, 17 + member * 11);
+            seed(&mut w, history - 2, 17 + member * 11);
             w
         })
         .collect();
@@ -191,7 +192,7 @@ fn run_case(
         .enumerate()
         .map(|(member, &history)| {
             let mut w = QwenSparseAttentionMetalWorkspace::new(ctx, g).unwrap();
-            seed(&mut w, history - 1, 17 + member * 11);
+            seed(&mut w, history - 2, 17 + member * 11);
             w
         })
         .collect();

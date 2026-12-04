@@ -924,6 +924,14 @@ fn encode_step(
         g,
     )?;
     encode_conv_epilogue(ctx, enc, hyper_input, weights.conv, workspace, g)?;
+    #[cfg(test)]
+    crate::qwen4exp_composition_trace::encode_qwen4exp_replay_ple(
+        ctx,
+        enc,
+        &workspace.embedding,
+        &workspace.gated,
+        &workspace.conv_raw,
+    )?;
     Ok(())
 }
 

@@ -1340,6 +1340,8 @@ pub(crate) fn stage_ple_rows(
             .history
             .advanced(weights.ple_config, token_id, position)?;
     workspace.ple.stage_rows(table, &row_ids)?;
+    #[cfg(test)]
+    crate::qwen4exp_composition_trace::capture_qwen4exp_replay_ple_row_ids(position, &row_ids);
     Ok(next_history)
 }
 

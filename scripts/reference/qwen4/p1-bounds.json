@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "name": "qwen4-p1-serial-bounds-v1",
+  "authority": "docs/QWEN4-BRINGUP.md section 4 (P0/P1 serial bounds)",
+  "reference": {
+    "engine": "llama.cpp",
+    "revision": "191f9b78f177789a6c1daaac02fcf1603c0b4479",
+    "backend": "metal",
+    "model_family": "qwen4exp",
+    "quant": "UD-Q4_K_XL",
+    "context": {
+      "n_batch": 1,
+      "n_ubatch": 1,
+      "n_seq_max": 1,
+      "type_k": "f16",
+      "type_v": "f16",
+      "flash_attn": false,
+      "fused_ops": "library defaults"
+    }
+  },
+  "corpora": {
+    "v1_pilot": {
+      "token_count": 29,
+      "ids_sha256": "84714444e34fb5567115bc955d409f89681da778b908841cdb466da7b0ec63aa"
+    },
+    "v2_calibration": {
+      "token_count": 920,
+      "ids_sha256": "63ac87bc563600c08a1b186bc251c8912a082f149e8b440074e0475f71669d92",
+      "endoftext_248044_pos": 872
+    },
+    "v3_frontier": {
+      "token_count": 4309,
+      "ids_sha256": "b5dd43b696df00291ca82a9d1357a3e9c2fb8715dad93af8cb202ae0727970b0",
+      "endoftext_248044_pos": 59,
+      "filtered_steps": "0-3,8-10,59-61,2045-2060,4090-4100,4308"
+    }
+  },
+  "calibration_provenance": {
+    "pilot": "29-position forced-ids-v1 scalar native replay against llama.cpp Metal on UD-Q4_K_XL",
+    "pilot_worst_kl_f64": 1.6e-08,
+    "pilot_worst_logit_rel_rms": 8.6e-05,
+    "pilot_worst_hc_stream_rel_rms": 9.0e-05,
+    "calibrated_max_abs_logit_error": 0.000807,
+    "note": "Serial bounds are ~10x the 29-position v1 pilot worst values. The 920-position v2 and 4,309-position v3 corpora only judge; error growing with position is a finding, not a reason to loosen bounds."
+  },
+  "capture_points": {
+    "l_last_layers": [0, 1, 3, 19, 39],
+    "ple_records": [
+      "ple_rows",
+      "ple_embd",
+      "ple_gate-1",
+      "ple_gated_value-1",
+      "ple_conv_out-1"
+    ],
+    "qsa_records": ["indexer_top_k", "indexer_sel"],
+    "qsa_layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
+    "head_records": ["result_norm"]
+  },
+  "metrics": {
+    "kl_direction": "KL(reference || candidate) computed in float64",
+    "rel_rms": "||candidate - reference||_2 / ||reference||_2 computed in float64",
+    "percentiles": "numpy linear interpolation over per-row values and all-entry absolute diffs"
+  },
+  "serial_bounds": {
+    "kl_max": 1e-05,
+    "kl_mean": 1e-06,
+    "logit_rel_rms_max": 0.001,
+    "hc_stream_rel_rms_max": 0.001,
+    "top1_margin_rule": {
+      "calibrated_max_abs_logit_error": 0.000807,
+      "margin_multiplier": 2.0,
+      "margin_floor": 0.01,
+      "formula": "top-1 must agree wherever reference_margin > max(margin_multiplier * calibrated_max_abs_logit_error, margin_floor)"
+    }
+  },
+  "exact_records": {
+    "ple_rows": "exact_ordered",
+    "indexer_top_k": "exact_unordered_or_qsa_near_tie",
+    "indexer_sel": "exact_mask_or_qsa_near_tie"
+  },
+  "qsa_near_tie": {
+    "k_blocks": 512,
+    "compress_ratio": 4,
+    "delta_multiplier": 4.0,
+    "exact_ties_allowed": true,
+    "require_cand_scores_on_swap": true,
+    "score_error_source": "max_abs(cand_indexer_score - ref_indexer_score) over finite visible pools at (step, layer) positions where indexer_top_k sets agree",
+    "formula": "tau = k_blocks-th largest finite reference indexer_score at (step, layer); delta = delta_multiplier * calibrated_score_error; a swapped block is allowed iff both dropped and added blocks' reference scores lie within delta of tau (exact ties count as near-ties); incomplete-tail cell membership in indexer_sel must be exact"
+  },
+  "planted_bugs": {
+    "min_failure_ratio": 10.0,
+    "cases": [
+      {
+        "name": "ple_dropped",
+        "description": "PLE output omitted from layer 1 residual",
+        "expected_outcome": "FAIL"
+      },
+      {
+        "name": "hc_streams_swapped",
+        "description": "Two hyper-connection residual streams swapped",
+        "expected_outcome": "FAIL"
+      },
+      {
+        "name": "ple_history_off_by_one",
+        "description": "PLE n-gram history shifted by one position",
+        "expected_outcome": "FAIL"
+      },
+      {
+        "name": "history_carried_across_eos",
+        "description": "PLE n-gram history not reset across <|endoftext|> (248044)",
+        "expected_outcome": "FAIL"
+      },
+      {
+        "name": "wrong_rope_section",
+        "description": "M-RoPE / IMRoPE dimension section misconfigured",
+        "expected_outcome": "FAIL"
+      },
+      {
+        "name": "tail_block_off_by_one",
+        "description": "QSA incomplete-tail block membership off by one cell",
+        "expected_outcome": "FAIL"
+      },
+      {
+        "name": "expert_down_wrong_row",
+        "description": "One routed expert down projection read from the wrong row",
+        "expected_outcome": "FAIL"
+      }
+    ]
+  }
+}

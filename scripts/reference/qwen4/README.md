@@ -74,4 +74,8 @@ Compare two capture sets (or two logits-only runs with `--logits-only`) using:
 
 ```sh
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
+uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \
+  --gate scripts/reference/qwen4/p1-bounds.json \
+  --ref-scores REF_SCORES.captures --cand-scores CAND_SCORES.captures
+uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json
 ```

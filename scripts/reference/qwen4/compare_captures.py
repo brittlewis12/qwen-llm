@@ -24,7 +24,9 @@ GLMCAP01 (named graph tensor captures) formats:
 Usage:
   uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
   uv run scripts/reference/qwen4/compare_captures.py --logits-only REF.bin CAND.bin
-  uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin --json out.json
+  uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin --gate scripts/reference/qwen4/p1-bounds.json
+  uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin --gate BOUNDS.json \
+      --ref-scores REF_SCORES.captures --cand-scores CAND_SCORES.captures --json out.json
 """
 
 from __future__ import annotations
@@ -638,6 +640,577 @@ def compare_capture_files(
     }
 
 
+def _make_criterion(
+    name: str,
+    passed: bool,
+    value: float | int,
+    bound: float | int,
+    worst_offender: dict[str, Any],
+    detail: str = "",
+    exact_violation: bool = False,
+) -> dict[str, Any]:
+    if exact_violation:
+        ratio: float | None = None
+    elif bound == 0:
+        ratio = 0.0 if value == 0 else None
+        if value != 0:
+            exact_violation = True
+    else:
+        ratio = float(value) / float(bound)
+    return {
+        "name": name,
+        "status": "PASS" if passed else "FAIL",
+        "passed": passed,
+        "value": value,
+        "bound": bound,
+        "ratio": ratio,
+        "exact_violation": exact_violation,
+        "worst_offender": worst_offender,
+        "detail": detail,
+    }
+
+
+def _evaluate_qsa_gate(
+    ref_records: dict[tuple[int, int, int, str], CaptureRecord],
+    cand_records: dict[tuple[int, int, int, str], CaptureRecord],
+    ref_score_records: dict[tuple[int, int, int, str], CaptureRecord],
+    cand_score_records: dict[tuple[int, int, int, str], CaptureRecord],
+    qsa_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    k_blocks = int(qsa_cfg["k_blocks"])
+    compress_ratio = int(qsa_cfg.get("compress_ratio", 4))
+    delta_mult = float(qsa_cfg["delta_multiplier"])
+    exact_ties_allowed = bool(qsa_cfg.get("exact_ties_allowed", True))
+
+    topk_keys = sorted(k for k in ref_records if k[3] == "indexer_top_k")
+    sel_keys = sorted(k for k in ref_records if k[3] == "indexer_sel")
+    if not topk_keys and not sel_keys:
+        return _make_criterion(
+            "qsa_selection",
+            passed=False,
+            value=1,
+            bound=0,
+            worst_offender={"record": "indexer_top_k/indexer_sel"},
+            detail="missing required QSA selection records",
+            exact_violation=True,
+        )
+
+    agreeing_positions: list[tuple[int, int, int]] = []
+    swapped_positions: list[tuple[int, int, int, set[int], set[int]]] = []
+    tail_failures: list[dict[str, Any]] = []
+
+    topk_by_pos: dict[tuple[int, int, int], tuple[set[int], set[int]]] = {}
+    for key in topk_keys:
+        step, layer, occ, _ = key
+        r_set = {int(x) for x in ref_records[key].data.tolist()}
+        c_set = {int(x) for x in cand_records[key].data.tolist()}
+        missing = r_set - c_set
+        extra = c_set - r_set
+        topk_by_pos[(step, layer, occ)] = (missing, extra)
+        if not missing and not extra:
+            agreeing_positions.append((step, layer, occ))
+        else:
+            swapped_positions.append((step, layer, occ, missing, extra))
+
+    # Always verify indexer_sel consistency (catches tail-block off-by-one unconditionally).
+    for key in sel_keys:
+        step, layer, occ, _ = key
+        r_rec = ref_records[key]
+        c_rec = cand_records[key]
+        if r_rec.ggml_type in (0, 1):
+            r_cells = {int(i) for i in np.flatnonzero(r_rec.data == 0.0).tolist()}
+            c_cells = {int(i) for i in np.flatnonzero(c_rec.data == 0.0).tolist()}
+        else:
+            r_cells = {int(x) for x in r_rec.data.tolist()}
+            c_cells = {int(x) for x in c_rec.data.tolist()}
+        actual_drop = r_cells - c_cells
+        actual_add = c_cells - r_cells
+        if (step, layer, occ) in topk_by_pos:
+            missing, extra = topk_by_pos[(step, layer, occ)]
+            exp_drop = {compress_ratio * b + r for b in missing for r in range(compress_ratio)}
+            exp_add = {compress_ratio * b + r for b in extra for r in range(compress_ratio)}
+            if actual_drop != exp_drop or actual_add != exp_add:
+                unexpected = sorted((actual_drop ^ exp_drop) | (actual_add ^ exp_add))
+                tail_failures.append(
+                    {
+                        "step": step,
+                        "layer": layer,
+                        "record": f"indexer_sel-{layer}",
+                        "unexpected_cells": unexpected[:8],
+                        "unexpected_count": len(unexpected),
+                    }
+                )
+        elif actual_drop or actual_add:
+            unexpected = sorted(actual_drop | actual_add)
+            tail_failures.append(
+                {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_sel-{layer}",
+                    "unexpected_cells": unexpected[:8],
+                    "unexpected_count": len(unexpected),
+                }
+            )
+
+    if tail_failures:
+        worst = max(tail_failures, key=lambda x: x["unexpected_count"])
+        return _make_criterion(
+            "qsa_selection",
+            passed=False,
+            value=len(tail_failures),
+            bound=0,
+            worst_offender=worst,
+            detail=(
+                f"indexer_sel tail/mask mismatch unexplained by indexer_top_k "
+                f"({len(tail_failures)} record(s); worst step={worst['step']} layer={worst['layer']} "
+                f"cells={worst['unexpected_cells']})"
+            ),
+            exact_violation=True,
+        )
+
+    if not swapped_positions:
+        return _make_criterion(
+            "qsa_selection",
+            passed=True,
+            value=0.0,
+            bound=0.0,
+            worst_offender={"record": "indexer_top_k/indexer_sel"},
+            detail=f"exact match on all {len(topk_keys)} indexer_top_k and {len(sel_keys)} indexer_sel records",
+        )
+
+    # Swaps occurred: must have both reference and candidate indexer_score captures.
+    if not ref_score_records or not cand_score_records:
+        step, layer, _, missing, extra = swapped_positions[0]
+        return _make_criterion(
+            "qsa_selection",
+            passed=False,
+            value=len(swapped_positions),
+            bound=0,
+            worst_offender={
+                "step": step,
+                "layer": layer,
+                "record": f"indexer_top_k-{layer}",
+                "missing_count": len(missing),
+                "extra_count": len(extra),
+            },
+            detail=(
+                f"{len(swapped_positions)} QSA top-k swap(s) occurred without both --ref-scores "
+                f"and --cand-scores; refusing to guess"
+            ),
+            exact_violation=True,
+        )
+
+    # Calibrate score error strictly from positions where indexer_top_k sets agree.
+    cal_errors: list[float] = []
+    for step, layer, occ in agreeing_positions:
+        skey = (step, layer, occ, "indexer_score")
+        if skey not in ref_score_records or skey not in cand_score_records:
+            continue
+        r_sc = ref_score_records[skey].data.astype(np.float64)
+        c_sc = cand_score_records[skey].data.astype(np.float64)
+        if r_sc.shape != c_sc.shape:
+            return _make_criterion(
+                "qsa_selection",
+                passed=False,
+                value=1,
+                bound=0,
+                worst_offender={"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
+                detail=f"indexer_score shape mismatch at step={step} layer={layer}: {r_sc.shape} vs {c_sc.shape}",
+                exact_violation=True,
+            )
+        r_fin = np.isfinite(r_sc)
+        c_fin = np.isfinite(c_sc)
+        if not np.array_equal(r_fin, c_fin):
+            return _make_criterion(
+                "qsa_selection",
+                passed=False,
+                value=1,
+                bound=0,
+                worst_offender={"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
+                detail=f"indexer_score visibility mask mismatch at step={step} layer={layer}",
+                exact_violation=True,
+            )
+        if np.any(r_fin):
+            cal_errors.append(float(np.max(np.abs(c_sc[r_fin] - r_sc[r_fin]))))
+
+    if not cal_errors:
+        step, layer, _, _, _ = swapped_positions[0]
+        return _make_criterion(
+            "qsa_selection",
+            passed=False,
+            value=len(swapped_positions),
+            bound=0,
+            worst_offender={"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
+            detail="cannot calibrate QSA score error: no agreeing (step, layer) positions present in both score captures",
+            exact_violation=True,
+        )
+
+    calibrated_score_err = max(cal_errors)
+    delta = delta_mult * calibrated_score_err
+
+    worst_violation: dict[str, Any] | None = None
+    worst_dist = -1.0
+    worst_any: dict[str, Any] = {}
+    hard_violation = False
+
+    for step, layer, occ, missing, extra in swapped_positions:
+        skey = (step, layer, occ, "indexer_score")
+        if skey not in ref_score_records:
+            return _make_criterion(
+                "qsa_selection",
+                passed=False,
+                value=1,
+                bound=0,
+                worst_offender={"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
+                detail=f"missing reference indexer_score for swapped step={step} layer={layer}",
+                exact_violation=True,
+            )
+        scores = ref_score_records[skey].data.astype(np.float64)
+        vis_mask = np.isfinite(scores)
+        vis_scores = scores[vis_mask]
+        if vis_scores.size <= k_blocks:
+            return _make_criterion(
+                "qsa_selection",
+                passed=False,
+                value=len(missing),
+                bound=0,
+                worst_offender={"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
+                detail=f"swap at step={step} layer={layer} with only {vis_scores.size} <= {k_blocks} visible pools",
+                exact_violation=True,
+            )
+        tau = float(np.sort(vis_scores)[-k_blocks])
+        for role, blocks in (("dropped", missing), ("added", extra)):
+            for b in sorted(blocks):
+                if b < 0 or b >= scores.size or not math.isfinite(float(scores[b])):
+                    return _make_criterion(
+                        "qsa_selection",
+                        passed=False,
+                        value=1,
+                        bound=0,
+                        worst_offender={
+                            "step": step,
+                            "layer": layer,
+                            "record": f"indexer_top_k-{layer}",
+                            "block": b,
+                        },
+                        detail=f"{role} block {b} at step={step} layer={layer} is not a finite visible pool",
+                        exact_violation=True,
+                    )
+                sc_b = float(scores[b])
+                dist = abs(sc_b - tau)
+                near_tie = (dist == 0.0 and exact_ties_allowed) or (dist <= delta)
+                info = {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_top_k-{layer}",
+                    "block": b,
+                    "role": role,
+                    "ref_score": sc_b,
+                    "tau": tau,
+                    "dist_to_tau": dist,
+                    "delta": delta,
+                    "calibrated_score_error": calibrated_score_err,
+                }
+                if dist > worst_dist:
+                    worst_dist = dist
+                    worst_any = info
+                if not near_tie:
+                    if worst_violation is None or dist > worst_violation["dist_to_tau"]:
+                        worst_violation = info
+                    if delta == 0.0:
+                        hard_violation = True
+
+    if worst_violation is not None:
+        return _make_criterion(
+            "qsa_selection",
+            passed=False,
+            value=worst_violation["dist_to_tau"],
+            bound=delta,
+            worst_offender=worst_violation,
+            detail=(
+                f"swap outside near-tie band (delta={_fmt_float(delta)} = {delta_mult}x "
+                f"cal_err={_fmt_float(calibrated_score_err)} from {len(cal_errors)} agreeing pairs): "
+                f"step={worst_violation['step']} layer={worst_violation['layer']} "
+                f"{worst_violation['role']} block={worst_violation['block']} "
+                f"|score-tau|={_fmt_float(worst_violation['dist_to_tau'])}"
+            ),
+            exact_violation=hard_violation,
+        )
+
+    return _make_criterion(
+        "qsa_selection",
+        passed=True,
+        value=max(0.0, worst_dist),
+        bound=delta,
+        worst_offender=worst_any,
+        detail=(
+            f"all {len(swapped_positions)} swapped layer-step(s) within near-tie band "
+            f"(delta={_fmt_float(delta)}, cal_err={_fmt_float(calibrated_score_err)} "
+            f"from {len(cal_errors)} agreeing pairs)"
+        ),
+    )
+
+
+def evaluate_gate(
+    report: dict[str, Any],
+    bounds: dict[str, Any],
+    ref_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    cand_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    ref_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    cand_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+) -> dict[str, Any]:
+    sb = bounds["serial_bounds"]
+    lg = report["logits"]
+    criteria: list[dict[str, Any]] = []
+
+    # 1. KL(ref, cand) worst
+    kl_max = float(lg["kl"]["max"])
+    kl_max_bound = float(sb["kl_max"])
+    criteria.append(
+        _make_criterion(
+            "kl_max",
+            passed=kl_max <= kl_max_bound,
+            value=kl_max,
+            bound=kl_max_bound,
+            worst_offender={"step": lg["kl"]["worst_step"], "layer": -1, "record": "logits"},
+        )
+    )
+
+    # 2. KL(ref, cand) mean
+    kl_mean = float(lg["kl"]["mean"])
+    kl_mean_bound = float(sb["kl_mean"])
+    criteria.append(
+        _make_criterion(
+            "kl_mean",
+            passed=kl_mean <= kl_mean_bound,
+            value=kl_mean,
+            bound=kl_mean_bound,
+            worst_offender={"step": None, "layer": -1, "record": f"logits({lg['count']} pos)"},
+        )
+    )
+
+    # 3. Logit relative RMS worst
+    logit_rms = float(lg["rel_rms"]["max"])
+    logit_rms_bound = float(sb["logit_rel_rms_max"])
+    criteria.append(
+        _make_criterion(
+            "logit_rel_rms_max",
+            passed=logit_rms <= logit_rms_bound,
+            value=logit_rms,
+            bound=logit_rms_bound,
+            worst_offender={"step": lg["rel_rms"]["worst_step"], "layer": -1, "record": "logits"},
+        )
+    )
+
+    # 4. Top-1 agreement above margin threshold
+    t1_rule = sb["top1_margin_rule"]
+    margin_thresh = max(
+        float(t1_rule["margin_multiplier"]) * float(t1_rule["calibrated_max_abs_logit_error"]),
+        float(t1_rule["margin_floor"]),
+    )
+    disagreements = lg["top1"]["disagreements"]
+    violations = [d for d in disagreements if float(d["ref_margin"]) > margin_thresh]
+    if violations:
+        worst_d = max(violations, key=lambda d: float(d["ref_margin"]))
+        criteria.append(
+            _make_criterion(
+                "top1_margin_agreement",
+                passed=False,
+                value=float(worst_d["ref_margin"]),
+                bound=margin_thresh,
+                worst_offender={
+                    "step": worst_d["step"],
+                    "layer": -1,
+                    "record": "logits",
+                    "ref_top1": worst_d["ref_top1"],
+                    "cand_top1": worst_d["cand_top1"],
+                    "regret": worst_d["regret"],
+                },
+                detail=f"{len(violations)} disagreement(s) with ref_margin > {_fmt_float(margin_thresh)}",
+            )
+        )
+    else:
+        max_dis_margin = max((float(d["ref_margin"]) for d in disagreements), default=0.0)
+        worst_step = (
+            max(disagreements, key=lambda d: float(d["ref_margin"]))["step"]
+            if disagreements
+            else None
+        )
+        criteria.append(
+            _make_criterion(
+                "top1_margin_agreement",
+                passed=True,
+                value=max_dis_margin,
+                bound=margin_thresh,
+                worst_offender={"step": worst_step, "layer": -1, "record": "logits"},
+                detail=f"agree {lg['top1']['agree']}/{lg['top1']['total']}; 0 violations above margin {_fmt_float(margin_thresh)}",
+            )
+        )
+
+    # Capture-level criteria (only skipped when --logits-only was explicitly requested)
+    caps = report.get("captures")
+    if caps is not None:
+        # 5. Every captured HC stream rel RMS worst
+        hc_bound = float(sb["hc_stream_rel_rms_max"])
+        worst_hc: dict[str, Any] | None = None
+        for rec in caps["per_record"]:
+            if rec["name"] == "l_last" and "hc_streams" in rec:
+                for st in rec["hc_streams"]:
+                    if worst_hc is None or st["rel_rms"] > worst_hc["rel_rms"]:
+                        worst_hc = {
+                            "step": rec["step"],
+                            "layer": rec["layer"],
+                            "stream": st["stream"],
+                            "record": f"l_last-{rec['layer']}.s{st['stream']}",
+                            "rel_rms": float(st["rel_rms"]),
+                            "max_abs": float(st["max_abs"]),
+                        }
+        if worst_hc is None:
+            criteria.append(
+                _make_criterion(
+                    "hc_stream_rel_rms_max",
+                    passed=False,
+                    value=1,
+                    bound=0,
+                    worst_offender={"record": "l_last"},
+                    detail="missing required l_last HC stream records",
+                    exact_violation=True,
+                )
+            )
+        else:
+            criteria.append(
+                _make_criterion(
+                    "hc_stream_rel_rms_max",
+                    passed=worst_hc["rel_rms"] <= hc_bound,
+                    value=worst_hc["rel_rms"],
+                    bound=hc_bound,
+                    worst_offender=worst_hc,
+                )
+            )
+
+        # 6. ple_rows exact
+        ple_recs = [r for r in caps["per_record"] if r["name"] == "ple_rows"]
+        if not ple_recs:
+            criteria.append(
+                _make_criterion(
+                    "ple_rows_exact",
+                    passed=False,
+                    value=1,
+                    bound=0,
+                    worst_offender={"record": "ple_rows"},
+                    detail="missing required ple_rows records",
+                    exact_violation=True,
+                )
+            )
+        else:
+            ple_bad = [r for r in ple_recs if not r["exact_match"]]
+            if ple_bad:
+                worst_p = max(ple_bad, key=lambda r: r["mismatches"])
+                criteria.append(
+                    _make_criterion(
+                        "ple_rows_exact",
+                        passed=False,
+                        value=len(ple_bad),
+                        bound=0,
+                        worst_offender={
+                            "step": worst_p["step"],
+                            "layer": -1,
+                            "record": "ple_rows",
+                            "mismatches": worst_p["mismatches"],
+                            "first_mismatch": worst_p["first_mismatch"],
+                        },
+                        detail=f"{len(ple_bad)}/{len(ple_recs)} step(s) mismatched",
+                        exact_violation=True,
+                    )
+                )
+            else:
+                criteria.append(
+                    _make_criterion(
+                        "ple_rows_exact",
+                        passed=True,
+                        value=0,
+                        bound=0,
+                        worst_offender={"step": None, "layer": -1, "record": "ple_rows"},
+                        detail=f"exact {len(ple_recs)}/{len(ple_recs)} steps",
+                    )
+                )
+
+        # 7. QSA selection (exact or near-tie rule)
+        criteria.append(
+            _evaluate_qsa_gate(
+                ref_records or {},
+                cand_records or {},
+                ref_score_records or {},
+                cand_score_records or {},
+                bounds["qsa_near_tie"],
+            )
+        )
+
+    overall_passed = all(c["passed"] for c in criteria)
+    return {
+        "bounds_name": bounds.get("name", "unknown"),
+        "schema_version": bounds.get("schema_version"),
+        "logits_only": caps is None,
+        "status": "PASS" if overall_passed else "FAIL",
+        "passed": overall_passed,
+        "criteria": criteria,
+    }
+
+
+def run_comparison(
+    ref_logits: Path,
+    cand_logits: Path,
+    *,
+    ref_captures: Path | None = None,
+    cand_captures: Path | None = None,
+    ref_scores: Path | None = None,
+    cand_scores: Path | None = None,
+    logits_only: bool = False,
+    bounds: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run full comparison (and optional gate evaluation). Raises ComparisonError on structural failures."""
+    report: dict[str, Any] = {
+        "ref_logits": str(ref_logits),
+        "cand_logits": str(cand_logits),
+        "logits": compare_logits(ref_logits, cand_logits),
+        "captures": None,
+    }
+    ref_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None
+    cand_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None
+    ref_score_recs: dict[tuple[int, int, int, str], CaptureRecord] = {}
+    cand_score_recs: dict[tuple[int, int, int, str], CaptureRecord] = {}
+
+    if not logits_only:
+        ref_cap_path = ref_captures or Path(f"{ref_logits}.captures")
+        cand_cap_path = cand_captures or Path(f"{cand_logits}.captures")
+        report["ref_captures"] = str(ref_cap_path)
+        report["cand_captures"] = str(cand_cap_path)
+        ref_recs = read_captures(ref_cap_path)
+        cand_recs = read_captures(cand_cap_path)
+        if ref_scores is not None:
+            ref_score_recs = read_captures(ref_scores)
+        else:
+            ref_score_recs = {k: v for k, v in ref_recs.items() if v.name == "indexer_score"}
+        if cand_scores is not None:
+            cand_score_recs = read_captures(cand_scores)
+        else:
+            cand_score_recs = {k: v for k, v in cand_recs.items() if v.name == "indexer_score"}
+        report["captures"] = compare_capture_files(
+            ref_cap_path, cand_cap_path, ref_scores_path=ref_scores
+        )
+
+    if bounds is not None:
+        report["gate"] = evaluate_gate(
+            report,
+            bounds,
+            ref_records=ref_recs,
+            cand_records=cand_recs,
+            ref_score_records=ref_score_recs,
+            cand_score_records=cand_score_recs,
+        )
+    return report
+
+
 def _fmt_float(val: float) -> str:
     if math.isnan(val) or math.isinf(val):
         return str(val)
@@ -773,6 +1346,37 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
                     f"-{sd['missing_count']} / +{sd['extra_count']} | {cutoff_str} | {gap_str} |"
                 )
 
+    gate = report.get("gate")
+    if gate is not None:
+        lines.append("")
+        mode_note = " (logits-only)" if gate.get("logits_only") else ""
+        lines.append(f"## Gate verdict: **{gate['status']}** (`{gate['bounds_name']}`{mode_note})")
+        lines.append("")
+        lines.append("| Criterion | Status | Value | Bound | Ratio | Worst offender |")
+        lines.append("|---|---|---:|---:|---:|---|")
+        for c in gate["criteria"]:
+            val_str = _fmt_float(float(c["value"])) if isinstance(c["value"], float) else str(c["value"])
+            bnd_str = _fmt_float(float(c["bound"])) if isinstance(c["bound"], float) else str(c["bound"])
+            if c["exact_violation"]:
+                ratio_str = "inf"
+            elif c["ratio"] is None:
+                ratio_str = "n/a"
+            else:
+                ratio_str = f"{c['ratio']:.3g}x"
+            wo = c.get("worst_offender") or {}
+            wo_parts = []
+            if wo.get("record"):
+                wo_parts.append(str(wo["record"]))
+            if wo.get("step") is not None:
+                wo_parts.append(f"step={wo['step']}")
+            if wo.get("layer") is not None and wo.get("layer") != -1:
+                wo_parts.append(f"layer={wo['layer']}")
+            if c.get("detail"):
+                wo_parts.append(c["detail"])
+            lines.append(
+                f"| `{c['name']}` | **{c['status']}** | {val_str} | {bnd_str} | {ratio_str} | {'; '.join(wo_parts)} |"
+            )
+
     return "\n".join(lines)
 
 
@@ -788,6 +1392,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional reference GLMCAP01 file containing indexer_score records for selection disagreement context",
     )
+    parser.add_argument(
+        "--cand-scores",
+        type=Path,
+        default=None,
+        help="Optional candidate GLMCAP01 file containing indexer_score records (required by --gate on QSA swaps)",
+    )
+    parser.add_argument("--gate", type=Path, default=None, help="Apply frozen bounds JSON and exit nonzero on FAIL")
     parser.add_argument("--logits-only", action="store_true", help="Compare logits only (skip .captures)")
     parser.add_argument("--per-position", action="store_true", help="Include per-position logit table")
     parser.add_argument("--json", type=Path, default=None, help="Write full JSON report to PATH")
@@ -798,20 +1409,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    bounds_doc: dict[str, Any] | None = None
+    if args.gate is not None:
+        if not args.gate.is_file():
+            print(f"compare_captures: ERROR: missing bounds file: {args.gate}", file=sys.stderr)
+            return 2
+        bounds_doc = json.loads(args.gate.read_text(encoding="utf-8"))
+
     try:
-        report: dict[str, Any] = {
-            "ref_logits": str(args.ref_logits),
-            "cand_logits": str(args.cand_logits),
-            "logits": compare_logits(args.ref_logits, args.cand_logits),
-            "captures": None,
-        }
-        if not args.logits_only:
-            ref_cap = args.ref_captures or Path(f"{args.ref_logits}.captures")
-            cand_cap = args.cand_captures or Path(f"{args.cand_logits}.captures")
-            report["ref_captures"] = str(ref_cap)
-            report["cand_captures"] = str(cand_cap)
-            report["captures"] = compare_capture_files(ref_cap, cand_cap, ref_scores_path=args.ref_scores)
+        report = run_comparison(
+            args.ref_logits,
+            args.cand_logits,
+            ref_captures=args.ref_captures,
+            cand_captures=args.cand_captures,
+            ref_scores=args.ref_scores,
+            cand_scores=args.cand_scores,
+            logits_only=args.logits_only,
+            bounds=bounds_doc,
+        )
     except ComparisonError as exc:
+        if bounds_doc is not None:
+            print(f"## Gate verdict: **FAIL** (`{bounds_doc.get('name', 'unknown')}`)")
+            print(f"\n- `structural_integrity`: **FAIL** — {exc}")
         print(f"compare_captures: ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -821,6 +1440,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(format_report(report, show_per_position=args.per_position))
 
+    if bounds_doc is not None and not report["gate"]["passed"]:
+        return 1
     if args.check_exact and report["captures"] is not None:
         if report["captures"]["exact_record_failures"] > 0:
             return 1

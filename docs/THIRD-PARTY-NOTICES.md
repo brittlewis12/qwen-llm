@@ -107,6 +107,18 @@ not a runtime dependency. SHA256 provenance is in the adjacent `sources.json`.
 The upstream MIT license, copyright (c) 2023 DeepSeek, is retained verbatim in
 `scripts/reference/deepseek_v41/fixtures/LICENSE`.
 
+## Qwen4 Tokenizer Reference Fixtures
+
+`crates/qwen-llm/tests/fixtures/qwen4_tokenizer_ref.json` records output of the
+tokenizer and chat encoder published in `Qwen/Qwen4-35B-A3B`, revision
+`849378c8db0d4537b7c6731738147378729d8920` (Apache-2.0): token ids, the
+pre-tokenizer pattern, special-token spellings, and rendered prompts that
+include the encoder's tool-instruction text verbatim. It was produced by
+`scripts/reference/generate_qwen4_tokenizer_fixtures.py`, which runs the
+upstream `tokenization_qwen4.py` and `encoding_qwen4.py` unmodified and pins
+their SHA256 digests. No upstream source is copied into this repository; the
+fixture is an offline test reference, not a runtime dependency.
+
 ## oMLX mechanism reference
 
 `kernels/glm_index_reuse.metal` is an independent classic SIMD-matrix

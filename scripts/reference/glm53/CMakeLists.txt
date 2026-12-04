@@ -31,8 +31,13 @@ set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_BINARY_DIR}/llama")
 add_executable(glm53_oracle main.cpp)
 target_compile_features(glm53_oracle PRIVATE cxx_std_17)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp" GLM53_WRAPPER_SHA256)
+set(ORACLE_COMMON_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/../llama_oracle.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp"
+    "${ORACLE_COMMON_HEADER}")
+file(READ "${ORACLE_COMMON_HEADER}" _oracle_common_src)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp" _oracle_main_src)
+string(SHA256 GLM53_WRAPPER_SHA256 "${_oracle_common_src}${_oracle_main_src}")
 file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" GLM53_CMAKE_SHA256)
 target_compile_definitions(glm53_oracle PRIVATE
     GLM53_REFERENCE_REVISION="${GLM53_REFERENCE_REVISION}"

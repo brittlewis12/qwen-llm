@@ -86,9 +86,7 @@ impl Prepared {
             "Qwen3.8-Flash-Next tokenizer vocabulary {vocab_size} differs from model vocabulary {}",
             config.vocab_size
         );
-        let stop_tokens = gguf
-            .stop_token_ids()
-            .context("load producer-declared Qwen3.8-Flash-Next stop tokens")?;
+        let stop_tokens = crate::qwen4exp::qwen4exp_stop_token_ids(gguf)?;
         crate::qwen4exp::validate_qwen4exp_stop_tokens(&stop_tokens, vocab_size)?;
         let im_start = tokenizer
             .encode(IM_START_MARKER, false)

@@ -1144,6 +1144,84 @@ fn qwen4exp_stop_validation_honors_valid_producer_vectors() {
 }
 
 #[test]
+fn qwen4exp_stop_token_ids_adds_endoftext_only_for_qwen4_control_vocab() {
+    use std::io::Write;
+
+    fn qwen4exp_gguf(pre: &str, eoft_text: &str, eoft_type: i32) -> qwen_llm::gguf::GgufFile {
+        fn string(bytes: &mut Vec<u8>, text: &str) {
+            bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        let n_vocab = 248_047u64;
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&6u64.to_le_bytes());
+        for (k, v) in [
+            ("general.architecture", "qwen4exp"),
+            ("tokenizer.ggml.model", "gpt2"),
+            ("tokenizer.ggml.pre", pre),
+        ] {
+            string(&mut bytes, k);
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            string(&mut bytes, v);
+        }
+        string(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&n_vocab.to_le_bytes());
+        for id in 0..n_vocab {
+            match id {
+                248_044 => string(&mut bytes, eoft_text),
+                248_046 => string(&mut bytes, "<|im_end|>"),
+                _ => string(&mut bytes, ""),
+            }
+        }
+        string(&mut bytes, "tokenizer.ggml.token_type");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.extend_from_slice(&n_vocab.to_le_bytes());
+        for id in 0..n_vocab {
+            let ty = match id {
+                248_044 => eoft_type,
+                248_046 => 3,
+                _ => 1,
+            };
+            bytes.extend_from_slice(&ty.to_le_bytes());
+        }
+        string(&mut bytes, "tokenizer.ggml.eos_token_id");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&248_046u32.to_le_bytes());
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        let dir = qwen_llm::test_fixtures::TestDir::new("qwen4-stop-ids");
+        let path = dir.path().join("stop.gguf");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&bytes).unwrap();
+        drop(file);
+        qwen_llm::gguf::GgufFile::open(&path).unwrap()
+    }
+
+    let qwen4 = qwen4exp_gguf("qwen4", "<|endoftext|>", 3);
+    assert_eq!(
+        qwen4exp_stop_token_ids(&qwen4).unwrap(),
+        vec![248_046, 248_044]
+    );
+    assert_eq!(qwen4.stop_token_ids().unwrap(), vec![248_046]);
+
+    let non_control = qwen4exp_gguf("qwen4", "<|endoftext|>", 1);
+    assert_eq!(
+        qwen4exp_stop_token_ids(&non_control).unwrap(),
+        vec![248_046]
+    );
+
+    let renamed = qwen4exp_gguf("qwen4", "<|other|>", 3);
+    assert_eq!(qwen4exp_stop_token_ids(&renamed).unwrap(), vec![248_046]);
+
+    let flash_next = qwen4exp_gguf("qwen35", "<|endoftext|>", 3);
+    assert_eq!(qwen4exp_stop_token_ids(&flash_next).unwrap(), vec![248_046]);
+}
+
+#[test]
 fn qwen4exp_serial_mode_rejects_inert_advanced_options() {
     let baseline = ["qwen", "--model", "model.gguf", "--prompt", "hello"];
     let (args, explicit) = Args::parse_with_explicit(baseline);

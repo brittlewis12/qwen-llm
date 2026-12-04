@@ -892,10 +892,15 @@ pub type Tokenizer = NativeTokenizer;
 
 mod glm4;
 mod k2;
+mod qwen4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PretokenizerKind {
     Qwen35,
+    /// Qwen4 `qwen4`: Qwen35 splitter with Unicode case folding (`'ſ`) in
+    /// contractions, HF `ignore_merges` whole-piece lookup, no implicit BOS,
+    /// and `<|reserved_token_N|>` mapping for `[PAD<N>]` type-5 slots.
+    Qwen4,
     JoyAi,
     K2Horizon,
     /// GLM-4/5 `glm4`: llama3-shaped split with letter class `\p{L}`, plus
@@ -1030,6 +1035,11 @@ impl NativeTokenizer {
                 "gpt2",
                 "qwen35",
             ) => PretokenizerKind::Qwen35,
+            (
+                Some("qwen4exp" | "qwen4_exp" | "qwen4" | "qwen4moe" | "qwen4dense"),
+                "gpt2",
+                "qwen4",
+            ) => PretokenizerKind::Qwen4,
             (Some("deepseek4" | "deepseek41"), "gpt2", "joyai-llm") => PretokenizerKind::JoyAi,
             (Some("k2-horizon"), "gpt2", "k2-horizon") => PretokenizerKind::K2Horizon,
             (Some("glm5-next" | "glm5next"), "gpt2", "glm4") => PretokenizerKind::Glm4,
@@ -1125,7 +1135,10 @@ impl NativeTokenizer {
 
         let default_special = match pretokenizer {
             PretokenizerKind::Qwen35 => Some(11),
-            PretokenizerKind::JoyAi | PretokenizerKind::K2Horizon | PretokenizerKind::Glm4 => None,
+            PretokenizerKind::Qwen4
+            | PretokenizerKind::JoyAi
+            | PretokenizerKind::K2Horizon
+            | PretokenizerKind::Glm4 => None,
         };
         let bos = optional_token_id(g, "tokenizer.ggml.bos_token_id")?.or(default_special);
         // The tokenizer interface has one canonical EOS while GGUF generation
@@ -1149,10 +1162,20 @@ impl NativeTokenizer {
         let mut special_tokens = Vec::new();
         for (id, token) in id_to_token.iter().enumerate() {
             if token.attr.is_partition_special()
-                || (pretokenizer == PretokenizerKind::Qwen35 && is_qwen_control_text(&token.text))
+                || (matches!(
+                    pretokenizer,
+                    PretokenizerKind::Qwen35 | PretokenizerKind::Qwen4
+                ) && is_qwen_control_text(&token.text))
             {
                 special_tokens.push(SpecialToken {
                     text: token.text.clone(),
+                    id: id_to_i32("tokenizer.ggml.tokens", id)?,
+                });
+            } else if pretokenizer == PretokenizerKind::Qwen4
+                && let Some(official) = qwen4::reserved_slot_text(id, token)
+            {
+                special_tokens.push(SpecialToken {
+                    text: official,
                     id: id_to_i32("tokenizer.ggml.tokens", id)?,
                 });
             }
@@ -1166,8 +1189,13 @@ impl NativeTokenizer {
         let special_matcher = SpecialMatcher::new(&special_tokens);
 
         let decoded_piece_bytes = (0..id_to_token.len()).map(|_| OnceLock::new()).collect();
-        let whole_piece_ids =
-            (pretokenizer == PretokenizerKind::Glm4).then(|| whole_piece_ids(&id_to_token));
+        let whole_piece_ids = match pretokenizer {
+            PretokenizerKind::Glm4 => Some(whole_piece_ids(&id_to_token)),
+            PretokenizerKind::Qwen4 => Some(qwen_whole_piece_ids(&id_to_token)),
+            PretokenizerKind::Qwen35 | PretokenizerKind::JoyAi | PretokenizerKind::K2Horizon => {
+                None
+            }
+        };
 
         Ok(Self {
             partition_identity: std::sync::Arc::new(()),
@@ -1204,6 +1232,16 @@ impl NativeTokenizer {
         self.eos
     }
 
+    /// Encode `text` purely as ordinary text: no special-token matching and
+    /// no implicit BOS/EOS insertion.
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>, TokError> {
+        validate_native_input_len(text.len())?;
+        let mut out = Vec::new();
+        let mut normalized_bytes = 0usize;
+        self.encode_text_fragment(text, &mut normalized_bytes, &mut out)?;
+        Ok(out)
+    }
+
     pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<i32>, TokError> {
         validate_native_input_len(text.len())?;
         let mut out = Vec::new();
@@ -1221,15 +1259,9 @@ impl NativeTokenizer {
                     }
                     out.push(id);
                 }
-                Fragment::Text(s) if self.pretokenizer == PretokenizerKind::K2Horizon => {
-                    // Added tokens match before NFC and are never rematched
-                    // against the normalized ordinary fragments.
-                    let normalized = k2::normalize(s)?;
-                    normalized_bytes += normalized.len();
-                    validate_native_input_len(normalized_bytes)?;
-                    self.encode_raw(&normalized, &mut out)?;
+                Fragment::Text(s) => {
+                    self.encode_text_fragment(s, &mut normalized_bytes, &mut out)?
                 }
-                Fragment::Text(s) => self.encode_raw(s, &mut out)?,
             }
         }
 
@@ -1237,6 +1269,24 @@ impl NativeTokenizer {
             out.push(self.eos.expect("validated eos id"));
         }
         Ok(out)
+    }
+
+    fn encode_text_fragment(
+        &self,
+        text: &str,
+        normalized_bytes: &mut usize,
+        out: &mut Vec<i32>,
+    ) -> Result<(), TokError> {
+        if self.pretokenizer == PretokenizerKind::K2Horizon {
+            // Added tokens match before NFC and are never rematched
+            // against the normalized ordinary fragments.
+            let normalized = k2::normalize(text)?;
+            *normalized_bytes += normalized.len();
+            validate_native_input_len(*normalized_bytes)?;
+            self.encode_raw(&normalized, out)
+        } else {
+            self.encode_raw(text, out)
+        }
     }
 
     /// Exact append/fork encoding for JoyAI without implicit BOS/EOS. Reuse
@@ -1307,6 +1357,7 @@ impl NativeTokenizer {
     fn encode_raw(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokError> {
         let pieces = match self.pretokenizer {
             PretokenizerKind::Qwen35 => qwen35_pretokenize(text),
+            PretokenizerKind::Qwen4 => qwen4::pretokenize(text),
             PretokenizerKind::JoyAi => joyai_pretokenize(text),
             PretokenizerKind::K2Horizon => k2::pretokenize(text),
             PretokenizerKind::Glm4 => glm4::pretokenize(text),
@@ -1448,6 +1499,11 @@ impl NativeTokenizer {
 
     fn decode_token_bytes(&self, token: usize) -> &[u8] {
         self.decoded_piece_bytes[token].get_or_init(|| {
+            if self.pretokenizer == PretokenizerKind::Qwen4
+                && let Some(official) = qwen4::reserved_slot_text(token, &self.id_to_token[token])
+            {
+                return official.into_bytes().into_boxed_slice();
+            }
             decode_token_bytes_uncached(&self.id_to_token[token]).into_boxed_slice()
         })
     }
@@ -1715,6 +1771,10 @@ struct CharInfo {
 }
 
 fn qwen35_pretokenize(text: &str) -> Vec<&str> {
+    qwen35_pretokenize_inner(text, false)
+}
+
+fn qwen35_pretokenize_inner(text: &str, fold_long_s: bool) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -1734,7 +1794,10 @@ fn qwen35_pretokenize(text: &str) -> Vec<&str> {
         let flags = chars[pos].flags;
 
         if ch == '\'' && pos + 1 < chars.len() {
-            let next = chars[pos + 1].ch.to_ascii_lowercase();
+            let next = match chars[pos + 1].ch {
+                '\u{17f}' if fold_long_s => 's',
+                c => c.to_ascii_lowercase(),
+            };
             if matches!(next, 's' | 't' | 'm' | 'd') {
                 push_token(text, &chars, &mut out, &mut prev, pos + 2);
                 pos += 2;
@@ -2083,10 +2146,21 @@ fn decode_token_bytes_uncached(data: &NativeToken) -> Vec<u8> {
 /// encoded. Matches HF, which consults only the model vocabulary; added
 /// tokens never reach BPE because they are partitioned out first.
 fn whole_piece_ids(tokens: &[NativeToken]) -> HashMap<Box<[u8]>, i32> {
+    whole_piece_ids_filtered(tokens, |_| true)
+}
+
+fn qwen_whole_piece_ids(tokens: &[NativeToken]) -> HashMap<Box<[u8]>, i32> {
+    whole_piece_ids_filtered(tokens, |token| !is_qwen_control_text(&token.text))
+}
+
+fn whole_piece_ids_filtered(
+    tokens: &[NativeToken],
+    allow: impl Fn(&NativeToken) -> bool,
+) -> HashMap<Box<[u8]>, i32> {
     let mut out = HashMap::default();
     out.reserve(tokens.len());
     for (id, token) in tokens.iter().enumerate() {
-        if token.attr != TokenAttr::Normal {
+        if token.attr != TokenAttr::Normal || !allow(token) {
             continue;
         }
         let bytes: Option<Box<[u8]>> = token.text.chars().map(unicode_to_byte).collect();

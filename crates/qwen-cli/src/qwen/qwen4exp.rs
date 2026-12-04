@@ -171,6 +171,39 @@ pub(crate) fn validate_qwen4exp_generation_mode(
     Ok(())
 }
 
+const QWEN4_ENDOFTEXT_TOKEN_ID: usize = 248_044;
+const QWEN4_CONTROL_TOKEN_TYPE: i64 = 3;
+
+/// Load the stop-token set for a `qwen4exp` GGUF at the family boundary.
+///
+/// Qwen4 (`tokenizer.ggml.pre = "qwen4"`) stops on both `<|im_end|>` (declared
+/// in `eos_token_id`) and `<|endoftext|>` (token 248044 when present as a
+/// control token), matching its generation config. Flash-Next (`pre = "qwen35"`)
+/// keeps the producer-declared `stop_token_ids()` set unchanged.
+pub(crate) fn qwen4exp_stop_token_ids(gguf: &GgufFile) -> Result<Vec<i32>> {
+    let mut stop_tokens = gguf
+        .stop_token_ids()
+        .context("load producer-declared Qwen3.8-Flash-Next stop tokens")?;
+    if gguf.get_str("tokenizer.ggml.pre") == Some("qwen4") {
+        let tokens = gguf
+            .get_string_array_full("tokenizer.ggml.tokens")
+            .context("read tokenizer.ggml.tokens for Qwen4 stop tokens")?;
+        let token_types = gguf
+            .get_i64_array("tokenizer.ggml.token_type")
+            .context("read tokenizer.ggml.token_type for Qwen4 stop tokens")?;
+        if let (Some(tokens), Some(token_types)) = (tokens, token_types)
+            && tokens.get(QWEN4_ENDOFTEXT_TOKEN_ID) == Some(&"<|endoftext|>")
+            && token_types.get(QWEN4_ENDOFTEXT_TOKEN_ID) == Some(&QWEN4_CONTROL_TOKEN_TYPE)
+        {
+            let eot = QWEN4_ENDOFTEXT_TOKEN_ID as i32;
+            if !stop_tokens.contains(&eot) {
+                stop_tokens.push(eot);
+            }
+        }
+    }
+    Ok(stop_tokens)
+}
+
 pub(crate) fn validate_qwen4exp_stop_tokens(stop_tokens: &[i32], vocab_size: u32) -> Result<()> {
     ensure!(
         !stop_tokens.is_empty(),
@@ -583,9 +616,7 @@ pub(crate) fn run_qwen4exp_single_turn(
         .enumerate()
         .map(|(index, &token)| checked_token_id(token, vocab_size, &format!("prompt[{index}]")))
         .collect::<Result<Vec<_>>>()?;
-    let stop_tokens = gguf
-        .stop_token_ids()
-        .context("load producer-declared Qwen3.8-Flash-Next stop tokens")?;
+    let stop_tokens = qwen4exp_stop_token_ids(gguf)?;
     validate_qwen4exp_stop_tokens(&stop_tokens, vocab_size)?;
     let decode_options = qwen4exp_decode_options_from_env()?;
     let layer_profile_enabled = qwen_llm::env_flag::read_default_off(QWEN4EXP_LAYER_PROFILE_ENV);

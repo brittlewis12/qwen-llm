@@ -24305,5 +24305,2988 @@
     198
    ]
   }
+ ],
+ "parse_cases": [
+  {
+   "name": "history_reasoning_and_content",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    37405,
+    361,
+    26003,
+    29,
+    2503,
+    13,
+    248069,
+    38493,
+    13,
+    248046,
+    198
+   ],
+   "pieces": {
+    "13": "2e",
+    "29": "3e",
+    "198": "0a",
+    "361": "203c",
+    "2503": "2068617264",
+    "26003": "7468696e6b",
+    "37405": "5468696e6b",
+    "38493": "53757265",
+    "248046": "3c7c696d5f656e647c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "Think <think> hard.",
+    "content": "Sure.",
+    "tool_calls": []
+   },
+   "expected": {
+    "reasoning_content": "Think <think> hard.",
+    "content": "Sure.",
+    "tool_calls": []
+   },
+   "coerced": []
+  },
+  {
+   "name": "history_empty_reasoning",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    248069,
+    12675,
+    248046,
+    198
+   ],
+   "pieces": {
+    "198": "0a",
+    "12675": "4869",
+    "248046": "3c7c696d5f656e647c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": "Hi",
+    "tool_calls": []
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": "Hi",
+    "tool_calls": []
+   },
+   "coerced": []
+  },
+  {
+   "name": "history_call_with_content",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    22916,
+    279,
+    8831,
+    13,
+    248069,
+    38797,
+    13,
+    248058,
+    198,
+    27,
+    1628,
+    27362,
+    67017,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    8656,
+    29,
+    198,
+    57590,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    18,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046,
+    198
+   ],
+   "pieces": {
+    "13": "2e",
+    "18": "33",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "198": "0a",
+    "279": "20746865",
+    "510": "3c2f",
+    "1628": "66756e6374696f6e",
+    "8656": "63697479",
+    "8831": "2077656174686572",
+    "13382": "64617973",
+    "15704": "706172616d65746572",
+    "22916": "4e656564",
+    "27362": "3d676574",
+    "38797": "436865636b696e67",
+    "57590": "5061726973",
+    "67017": "5f77656174686572",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "Need the weather.",
+    "content": "Checking.",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris",
+       "days": 3
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "Need the weather.",
+    "content": "Checking.",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris",
+       "days": 3
+      }
+     }
+    ]
+   },
+   "coerced": []
+  },
+  {
+   "name": "history_parallel_calls",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    248069,
+    248058,
+    198,
+    27,
+    1628,
+    27362,
+    67017,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    8656,
+    29,
+    198,
+    57590,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    20377,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    9669,
+    29,
+    198,
+    22,
+    20,
+    15,
+    15,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    17,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046,
+    198
+   ],
+   "pieces": {
+    "15": "30",
+    "16": "31",
+    "17": "32",
+    "20": "35",
+    "22": "37",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "198": "0a",
+    "510": "3c2f",
+    "1628": "66756e6374696f6e",
+    "8656": "63697479",
+    "9669": "7a6970",
+    "13382": "64617973",
+    "15704": "706172616d65746572",
+    "20377": "6c6f6f6b7570",
+    "27362": "3d676574",
+    "57590": "5061726973",
+    "67017": "5f77656174686572",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris"
+      }
+     },
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": 75001,
+       "days": 2
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris"
+      }
+     },
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": "75001",
+       "days": 2
+      }
+     }
+    ]
+   },
+   "coerced": [
+    "1.zip"
+   ]
+  },
+  {
+   "name": "history_json_and_null_values",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    248069,
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    20377,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    9669,
+    29,
+    198,
+    22,
+    20,
+    15,
+    15,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    22,
+    20,
+    15,
+    15,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    30101,
+    6069,
+    29,
+    198,
+    16,
+    13,
+    20,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    15435,
+    29,
+    198,
+    1802,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13679,
+    29,
+    198,
+    1143,
+    64,
+    487,
+    328,
+    65,
+    1293,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    2777,
+    29,
+    198,
+    4754,
+    74,
+    763,
+    819,
+    11,
+    328,
+    77,
+    763,
+    498,
+    16,
+    11,
+    220,
+    17,
+    13,
+    20,
+    13587,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    29327,
+    1540,
+    29,
+    198,
+    2827,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    10279,
+    29,
+    198,
+    22,
+    20,
+    15,
+    15,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046,
+    198
+   ],
+   "pieces": {
+    "11": "2c",
+    "13": "2e",
+    "15": "30",
+    "16": "31",
+    "17": "32",
+    "20": "35",
+    "22": "37",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "64": "61",
+    "65": "62",
+    "74": "6b",
+    "77": "6e",
+    "198": "0a",
+    "220": "20",
+    "328": "2022",
+    "487": "222c",
+    "498": "205b",
+    "510": "3c2f",
+    "763": "223a",
+    "819": "206e756c6c",
+    "1143": "5b22",
+    "1293": "225d",
+    "1540": "7468696e67",
+    "1628": "66756e6374696f6e",
+    "1802": "74727565",
+    "2777": "7768657265",
+    "2827": "6e756c6c",
+    "4754": "7b22",
+    "6069": "6174696f",
+    "9669": "7a6970",
+    "10279": "66726565",
+    "13382": "64617973",
+    "13587": "5d7d",
+    "13679": "74616773",
+    "15435": "6d6574726963",
+    "15704": "706172616d65746572",
+    "20377": "6c6f6f6b7570",
+    "29327": "3d6e6f",
+    "30101": "3d72",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": 75001,
+       "days": 75001,
+       "ratio": 1.5,
+       "metric": true,
+       "tags": [
+        "a",
+        "b"
+       ],
+       "where": {
+        "k": null,
+        "n": [
+         1,
+         2.5
+        ]
+       },
+       "nothing": null,
+       "free": 75001
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": "75001",
+       "days": 75001,
+       "ratio": 1.5,
+       "metric": true,
+       "tags": [
+        "a",
+        "b"
+       ],
+       "where": {
+        "k": null,
+        "n": [
+         1,
+         2.5
+        ]
+       },
+       "nothing": null,
+       "free": 75001
+      }
+     }
+    ]
+   },
+   "coerced": [
+    "0.zip"
+   ]
+  },
+  {
+   "name": "history_closing_tag_spellings_in_values",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    248069,
+    16936,
+    672,
+    26003,
+    29,
+    361,
+    13766,
+    13042,
+    29,
+    1414,
+    248058,
+    198,
+    27,
+    1628,
+    27362,
+    67017,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    8656,
+    29,
+    198,
+    510,
+    13766,
+    13042,
+    1721,
+    13766,
+    13042,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    830,
+    510,
+    15704,
+    1419,
+    26003,
+    1721,
+    26003,
+    1721,
+    91,
+    316,
+    6018,
+    91,
+    29,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    24826,
+    29,
+    198,
+    66,
+    510,
+    15704,
+    81482,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046,
+    198
+   ],
+   "pieces": {
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "66": "63",
+    "91": "7c",
+    "198": "0a",
+    "316": "696d",
+    "361": "203c",
+    "510": "3c2f",
+    "672": "203c2f",
+    "830": "2078",
+    "1414": "2074657874",
+    "1419": "3e3c2f",
+    "1628": "66756e6374696f6e",
+    "1721": "3e3c",
+    "6018": "5f656e64",
+    "8656": "63697479",
+    "13042": "5f63616c6c",
+    "13766": "746f6f6c",
+    "15704": "706172616d65746572",
+    "16936": "446f6e65",
+    "24826": "756e697473",
+    "26003": "7468696e6b",
+    "27362": "3d676574",
+    "67017": "5f77656174686572",
+    "81482": "3e66",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": "Done </think> <tool_call> text",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "</tool_call><tool_call>\n</function>\n x</parameter></think><think><|im_end|>",
+       "units": "c</parameter>f"
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": "Done </think> <tool_call> text",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "</tool_call><tool_call>\n</function>\n x</parameter></think><think><|im_end|>",
+       "units": "c</parameter>f"
+      }
+     }
+    ]
+   },
+   "coerced": []
+  },
+  {
+   "name": "history_multiline_values",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    248069,
+    248058,
+    198,
+    27,
+    1628,
+    27362,
+    67017,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    8656,
+    29,
+    198,
+    64,
+    198,
+    65,
+    271,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    24826,
+    29,
+    271,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    220,
+    220,
+    22,
+    2228,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046,
+    198
+   ],
+   "pieces": {
+    "22": "37",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "64": "61",
+    "65": "62",
+    "198": "0a",
+    "220": "20",
+    "271": "0a0a",
+    "510": "3c2f",
+    "1628": "66756e6374696f6e",
+    "2228": "20200a",
+    "8656": "63697479",
+    "13382": "64617973",
+    "15704": "706172616d65746572",
+    "24826": "756e697473",
+    "27362": "3d676574",
+    "67017": "5f77656174686572",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "a\nb\n",
+       "units": "",
+       "days": 7
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "a\nb\n",
+       "units": "",
+       "days": 7
+      }
+     }
+    ]
+   },
+   "coerced": []
+  },
+  {
+   "name": "history_unicode_values",
+   "start": "body",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248068,
+    248069,
+    37500,
+    220,
+    115197,
+    87209,
+    248058,
+    198,
+    27,
+    1628,
+    27362,
+    67017,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    8656,
+    29,
+    198,
+    57,
+    5021,
+    693,
+    220,
+    115197,
+    87209,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046,
+    198
+   ],
+   "pieces": {
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "57": "5a",
+    "198": "0a",
+    "220": "20",
+    "510": "3c2f",
+    "693": "696368",
+    "1628": "66756e6374696f6e",
+    "5021": "c3bc72",
+    "8656": "63697479",
+    "15704": "706172616d65746572",
+    "27362": "3d676574",
+    "37500": "c3a974c3a9",
+    "67017": "5f77656174686572",
+    "87209": "20f09f9880",
+    "115197": "e69db1e4baac",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248068": "3c7468696e6b3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": "\u00e9t\u00e9 \u6771\u4eac \ud83d\ude00",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Z\u00fcrich \u6771\u4eac \ud83d\ude00"
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": "\u00e9t\u00e9 \u6771\u4eac \ud83d\ude00",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Z\u00fcrich \u6771\u4eac \ud83d\ude00"
+      }
+     }
+    ]
+   },
+   "coerced": []
+  },
+  {
+   "name": "generated_reasoning_then_content",
+   "start": "reasoning",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    40,
+    1683,
+    748,
+    13,
+    248069,
+    271,
+    15666,
+    13,
+    248046
+   ],
+   "pieces": {
+    "13": "2e",
+    "40": "49",
+    "271": "0a0a",
+    "748": "20736f",
+    "1683": "207468696e6b",
+    "15666": "416e73776572",
+    "248046": "3c7c696d5f656e647c3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "I think so.",
+    "content": "\n\nAnswer.",
+    "tool_calls": []
+   },
+   "expected": {
+    "reasoning_content": "I think so.",
+    "content": "\n\nAnswer.",
+    "tool_calls": []
+   },
+   "coerced": []
+  },
+  {
+   "name": "generated_immediate_close",
+   "start": "reasoning",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248069,
+    12675,
+    248046
+   ],
+   "pieces": {
+    "12675": "4869",
+    "248046": "3c7c696d5f656e647c3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "",
+    "content": "Hi",
+    "tool_calls": []
+   },
+   "expected": {
+    "reasoning_content": "",
+    "content": "Hi",
+    "tool_calls": []
+   },
+   "coerced": []
+  },
+  {
+   "name": "generated_off_mode_content",
+   "start": "content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    50,
+    26415,
+    13,
+    248046
+   ],
+   "pieces": {
+    "13": "2e",
+    "50": "53",
+    "26415": "756e6e79",
+    "248046": "3c7c696d5f656e647c3e"
+   },
+   "official": {
+    "reasoning_content": null,
+    "content": "Sunny.",
+    "tool_calls": []
+   },
+   "expected": {
+    "reasoning_content": null,
+    "content": "Sunny.",
+    "tool_calls": []
+   },
+   "coerced": []
+  },
+  {
+   "name": "generated_adjacent_calls",
+   "start": "reasoning",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    19860,
+    13,
+    248069,
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    20377,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    9669,
+    29,
+    198,
+    22,
+    20,
+    15,
+    15,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    18,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248058,
+    198,
+    27,
+    1628,
+    27362,
+    67017,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    8656,
+    29,
+    198,
+    27925,
+    379,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046
+   ],
+   "pieces": {
+    "13": "2e",
+    "15": "30",
+    "16": "31",
+    "18": "33",
+    "20": "35",
+    "22": "37",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "198": "0a",
+    "379": "6c6f",
+    "510": "3c2f",
+    "1628": "66756e6374696f6e",
+    "8656": "63697479",
+    "9669": "7a6970",
+    "13382": "64617973",
+    "15704": "706172616d65746572",
+    "19860": "506c616e",
+    "20377": "6c6f6f6b7570",
+    "27362": "3d676574",
+    "27925": "4f73",
+    "67017": "5f77656174686572",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e",
+    "248069": "3c2f7468696e6b3e"
+   },
+   "official": {
+    "reasoning_content": "Plan.",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": 75001,
+       "days": 3
+      }
+     },
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Oslo"
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": "Plan.",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": "75001",
+       "days": 3
+      }
+     },
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Oslo"
+      }
+     }
+    ]
+   },
+   "coerced": [
+    "0.zip"
+   ]
+  },
+  {
+   "name": "generated_numeric_forms",
+   "start": "content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    20377,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    9669,
+    29,
+    198,
+    15,
+    15,
+    20,
+    15,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    18,
+    13,
+    15,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    30101,
+    6069,
+    29,
+    198,
+    16,
+    13,
+    20,
+    15,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    15435,
+    29,
+    198,
+    1802,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13679,
+    29,
+    198,
+    1143,
+    87,
+    2129,
+    88,
+    1293,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    2777,
+    29,
+    198,
+    4754,
+    64,
+    763,
+    16,
+    92,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    29327,
+    1540,
+    29,
+    198,
+    2827,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    10279,
+    29,
+    198,
+    19,
+    17,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    27923,
+    83272,
+    29,
+    198,
+    19,
+    17,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046
+   ],
+   "pieces": {
+    "13": "2e",
+    "15": "30",
+    "16": "31",
+    "17": "32",
+    "18": "33",
+    "19": "34",
+    "20": "35",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "64": "61",
+    "87": "78",
+    "88": "79",
+    "92": "7d",
+    "198": "0a",
+    "510": "3c2f",
+    "763": "223a",
+    "1143": "5b22",
+    "1293": "225d",
+    "1540": "7468696e67",
+    "1628": "66756e6374696f6e",
+    "1802": "74727565",
+    "2129": "222c22",
+    "2777": "7768657265",
+    "2827": "6e756c6c",
+    "4754": "7b22",
+    "6069": "6174696f",
+    "9669": "7a6970",
+    "10279": "66726565",
+    "13382": "64617973",
+    "13679": "74616773",
+    "15435": "6d6574726963",
+    "15704": "706172616d65746572",
+    "20377": "6c6f6f6b7570",
+    "27923": "756e6465",
+    "29327": "3d6e6f",
+    "30101": "3d72",
+    "83272": "636c61726564",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e"
+   },
+   "official": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": "00501",
+       "days": 3.0,
+       "ratio": 1.5,
+       "metric": true,
+       "tags": [
+        "x",
+        "y"
+       ],
+       "where": {
+        "a": 1
+       },
+       "nothing": null,
+       "free": 42,
+       "undeclared": 42
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "zip": "00501",
+       "days": 3,
+       "ratio": 1.5,
+       "metric": true,
+       "tags": [
+        "x",
+        "y"
+       ],
+       "where": {
+        "a": 1
+       },
+       "nothing": null,
+       "free": 42,
+       "undeclared": "42"
+      }
+     }
+    ]
+   },
+   "coerced": [
+    "0.days",
+    "0.undeclared"
+   ]
+  },
+  {
+   "name": "generated_type_mismatches_stay_text",
+   "start": "content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    20377,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13382,
+    29,
+    198,
+    33431,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    30101,
+    6069,
+    29,
+    198,
+    87,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    15435,
+    29,
+    198,
+    16,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    13679,
+    29,
+    198,
+    64,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    2777,
+    29,
+    198,
+    1249,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046
+   ],
+   "pieces": {
+    "16": "31",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "64": "61",
+    "87": "78",
+    "198": "0a",
+    "510": "3c2f",
+    "1249": "5b5d",
+    "1628": "66756e6374696f6e",
+    "2777": "7768657265",
+    "6069": "6174696f",
+    "13382": "64617973",
+    "13679": "74616773",
+    "15435": "6d6574726963",
+    "15704": "706172616d65746572",
+    "20377": "6c6f6f6b7570",
+    "30101": "3d72",
+    "33431": "6d616e79",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e"
+   },
+   "official": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "days": "many",
+       "ratio": "x",
+       "metric": 1,
+       "tags": "a",
+       "where": []
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "lookup",
+      "arguments": {
+       "days": "many",
+       "ratio": "x",
+       "metric": "1",
+       "tags": "a",
+       "where": "[]"
+      }
+     }
+    ]
+   },
+   "coerced": [
+    "0.metric",
+    "0.where"
+   ]
+  },
+  {
+   "name": "generated_unknown_function",
+   "start": "content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    1856,
+    34628,
+    1549,
+    29,
+    198,
+    27,
+    15704,
+    21076,
+    29,
+    198,
+    18,
+    198,
+    510,
+    15704,
+    29,
+    198,
+    510,
+    1628,
+    29,
+    198,
+    248059,
+    248046
+   ],
+   "pieces": {
+    "18": "33",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "198": "0a",
+    "510": "3c2f",
+    "1549": "61726564",
+    "1628": "66756e6374696f6e",
+    "1856": "6e6f74",
+    "15704": "706172616d65746572",
+    "21076": "3d6e",
+    "34628": "5f6465636c",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e"
+   },
+   "official": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "not_declared",
+      "arguments": {
+       "n": 3
+      }
+     }
+    ]
+   },
+   "expected": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "not_declared",
+      "arguments": {
+       "n": "3"
+      }
+     }
+    ]
+   },
+   "coerced": [
+    "0.n"
+   ]
+  },
+  {
+   "name": "error_unclosed_think",
+   "start": "reasoning",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    35288,
+    32147,
+    248046
+   ],
+   "pieces": {
+    "32147": "20636c6f736573",
+    "35288": "6e65766572",
+    "248046": "3c7c696d5f656e647c3e"
+   },
+   "official": {
+    "error": "incomplete assistant block: missing </think> control ID"
+   },
+   "expected": {
+    "error": "incomplete_think"
+   },
+   "coerced": []
+  },
+  {
+   "name": "error_unclosed_call",
+   "start": "content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248058,
+    198,
+    27,
+    1628,
+    28,
+    20377,
+    29,
+    198,
+    27,
+    15704,
+    28,
+    9669,
+    29,
+    198,
+    16,
+    198,
+    248046
+   ],
+   "pieces": {
+    "16": "31",
+    "27": "3c",
+    "28": "3d",
+    "29": "3e",
+    "198": "0a",
+    "1628": "66756e6374696f6e",
+    "9669": "7a6970",
+    "15704": "706172616d65746572",
+    "20377": "6c6f6f6b7570",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e"
+   },
+   "official": {
+    "error": "incomplete assistant block: missing </tool_call> control ID"
+   },
+   "expected": {
+    "error": "incomplete_tool_call"
+   },
+   "coerced": []
+  },
+  {
+   "name": "error_malformed_call",
+   "start": "content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Typed parameters.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "zip": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "ratio": {
+         "type": "number"
+        },
+        "metric": {
+         "type": "boolean"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "where": {
+         "type": "object"
+        },
+        "nothing": {
+         "type": "null"
+        },
+        "free": {
+         "description": "no declared type"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "ids": [
+    248058,
+    198,
+    1856,
+    264,
+    709,
+    1562,
+    248059,
+    248046
+   ],
+   "pieces": {
+    "198": "0a",
+    "264": "2061",
+    "709": "2066756e6374696f6e",
+    "1562": "2063616c6c",
+    "1856": "6e6f74",
+    "248046": "3c7c696d5f656e647c3e",
+    "248058": "3c746f6f6c5f63616c6c3e",
+    "248059": "3c2f746f6f6c5f63616c6c3e"
+   },
+   "official": {
+    "error": "invalid tool-call function/parameter markup"
+   },
+   "expected": {
+    "error": "malformed_tool_call"
+   },
+   "coerced": []
+  }
  ]
 }

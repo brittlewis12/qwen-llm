@@ -21,6 +21,15 @@ compared) with and without `ignore_merges`. Every one of the 276 special slots
 is recorded in both modes. Each chat case records the encoder's segments with
 their `allow_special` flags, the rendered text and the reference ids.
 
+`parse_cases` records response-parser cases: ids (from the encoder for
+assistant history, or tokenized generator-style output), the byte pieces of
+every id used, the official `parse_assistant_response_ids` result (or its
+error), the schema-coerced result the native parser must produce (the
+detector's own `_decode_value` applied to the raw parameter text, with
+undeclared parameters left as strings), and the parameters where the two
+differ. The detector's code runs unmodified; only the SGLang base classes it
+imports are stubbed.
+
 The generator also checks a finite certificate that merge-list BPE with the
 whole-piece lookup equals tiktoken's rank merging on any pre-token, and fails
 if it does not hold: merge products are unique and listed in increasing
@@ -64,6 +73,8 @@ HASHES = {
     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
     "tokenizer-compat/tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
 }
+# Checked but not recorded in `source_sha256`, which stays as it was.
+DETECTOR_SHA256 = "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"
 
 # Qwen4-specific data texts. Special-looking strings must stay ordinary text
 # when they are data; the shared list covers the pre-tokenizer traps.
@@ -380,6 +391,367 @@ CHAT_CASES = [
 ]
 
 
+LOOKUP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "lookup",
+        "description": "Typed parameters.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "zip": {"type": "string"},
+                "days": {"type": "integer"},
+                "ratio": {"type": "number"},
+                "metric": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "where": {"type": "object"},
+                "nothing": {"type": "null"},
+                "free": {"description": "no declared type"},
+            },
+        },
+    },
+}
+PARSE_TOOLS = [WEATHER_TOOL, LOOKUP_TOOL]
+THINK_OPEN_ID, THINK_CLOSE_ID = 248068, 248069
+TOOL_OPEN_ID, TOOL_CLOSE_ID, IM_END_ID = 248058, 248059, 248046
+NASTY = "</tool_call><tool_call>\n</function>\n x</parameter></think><think><|im_end|>"
+
+
+def load_detector(directory):
+    """The official detector module, with only SGLang's base classes stubbed."""
+    data = (directory / "qwen4_detector.py").read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != DETECTOR_SHA256:
+        raise RuntimeError(f"pinned artifact hash mismatch: qwen4_detector.py {digest}")
+    stubs = {
+        "sglang": {},
+        "sglang.srt": {},
+        "sglang.srt.function_call": {},
+        "sglang.srt.function_call.base_format_detector": {
+            "BaseFormatDetector": type("BaseFormatDetector", (), {})
+        },
+        "sglang.srt.function_call.core_types": {
+            "StreamingParseResult": type("StreamingParseResult", (), {}),
+            "ToolCallItem": type("ToolCallItem", (), {}),
+        },
+    }
+    added = []
+    for name, attrs in stubs.items():
+        if name not in sys.modules:
+            module = types.ModuleType(name)
+            module.__dict__.update(attrs)
+            sys.modules[name] = module
+            added.append(name)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "qwen4_detector_reference", directory / "qwen4_detector.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    finally:
+        for name in added:
+            del sys.modules[name]
+    return module
+
+
+def error_kind(message):
+    for needle, kind in (
+        ("missing </think>", "incomplete_think"),
+        ("missing </tool_call>", "incomplete_tool_call"),
+        ("invalid tool-call", "malformed_tool_call"),
+    ):
+        if needle in message:
+            return kind
+    raise RuntimeError(f"unclassified official error: {message}")
+
+
+def build_parse_cases(directory, tok, encoder, encoding, detector):
+    """Parser reference cases. `start` is where the first id sits: `body`
+    (an encoder-rendered assistant turn, official input as is), `reasoning`
+    (the prompt ended in `<think>`; the official parser is given the same ids
+    behind a `<think>` id) or `content` (the prompt closed the block)."""
+    tools_norm = encoder._normalize_tools(PARSE_TOOLS)
+
+    def schemas_for(name):
+        return detector._properties(name, tools_norm)
+
+    def segs_ids(segments):
+        out = []
+        for text, special in segments:
+            out.extend(tok.tokenize_segment(text, allow_special=special))
+        return out
+
+    def spans(ids):
+        """The official id parser's own call spans, as decoded text."""
+        end = ids.index(IM_END_ID) if IM_END_ID in ids else len(ids)
+        ids = ids[:end]
+        first = next((i for i, t in enumerate(ids) if t == TOOL_OPEN_ID), len(ids))
+        out, pos = [], first
+        while pos < len(ids):
+            close = ids.index(TOOL_CLOSE_ID, pos + 1)
+            out.append(tok.decode(ids[pos + 1 : close]))
+            pos = next(
+                (i for i in range(close + 1, len(ids)) if ids[i] == TOOL_OPEN_ID),
+                len(ids),
+            )
+        return out
+
+    def expected_calls(ids):
+        """Schema-coerced calls via the detector's own helpers on raw text."""
+        calls = []
+        for text in spans(ids):
+            match = encoding._TOOLCALL_RE.fullmatch(
+                encoding.TOOL_CALL_O + text + encoding.TOOL_CALL_C
+            )
+            name, body = match.group("name"), match.group("body")
+            properties = schemas_for(name)
+            arguments = {}
+            for arg in detector._ARG_RE.finditer(body):
+                key, raw = arg.group("key"), arg.group("value")
+                arguments[key] = (
+                    detector._decode_value(raw, properties[key])
+                    if key in properties
+                    else raw
+                )
+            calls.append({"name": name, "arguments": arguments})
+        return calls
+
+    def make(name, start, ids, tools=PARSE_TOOLS):
+        official_ids = [THINK_OPEN_ID] + ids if start == "reasoning" else ids
+        try:
+            official = encoding.parse_assistant_response_ids(official_ids, tok)
+        except ValueError as exc:
+            official = {"error": str(exc)}
+            expected = {"error": error_kind(str(exc))}
+            coerced = []
+        else:
+            expected = {
+                "reasoning_content": official["reasoning_content"],
+                "content": official["content"],
+                "tool_calls": expected_calls(official_ids),
+            }
+            coerced = [
+                f"{i}.{key}"
+                for i, (got, want) in enumerate(
+                    zip(expected["tool_calls"], official["tool_calls"])
+                )
+                for key, value in got["arguments"].items()
+                if value != want["arguments"][key]
+                or type(value) is not type(want["arguments"][key])
+            ]
+        return {
+            "name": name,
+            "start": start,
+            "tools": tools,
+            "ids": ids,
+            "pieces": {
+                str(i): tok.model.decode_single_token_bytes(i).hex()
+                for i in sorted(set(ids))
+            },
+            "official": official,
+            "expected": expected,
+            "coerced": coerced,
+        }
+
+    def history(name, message):
+        """An assistant turn as the encoder renders it, after its header."""
+        segments = encoder.encode(
+            [{"role": "user", "content": "q"}, message], PARSE_TOOLS
+        )
+        header = max(
+            i for i, s in enumerate(segments) if s.text == "<|im_start|>assistant\n"
+        )
+        ids = []
+        for s in segments[header + 1 :]:
+            ids.extend(tok.tokenize_segment(s.text, allow_special=s.allow_special))
+        return make(name, "body", ids)
+
+    def tc(name, arguments):
+        return {
+            "id": f"call_{name}",
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }
+
+    def call(name, params):
+        """A call as generated: open tag, one body, close tag."""
+        body = f"<function={name}>\n" + "".join(
+            f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in params
+        )
+        return [("<tool_call>\n", True), (body + "</function>\n", False), ("</tool_call>", True)]
+
+    stop = [("<|im_end|>", True)]
+    cases = [
+        history(
+            "history_reasoning_and_content",
+            {"role": "assistant", "content": "  Sure.  ", "reasoning_content": " Think <think> hard. "},
+        ),
+        history("history_empty_reasoning", {"role": "assistant", "content": "Hi"}),
+        history(
+            "history_call_with_content",
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "reasoning_content": "Need the weather.",
+                "tool_calls": [tc("get_weather", {"city": "Paris", "days": 3})],
+            },
+        ),
+        history(
+            "history_parallel_calls",
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tc("get_weather", {"city": "Paris"}),
+                    tc("lookup", {"zip": "75001", "days": 2}),
+                ],
+            },
+        ),
+        history(
+            "history_json_and_null_values",
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tc(
+                        "lookup",
+                        {
+                            "zip": "75001",
+                            "days": 75001,
+                            "ratio": 1.5,
+                            "metric": True,
+                            "tags": ["a", "b"],
+                            "where": {"k": None, "n": [1, 2.5]},
+                            "nothing": None,
+                            "free": "75001",
+                        },
+                    )
+                ],
+            },
+        ),
+        history(
+            "history_closing_tag_spellings_in_values",
+            {
+                "role": "assistant",
+                "content": "Done </think> <tool_call> text",
+                "tool_calls": [
+                    tc("get_weather", {"city": NASTY, "units": "c</parameter>f"})
+                ],
+            },
+        ),
+        history(
+            "history_multiline_values",
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tc(
+                        "get_weather",
+                        {"city": "a\nb\n", "units": "", "days": "  7  "},
+                    )
+                ],
+            },
+        ),
+        history(
+            "history_unicode_values",
+            {
+                "role": "assistant",
+                "content": "\u00e9t\u00e9 \u6771\u4eac \U0001f600",
+                "tool_calls": [tc("get_weather", {"city": "Z\u00fcrich \u6771\u4eac \U0001f600"})],
+            },
+        ),
+        make(
+            "generated_reasoning_then_content",
+            "reasoning",
+            segs_ids([("I think so.", False), ("</think>", True), ("\n\nAnswer.", False)] + stop),
+        ),
+        make(
+            "generated_immediate_close",
+            "reasoning",
+            segs_ids([("</think>", True), ("Hi", False)] + stop),
+        ),
+        make(
+            "generated_off_mode_content",
+            "content",
+            segs_ids([("Sunny.", False)] + stop),
+        ),
+        make(
+            "generated_adjacent_calls",
+            "reasoning",
+            segs_ids(
+                [("Plan.", False), ("</think>", True)]
+                + call("lookup", [("zip", "75001"), ("days", "3")])
+                + call("get_weather", [("city", "Oslo")])
+                + stop
+            ),
+        ),
+        make(
+            "generated_numeric_forms",
+            "content",
+            segs_ids(
+                call(
+                    "lookup",
+                    [
+                        ("zip", "00501"),
+                        ("days", "3.0"),
+                        ("ratio", "1.50"),
+                        ("metric", "true"),
+                        ("tags", '["x","y"]'),
+                        ("where", '{"a":1}'),
+                        ("nothing", "null"),
+                        ("free", "42"),
+                        ("undeclared", "42"),
+                    ],
+                )
+                + stop
+            ),
+        ),
+        make(
+            "generated_type_mismatches_stay_text",
+            "content",
+            segs_ids(
+                call(
+                    "lookup",
+                    [("days", "many"), ("ratio", "x"), ("metric", "1"), ("tags", "a"), ("where", "[]")],
+                )
+                + stop
+            ),
+        ),
+        make(
+            "generated_unknown_function",
+            "content",
+            segs_ids(call("not_declared", [("n", "3")]) + stop),
+        ),
+        make(
+            "error_unclosed_think",
+            "reasoning",
+            segs_ids([("never closes", False)] + stop),
+        ),
+        make(
+            "error_unclosed_call",
+            "content",
+            segs_ids(
+                [("<tool_call>\n", True), ("<function=lookup>\n<parameter=zip>\n1\n", False)]
+                + stop
+            ),
+        ),
+        make(
+            "error_malformed_call",
+            "content",
+            segs_ids(
+                [("<tool_call>\n", True), ("not a function call", False), ("</tool_call>", True)]
+                + stop
+            ),
+        ),
+    ]
+    for case in cases:
+        # An error case that is not an error, or the reverse, is a bug here.
+        if case["name"].startswith("error_") != ("error" in case["official"]):
+            raise RuntimeError(f"{case['name']}: unexpected official outcome")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -473,6 +845,10 @@ def main():
             }
         )
 
+    detector = load_detector(directory)
+    encoding = sys.modules[f"{tok.__class__.__module__.rsplit('.', 1)[0]}.encoding_qwen4"]
+    parse_cases = build_parse_cases(directory, tok, encoder, encoding, detector)
+
     record = {
         "generator": {
             "transformers": transformers.__version__,
@@ -499,10 +875,11 @@ def main():
         "cases": cases,
         "special_slots": special_slots,
         "chat_cases": chat_cases,
+        "parse_cases": parse_cases,
     }
     OUTPUT.write_text(json.dumps(record, indent=1, ensure_ascii=True) + "\n")
     print(
-        f"wrote {OUTPUT.relative_to(ROOT)}: {len(cases)} tokenizer cases, {len(chat_cases)} chat cases"
+        f"wrote {OUTPUT.relative_to(ROOT)}: {len(cases)} tokenizer cases, {len(chat_cases)} chat cases, {len(parse_cases)} parse cases"
     )
 
 

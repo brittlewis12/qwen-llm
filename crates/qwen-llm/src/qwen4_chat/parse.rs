@@ -16,27 +16,69 @@
 //!   reasoning or inside a call;
 //! * `</tool_call>` closes only an open call.
 //!
+//! A call is committed only at its `</tool_call>` id; a call still open when
+//! the response ends is reported in [`Parsed::open_block`], never emitted.
+//!
+//! # Call markup
+//!
 //! A call's body is the text between its ids: `\n<function=NAME>\n`,
 //! `<parameter=K>\nV\n</parameter>\n` per parameter, `</function>\n`. It is
-//! matched exactly as the official regexes do (`_TOOLCALL_RE`,
-//! `_PARAMETER_RE`), including their `\r\n` tolerance. A value ends at the
-//! first `\n</parameter>`; text that spells that is not representable in
-//! this format, whatever the parser.
+//! matched as the official regexes do (`_TOOLCALL_RE`, `_PARAMETER_RE`),
+//! including their `\r\n` tolerance, and then held to one more rule the
+//! official parser does not have: **the body must be fully accounted for**.
+//! Whatever lies between, before or after the parameter matches must be
+//! whitespace. The official `finditer` skips such text silently, so a value
+//! containing `\n</parameter>` (which ends the value there) would leave its
+//! tail behind and still run as a shorter argument; here the call is
+//! malformed. A value still cannot contain `\n</parameter>`, whatever the
+//! parser: that is a limit of the format, and text that forges a whole
+//! `</parameter>\n<parameter=x>` sequence inside a value is indistinguishable
+//! from real parameters.
+//!
+//! # Malformed calls do not end the parse
+//!
+//! A closed call whose markup is wrong, whose body has leftover text, or
+//! that exceeds [`ParserLimits::max_call_bytes`] is reported as
+//! [`Event::MalformedCall`] (raw text and reason) and the parser continues in
+//! the after-call state, so later valid calls survive; policy is the caller's.
+//! The official parser raises on the first such call and returns nothing.
+//!
+//! # Partial results
+//!
+//! [`ResponseParser::finish`] always returns what was parsed
+//! ([`Parsed`]): reasoning, content, calls, malformed calls, the
+//! [`Termination`] (which stop id, or none because the ids ran out) and the
+//! block still open when it ended ([`OpenBlock`]). [`Parsed::error`] gives
+//! the official parser's strict view of the same response.
+//!
+//! # Values
 //!
 //! Values are coerced by the request's tool schema, the detector's rules
 //! (`qwen4_detector.py`) with one difference: a parameter with no schema
 //! stays a string, where the detector (and the official id parser) would
 //! `json.loads` it. A `string`-typed parameter stays a string even when it
 //! looks like `75001`; other declared types parse as JSON and keep the raw
-//! text when the value is not of that type.
+//! text when the value is not of that type. A call carries `declared` (its
+//! function is among the request's tools; unknown names pass through) and
+//! `duplicate_keys` (a key written more than once: the official parser keeps
+//! the last value at the first position, and so do `arguments`, but the call
+//! is flagged and the caller decides).
 //!
-//! Text after the first call is not content (the official parser discards
-//! it): non-whitespace text between or after calls is reported as
-//! [`Event::AfterCall`] and in [`Parsed::after_call_text`], never in
-//! `content`.
+//! # Text after a call
+//!
+//! Text after the first call is not content. The official parser discards
+//! it; here non-whitespace text between or after calls is a diagnostic,
+//! [`Event::AfterCall`] and [`Parsed::after_call_text`], and never reaches
+//! `content` (whitespace is dropped). Existing serve takes the other
+//! side of the same trade: `open_responses/tool_parse.rs` keeps "no salvage",
+//! so any deviation after the first `<tool_call>` yields zero calls and the
+//! whole emission stays visible text. A caller that wants that behavior
+//! can treat a non-empty `after_call_text` or any malformed call as failure.
 
 use super::input::{Tools, python_dumps};
-use super::{STOP_IDS, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID};
+use super::{
+    STOP_IDS, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID, python_space,
+};
 use crate::tokenizer::{TokError, Tokenize};
 use crate::tool_schema::decode_json;
 use serde_json::{Map, Number, Value};
@@ -69,11 +111,43 @@ pub enum ResponseStart {
     Body,
 }
 
+/// Bounds the parser enforces itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParserLimits {
+    /// The most bytes one call may hold between its ids. A larger call is
+    /// not buffered past the limit and ends as a malformed call
+    /// ([`MalformedKind::TooLarge`]). Serve sizes its tool block ceiling from
+    /// the request (`OutputByteCeiling::from_tokens_and_piece`, the
+    /// request's token budget times its largest piece); a call can never
+    /// exceed that, so passing the same number makes this a backstop and a
+    /// smaller number a per-call policy.
+    pub max_call_bytes: usize,
+}
+
+impl ParserLimits {
+    pub const fn max_call_bytes(max_call_bytes: usize) -> Self {
+        Self { max_call_bytes }
+    }
+
+    /// No call limit: for tests and offline parsing of trusted ids.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_call_bytes: usize::MAX,
+        }
+    }
+}
+
 /// A call as generated: values already coerced by the request's schema.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCallOut {
     pub name: String,
     pub arguments: Map<String, Value>,
+    /// The function is declared in the request's tools. Unknown names pass
+    /// through: refusing them is the caller's policy.
+    pub declared: bool,
+    /// Keys written more than once, in first-seen order. `arguments` keeps
+    /// the last value at the first position, as the official parser does.
+    pub duplicate_keys: Vec<String>,
 }
 
 impl ToolCallOut {
@@ -81,6 +155,26 @@ impl ToolCallOut {
     pub fn arguments_json(&self) -> Result<String, super::ChatError> {
         python_dumps(&Value::Object(self.arguments.clone()))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MalformedKind {
+    /// The call is not `\n<function=NAME>\n ... </function>\n`.
+    Markup,
+    /// Text that is not whitespace lies outside the parameters.
+    LeftoverText,
+    /// The call exceeded [`ParserLimits::max_call_bytes`].
+    TooLarge,
+}
+
+/// A closed call that could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MalformedCall {
+    pub kind: MalformedKind,
+    pub detail: String,
+    /// The decoded text between the call's ids; empty for [`MalformedKind::TooLarge`],
+    /// which is not retained.
+    pub raw: String,
 }
 
 /// One incremental result. Text events are deltas in generation order;
@@ -93,22 +187,78 @@ pub enum Event {
     Content(String),
     /// A complete call, at its `</tool_call>`.
     ToolCall(ToolCallOut),
-    /// Non-whitespace text after the first call, released when the next call
-    /// opens or the response ends.
+    /// A closed call that could not be read; parsing continues after it.
+    MalformedCall(MalformedCall),
+    /// Non-whitespace text after the first call (a diagnostic, never
+    /// content), released when the next call opens or the response ends.
     AfterCall(String),
 }
 
-/// The whole response, shaped like the official parser's result.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Why the ids ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    /// A stop id: `<|im_end|>` or `<|endoftext|>`.
+    Stop(i32),
+    /// No stop id: the token budget ran out, or the stream was cut.
+    Exhausted,
+}
+
+/// A block that was still open when the response ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenBlock {
+    /// `</think>` never came. Reasoning so far is in [`Parsed::reasoning`].
+    Think,
+    /// `</tool_call>` never came. The call is not emitted; its text so far is
+    /// kept for diagnostics (empty if it exceeded the call limit).
+    ToolCall { partial: String },
+}
+
+/// The whole response, shaped like the official parser's result plus what
+/// the official parser would have thrown away.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Parsed {
     /// `Some` once a think block was open (possibly empty), else `None`.
     pub reasoning: Option<String>,
     /// Text before the first call; `None` when empty.
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCallOut>,
+    /// Closed calls that could not be read, in order.
+    pub malformed_calls: Vec<MalformedCall>,
+    /// Non-whitespace text after the first call (a diagnostic).
     pub after_call_text: String,
+    pub termination: Termination,
+    pub open_block: Option<OpenBlock>,
 }
 
+impl Parsed {
+    /// The official parser's view: its first error, if it would have raised.
+    /// An open think block or call comes before malformed calls only when
+    /// nothing malformed precedes it; calls are in generation order and an
+    /// open block is always last.
+    pub fn error(&self) -> Option<ParseError> {
+        if let Some(bad) = self.malformed_calls.first() {
+            return Some(ParseError::MalformedToolCall {
+                reason: bad.detail.clone(),
+                raw: bad.raw.clone(),
+            });
+        }
+        match &self.open_block {
+            Some(OpenBlock::Think) => Some(ParseError::IncompleteThink),
+            Some(OpenBlock::ToolCall { partial }) => Some(ParseError::IncompleteToolCall {
+                partial: partial.clone(),
+            }),
+            None => None,
+        }
+    }
+
+    /// Nothing is open, nothing is malformed, and nothing followed a call.
+    pub fn is_clean(&self) -> bool {
+        self.error().is_none() && self.after_call_text.is_empty()
+    }
+}
+
+/// The strict (official) classification of a response, and the one failure
+/// of the token source, which is not a statement about the model's output.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
     #[error("incomplete assistant block: missing </think> control ID")]
@@ -121,13 +271,12 @@ pub enum ParseError {
     Token(String),
 }
 
-/// What [`ResponseParser::finish`] produces: the last text events, and the
-/// parse (strict like the official parser: an unclosed think block or call is
-/// an error).
+/// What [`ResponseParser::finish`] produces: the last text events and
+/// everything parsed so far.
 #[derive(Debug)]
 pub struct Finish {
     pub events: Vec<Event>,
-    pub result: Result<Parsed, ParseError>,
+    pub parsed: Parsed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,21 +292,24 @@ enum State {
 pub struct ResponseParser<'a, T: TokenBytes + ?Sized> {
     tokens: &'a T,
     schemas: Schemas,
+    limits: ParserLimits,
     state: State,
-    ended: bool,
-    failed: Option<ParseError>,
+    stop: Option<i32>,
     /// Bytes of the current text channel that may end mid-character.
     pending: Vec<u8>,
     call_bytes: Vec<u8>,
+    call_len: usize,
+    call_oversize: bool,
     reasoning: Option<String>,
     content: String,
     calls: Vec<ToolCallOut>,
+    malformed: Vec<MalformedCall>,
     after_call: String,
     after_call_total: String,
 }
 
 impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
-    pub fn new(tokens: &'a T, start: ResponseStart, tools: &Tools) -> Self {
+    pub fn new(tokens: &'a T, start: ResponseStart, tools: &Tools, limits: ParserLimits) -> Self {
         let (state, reasoning) = match start {
             ResponseStart::Reasoning => (State::Reasoning, Some(String::new())),
             ResponseStart::Content => (State::Content, None),
@@ -166,14 +318,17 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
         Self {
             tokens,
             schemas: Schemas::new(tools),
+            limits,
             state,
-            ended: false,
-            failed: None,
+            stop: None,
             pending: Vec::new(),
             call_bytes: Vec::new(),
+            call_len: 0,
+            call_oversize: false,
             reasoning,
             content: String::new(),
             calls: Vec::new(),
+            malformed: Vec::new(),
             after_call: String::new(),
             after_call_total: String::new(),
         }
@@ -182,16 +337,20 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
     /// True once a stop id was seen; later ids are ignored, as the official
     /// parser truncates at the first `<|im_end|>`.
     pub fn ended(&self) -> bool {
-        self.ended
+        self.stop.is_some()
     }
 
-    /// Feed one generated id. A malformed call fails the parser for good.
+    /// Bytes of the open call currently buffered.
+    #[cfg(test)]
+    pub(super) fn buffered_call_bytes(&self) -> usize {
+        self.call_bytes.len()
+    }
+
+    /// Feed one generated id. Only the token source can fail; anything the
+    /// model wrote is reported through events and [`Parsed`].
     pub fn push(&mut self, id: i32) -> Result<Vec<Event>, ParseError> {
-        if let Some(error) = &self.failed {
-            return Err(error.clone());
-        }
         let mut events = Vec::new();
-        if self.ended {
+        if self.ended() {
             return Ok(events);
         }
         if self.state == State::Start {
@@ -203,8 +362,10 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
             self.state = State::Content;
         }
         if STOP_IDS.contains(&id) {
-            self.flush(&mut events);
-            self.ended = true;
+            if self.state != State::InCall {
+                self.flush(&mut events);
+            }
+            self.stop = Some(id);
             return Ok(events);
         }
         match (self.state, id) {
@@ -216,22 +377,41 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
                 self.flush(&mut events);
                 self.state = State::InCall;
                 self.call_bytes.clear();
+                self.call_len = 0;
+                self.call_oversize = false;
             }
             (State::InCall, TOOL_CALL_CLOSE_ID) => {
-                let raw = String::from_utf8_lossy(&self.call_bytes).into_owned();
+                let outcome = if self.call_oversize {
+                    Err(MalformedCall {
+                        kind: MalformedKind::TooLarge,
+                        detail: format!(
+                            "the call holds {} bytes, over the limit of {}",
+                            self.call_len, self.limits.max_call_bytes
+                        ),
+                        raw: String::new(),
+                    })
+                } else {
+                    let raw = String::from_utf8_lossy(&self.call_bytes).into_owned();
+                    parse_call(&raw, &self.schemas).map_err(|(kind, detail)| MalformedCall {
+                        kind,
+                        detail,
+                        raw,
+                    })
+                };
                 self.call_bytes.clear();
-                match parse_call(&raw, &self.schemas) {
+                self.call_len = 0;
+                self.call_oversize = false;
+                match outcome {
                     Ok(call) => {
                         self.calls.push(call.clone());
                         events.push(Event::ToolCall(call));
-                        self.state = State::AfterCall;
                     }
-                    Err(reason) => {
-                        let error = ParseError::MalformedToolCall { reason, raw };
-                        self.failed = Some(error.clone());
-                        return Err(error);
+                    Err(bad) => {
+                        self.malformed.push(bad.clone());
+                        events.push(Event::MalformedCall(bad));
                     }
                 }
+                self.state = State::AfterCall;
             }
             _ => {
                 let bytes = self
@@ -239,7 +419,15 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
                     .token_bytes(id)
                     .map_err(|e| ParseError::Token(e.to_string()))?;
                 if self.state == State::InCall {
-                    self.call_bytes.extend_from_slice(&bytes);
+                    self.call_len = self.call_len.saturating_add(bytes.len());
+                    if !self.call_oversize {
+                        if self.call_len > self.limits.max_call_bytes {
+                            self.call_oversize = true;
+                            self.call_bytes = Vec::new();
+                        } else {
+                            self.call_bytes.extend_from_slice(&bytes);
+                        }
+                    }
                 } else {
                     self.pending.extend_from_slice(&bytes);
                     self.drain(&mut events, false);
@@ -250,25 +438,29 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
     }
 
     /// End the response (a stop id, the token budget, or the stream's end).
+    /// Nothing parsed so far is lost; a call still open is not emitted.
     pub fn finish(mut self) -> Finish {
         let mut events = Vec::new();
         if self.state != State::InCall {
             self.flush(&mut events);
         }
-        let result = match (&self.failed, self.state) {
-            (Some(error), _) => Err(error.clone()),
-            (None, State::Reasoning) => Err(ParseError::IncompleteThink),
-            (None, State::InCall) => Err(ParseError::IncompleteToolCall {
+        let open_block = match self.state {
+            State::Reasoning => Some(OpenBlock::Think),
+            State::InCall => Some(OpenBlock::ToolCall {
                 partial: String::from_utf8_lossy(&self.call_bytes).into_owned(),
             }),
-            (None, _) => Ok(Parsed {
-                reasoning: self.reasoning.take(),
-                content: (!self.content.is_empty()).then(|| std::mem::take(&mut self.content)),
-                tool_calls: std::mem::take(&mut self.calls),
-                after_call_text: std::mem::take(&mut self.after_call_total),
-            }),
+            _ => None,
         };
-        Finish { events, result }
+        let parsed = Parsed {
+            reasoning: self.reasoning.take(),
+            content: (!self.content.is_empty()).then(|| std::mem::take(&mut self.content)),
+            tool_calls: std::mem::take(&mut self.calls),
+            malformed_calls: std::mem::take(&mut self.malformed),
+            after_call_text: std::mem::take(&mut self.after_call_total),
+            termination: self.stop.map_or(Termination::Exhausted, Termination::Stop),
+            open_block,
+        };
+        Finish { events, parsed }
     }
 
     /// Release held bytes (a character cut short becomes U+FFFD, as lossy
@@ -340,30 +532,38 @@ pub fn parse_ids<T: TokenBytes + ?Sized>(
     tokens: &T,
     start: ResponseStart,
     tools: &Tools,
+    limits: ParserLimits,
     ids: &[i32],
 ) -> Result<Parsed, ParseError> {
-    let mut parser = ResponseParser::new(tokens, start, tools);
+    let mut parser = ResponseParser::new(tokens, start, tools, limits);
     for &id in ids {
         parser.push(id)?;
         if parser.ended() {
             break;
         }
     }
-    parser.finish().result
+    Ok(parser.finish().parsed)
 }
 
 // ---- call markup ---------------------------------------------------------
 
+type Fault = (MalformedKind, String);
+
+fn markup(detail: &str) -> Fault {
+    (MalformedKind::Markup, detail.to_owned())
+}
+
 /// `_TOOLCALL_RE.fullmatch("<tool_call>" + text + "</tool_call>")`, then
-/// `_parse_parameters`. `text` is the decoded text between the two ids.
-fn parse_call(text: &str, schemas: &Schemas) -> Result<ToolCallOut, String> {
+/// `_parse_parameters` with the body fully accounted for. `text` is the
+/// decoded text between the two ids.
+fn parse_call(text: &str, schemas: &Schemas) -> Result<ToolCallOut, Fault> {
     let rest = text
         .strip_prefix("\r\n")
         .or_else(|| text.strip_prefix('\n'))
-        .ok_or("the call does not start with a newline")?;
+        .ok_or_else(|| markup("the call does not start with a newline"))?;
     let rest = rest
         .strip_prefix("<function=")
-        .ok_or("the call has no <function=NAME> line")?;
+        .ok_or_else(|| markup("the call has no <function=NAME> line"))?;
     // The name is lazy: it ends at the first `>` that ends the line.
     let (name, after) = rest
         .match_indices('>')
@@ -373,23 +573,32 @@ fn parse_call(text: &str, schemas: &Schemas) -> Result<ToolCallOut, String> {
                 .or_else(|| tail.strip_prefix('\n'))
                 .map(|after| (&rest[..at], after))
         })
-        .ok_or("the function line is not terminated")?;
+        .ok_or_else(|| markup("the function line is not terminated"))?;
     let body = after
         .strip_suffix("</function>\r\n")
         .or_else(|| after.strip_suffix("</function>\n"))
-        .ok_or("the call does not end with </function>")?;
+        .ok_or_else(|| markup("the call does not end with </function>"))?;
     if name.is_empty() {
-        return Err("the function name is empty".into());
+        return Err(markup("the function name is empty"));
     }
     let properties = schemas.0.get(name);
     let mut arguments = Map::new();
-    for (key, raw) in parameters(body) {
+    let mut duplicate_keys: Vec<String> = Vec::new();
+    for (key, raw) in parameters(body)? {
         let schema = properties.and_then(|properties| properties.get(key));
-        arguments.insert(key.to_owned(), coerce(raw, schema));
+        if arguments
+            .insert(key.to_owned(), coerce(raw, schema))
+            .is_some()
+            && !duplicate_keys.iter().any(|seen| seen == key)
+        {
+            duplicate_keys.push(key.to_owned());
+        }
     }
     Ok(ToolCallOut {
         name: name.to_owned(),
         arguments,
+        declared: properties.is_some(),
+        duplicate_keys,
     })
 }
 
@@ -398,19 +607,43 @@ fn parse_call(text: &str, schemas: &Schemas) -> Result<ToolCallOut, String> {
 /// directly after the previous one's `</parameter>` needs the newline the
 /// format puts between them, which is why the format ends each parameter with
 /// `\n` and each match may begin with one.
-fn parameters(body: &str) -> Vec<(&str, &str)> {
+///
+/// Unlike `finditer`, text outside the matches (before the first, between
+/// them, after the last) must be whitespace; anything else is an error.
+fn parameters(body: &str) -> Result<Vec<(&str, &str)>, Fault> {
     const OPEN: &str = "<parameter=";
     const CLOSE: &str = "</parameter>";
+    let leftover = |gap: &str| {
+        if gap.trim_matches(python_space).is_empty() {
+            Ok(())
+        } else {
+            Err((
+                MalformedKind::LeftoverText,
+                format!("text outside the parameters: {gap:?}"),
+            ))
+        }
+    };
     let mut found = Vec::new();
     let mut search = 0;
+    let mut accounted = 0;
     while search <= body.len() {
         // Leftmost start at or after `search`: a newline before an opener, or
         // an opener at the very start of the body.
-        let Some(key_start) = body[search..].match_indices(OPEN).find_map(|(at, _)| {
+        let Some((start, key_start)) = body[search..].match_indices(OPEN).find_map(|(at, _)| {
             let at = search + at;
             // The newline must not belong to the previous match.
             let starts = at == 0 || (at > search && body[..at].ends_with('\n'));
-            starts.then_some(at + OPEN.len())
+            if !starts {
+                return None;
+            }
+            let start = if at == 0 {
+                0
+            } else if body[..at].ends_with("\r\n") && at - 2 >= search {
+                at - 2
+            } else {
+                at - 1
+            };
+            Some((start, at + OPEN.len()))
         }) else {
             break;
         };
@@ -445,10 +678,13 @@ fn parameters(body: &str) -> Vec<(&str, &str)> {
         let Some((value_end, end)) = close else {
             break;
         };
+        leftover(&body[accounted..start])?;
         found.push((&body[key_start..key_end], &body[value_start..value_end]));
         search = end;
+        accounted = end;
     }
-    found
+    leftover(&body[accounted..])?;
+    Ok(found)
 }
 
 // ---- schema coercion ---------------------------------------------------

@@ -145,7 +145,11 @@ fn call_ids(name: &str, params: &[(&str, &str)]) -> Vec<i32> {
 }
 
 fn parse(start: ResponseStart, tools: &Tools, ids: &[i32]) -> Result<Parsed, ParseError> {
-    parse_ids(&Bytes::new(), start, tools, ids)
+    let parsed = parse_ids(&Bytes::new(), start, tools, ParserLimits::unbounded(), ids)?;
+    match parsed.error() {
+        Some(error) => Err(error),
+        None => Ok(parsed),
+    }
 }
 
 fn args(call: &ToolCallOut) -> String {
@@ -627,7 +631,12 @@ fn rendered_assistant_turns_parse_back_through_ids() {
 fn reasoning_then_content_streams_as_deltas() {
     let tools = Tools::none();
     let tokenizer = Bytes::new();
-    let mut parser = ResponseParser::new(&tokenizer, ResponseStart::Reasoning, &tools);
+    let mut parser = ResponseParser::new(
+        &tokenizer,
+        ResponseStart::Reasoning,
+        &tools,
+        ParserLimits::unbounded(),
+    );
     let input = ids(&[
         Piece::T("think é"),
         Piece::Id(THINK_CLOSE_ID),
@@ -658,7 +667,7 @@ fn reasoning_then_content_streams_as_deltas() {
         }),
         "\n\nanswer"
     );
-    let parsed = finish.result.unwrap();
+    let parsed = finish.parsed;
     // Verbatim: trimming is the caller's policy.
     assert_eq!(parsed.reasoning.as_deref(), Some("think é"));
     assert_eq!(parsed.content.as_deref(), Some("\n\nanswer"));
@@ -668,7 +677,12 @@ fn reasoning_then_content_streams_as_deltas() {
 fn a_character_split_across_tokens_is_held_until_complete() {
     let tools = Tools::none();
     let tokenizer = Bytes::new();
-    let mut parser = ResponseParser::new(&tokenizer, ResponseStart::Content, &tools);
+    let mut parser = ResponseParser::new(
+        &tokenizer,
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+    );
     // "é" is two ids; the first emits nothing.
     let bytes = Bytes::text("aéb");
     let mut seen = Vec::new();
@@ -680,7 +694,12 @@ fn a_character_split_across_tokens_is_held_until_complete() {
     assert_eq!(seen[2], [Event::Content("é".into())]);
     assert_eq!(seen[3], [Event::Content("b".into())]);
     // A character cut off at the end is U+FFFD, as lossy decoding gives.
-    let mut parser = ResponseParser::new(&tokenizer, ResponseStart::Content, &tools);
+    let mut parser = ResponseParser::new(
+        &tokenizer,
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+    );
     parser.push(0xC3).unwrap();
     let finish = parser.finish();
     assert_eq!(finish.events, [Event::Content("\u{FFFD}".into())]);
@@ -712,7 +731,18 @@ fn immediate_close_off_mode_and_stops() {
         assert_eq!(stopped.content.as_deref(), Some("a"));
     }
     let empty = parse(ResponseStart::Content, &tools, &[]).unwrap();
-    assert_eq!(empty, Parsed::default());
+    assert_eq!(
+        empty,
+        Parsed {
+            reasoning: None,
+            content: None,
+            tool_calls: vec![],
+            malformed_calls: vec![],
+            after_call_text: String::new(),
+            termination: Termination::Exhausted,
+            open_block: None,
+        }
+    );
 }
 
 #[test]
@@ -786,7 +816,12 @@ fn adjacent_parallel_calls_and_text_after_calls() {
     input.extend(call_ids("get_weather", &[]));
     input.extend(ids(&[Piece::T("trailing words")]));
     let tokenizer = Bytes::new();
-    let mut parser = ResponseParser::new(&tokenizer, ResponseStart::Content, &tools);
+    let mut parser = ResponseParser::new(
+        &tokenizer,
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+    );
     let mut events = Vec::new();
     for id in input {
         events.extend(parser.push(id).unwrap());
@@ -798,11 +833,12 @@ fn adjacent_parallel_calls_and_text_after_calls() {
         .map(|e| match e {
             Event::ToolCall(_) => "call",
             Event::AfterCall(_) => "after",
+            Event::MalformedCall(_) => "malformed",
             Event::Content(_) | Event::Reasoning(_) => "text",
         })
         .collect();
     assert_eq!(kinds, ["call", "call", "after"]);
-    let parsed = finish.result.unwrap();
+    let parsed = finish.parsed;
     assert_eq!(parsed.content, None);
     assert_eq!(parsed.after_call_text, "trailing words");
 }
@@ -910,8 +946,12 @@ fn call_markup_follows_the_official_patterns() {
     .unwrap();
     assert_eq!(args(&parsed.tool_calls[0]), r#"{"city": "b", "zip": "z"}"#);
     // The known limit of the format: a value cannot contain "\n</parameter>".
-    let parsed = one(&call_text("get_weather", &[("city", "a\n</parameter>\nb")])).unwrap();
-    assert_eq!(parsed.tool_calls[0].arguments["city"], json!("a"));
+    // Its tail is left over, which makes the call malformed instead of a
+    // shorter argument that still runs.
+    assert!(matches!(
+        one(&call_text("get_weather", &[("city", "a\n</parameter>\nb")])),
+        Err(ParseError::MalformedToolCall { .. })
+    ));
     // Malformed markup is an error carrying the raw call text.
     for bad in [
         "<function=get_weather>\n</function>\n",
@@ -928,18 +968,39 @@ fn call_markup_follows_the_official_patterns() {
 }
 
 #[test]
-fn a_failed_parser_stays_failed_and_unclosed_blocks_are_errors() {
+fn a_malformed_call_does_not_end_the_parse_and_unclosed_blocks_are_errors() {
     let tools = Tools::none();
     let tokenizer = Bytes::new();
-    let mut parser = ResponseParser::new(&tokenizer, ResponseStart::Content, &tools);
-    parser.push(TOOL_CALL_OPEN_ID).unwrap();
-    for id in Bytes::text("junk") {
-        parser.push(id).unwrap();
+    let mut parser = ResponseParser::new(
+        &tokenizer,
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+    );
+    let mut events = Vec::new();
+    for id in call_ids("junk", &[]).into_iter().take(1) {
+        events.extend(parser.push(id).unwrap());
     }
-    let error = parser.push(TOOL_CALL_CLOSE_ID).unwrap_err();
-    assert!(matches!(error, ParseError::MalformedToolCall { .. }));
-    assert_eq!(parser.push(1).unwrap_err(), error);
-    assert_eq!(parser.finish().result.unwrap_err(), error);
+    for id in Bytes::text("junk") {
+        events.extend(parser.push(id).unwrap());
+    }
+    events.extend(parser.push(TOOL_CALL_CLOSE_ID).unwrap());
+    assert!(matches!(
+        events.as_slice(),
+        [Event::MalformedCall(bad)] if bad.raw == "junk" && bad.kind == MalformedKind::Markup
+    ));
+    // A later valid call survives; the response is not clean.
+    for id in call_ids("f", &[("a", "1")]) {
+        events.extend(parser.push(id).unwrap());
+    }
+    let parsed = parser.finish().parsed;
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.malformed_calls.len(), 1);
+    assert!(matches!(
+        parsed.error(),
+        Some(ParseError::MalformedToolCall { .. })
+    ));
+    assert!(!parsed.is_clean());
 
     let unclosed = parse(ResponseStart::Reasoning, &tools, &Bytes::text("hmm"));
     assert_eq!(unclosed.unwrap_err(), ParseError::IncompleteThink);
@@ -956,6 +1017,207 @@ fn a_failed_parser_stays_failed_and_unclosed_blocks_are_errors() {
         parse(ResponseStart::Content, &tools, &[999_999]),
         Err(ParseError::Token(_))
     ));
+}
+
+fn parse_all(start: ResponseStart, tools: &Tools, limits: ParserLimits, ids: &[i32]) -> Parsed {
+    parse_ids(&Bytes::new(), start, tools, limits, ids).unwrap()
+}
+
+#[test]
+fn truncation_keeps_everything_parsed_so_far() {
+    let tools = weather_tools();
+    let mut input = ids(&[
+        Piece::T("plan"),
+        Piece::Id(THINK_CLOSE_ID),
+        Piece::T("Okay."),
+    ]);
+    input.extend(call_ids("get_weather", &[("city", "Paris")]));
+    let cut = call_ids("get_weather", &[("city", "Oslo")]);
+    input.extend(&cut[..cut.len() - 1]);
+    // Cut by a stop id inside the second call.
+    let mut stopped = input.clone();
+    stopped.push(IM_END_ID);
+    let parsed = parse_all(
+        ResponseStart::Reasoning,
+        &tools,
+        ParserLimits::unbounded(),
+        &stopped,
+    );
+    assert_eq!(parsed.termination, Termination::Stop(IM_END_ID));
+    assert_eq!(parsed.reasoning.as_deref(), Some("plan"));
+    assert_eq!(parsed.content.as_deref(), Some("Okay."));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert!(
+        matches!(&parsed.open_block, Some(OpenBlock::ToolCall { partial }) if partial.contains("Oslo"))
+    );
+    assert!(matches!(
+        parsed.error(),
+        Some(ParseError::IncompleteToolCall { .. })
+    ));
+    // Cut by the token budget: the same result with a different reason.
+    let parsed = parse_all(
+        ResponseStart::Reasoning,
+        &tools,
+        ParserLimits::unbounded(),
+        &input,
+    );
+    assert_eq!(parsed.termination, Termination::Exhausted);
+    assert_eq!(parsed.tool_calls.len(), 1);
+    // Cut inside reasoning: the reasoning so far survives.
+    let parsed = parse_all(
+        ResponseStart::Reasoning,
+        &tools,
+        ParserLimits::unbounded(),
+        &Bytes::text("half a thou"),
+    );
+    assert_eq!(parsed.reasoning.as_deref(), Some("half a thou"));
+    assert_eq!(parsed.open_block, Some(OpenBlock::Think));
+    assert_eq!(parsed.error(), Some(ParseError::IncompleteThink));
+    // `<|endoftext|>` stops too.
+    let parsed = parse_all(
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+        &ids(&[Piece::T("a"), Piece::Id(ENDOFTEXT_ID)]),
+    );
+    assert_eq!(parsed.termination, Termination::Stop(ENDOFTEXT_ID));
+}
+
+#[test]
+fn leftover_text_inside_a_call_is_malformed_but_whitespace_is_not() {
+    let tools = weather_tools();
+    let one = |text: &str| {
+        let mut input = vec![TOOL_CALL_OPEN_ID];
+        input.extend(Bytes::text(text));
+        input.push(TOOL_CALL_CLOSE_ID);
+        parse_all(
+            ResponseStart::Content,
+            &tools,
+            ParserLimits::unbounded(),
+            &input,
+        )
+    };
+    let kind = |text: &str| one(text).malformed_calls.first().map(|bad| bad.kind);
+    // A value that contains "\n</parameter>" leaves its tail behind.
+    assert_eq!(
+        kind(
+            "\n<function=get_weather>\n<parameter=city>\nA\n</parameter>\nrm -rf /\n</parameter>\n</function>\n"
+        ),
+        Some(MalformedKind::LeftoverText)
+    );
+    assert_eq!(
+        kind("\n<function=get_weather>\nstray\n<parameter=city>\nA\n</parameter>\n</function>\n"),
+        Some(MalformedKind::LeftoverText)
+    );
+    // An unclosed parameter is leftover too.
+    assert_eq!(
+        kind("\n<function=get_weather>\n<parameter=city>\nA\n</function>\n"),
+        Some(MalformedKind::LeftoverText)
+    );
+    // An indented parameter is not a parameter to the official pattern
+    // (which skips it); here its loss is an error.
+    assert_eq!(
+        kind("\n<function=get_weather>\n \t<parameter=city>\nA\n</parameter>\n</function>\n"),
+        Some(MalformedKind::LeftoverText)
+    );
+    // Whitespace around and between parameters, and a missing final newline,
+    // are tolerated.
+    for ok in [
+        "\n<function=get_weather>\n<parameter=city>\nA\n</parameter></function>\n",
+        "\n<function=get_weather>\n\n\n<parameter=city>\nA\n</parameter>\n\n\n</function>\n",
+    ] {
+        let parsed = one(ok);
+        assert!(parsed.is_clean(), "{ok:?}: {:?}", parsed.malformed_calls);
+        assert_eq!(args(&parsed.tool_calls[0]), r#"{"city": "A"}"#, "{ok:?}");
+    }
+}
+
+#[test]
+fn calls_carry_declared_and_duplicate_flags() {
+    let tools = weather_tools();
+    let parsed = parse_all(
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+        &[
+            call_ids(
+                "get_weather",
+                &[("city", "a"), ("zip", "z"), ("city", "b"), ("city", "c")],
+            ),
+            call_ids("rm_everything", &[("path", "/")]),
+        ]
+        .concat(),
+    );
+    let (known, unknown) = (&parsed.tool_calls[0], &parsed.tool_calls[1]);
+    assert!(known.declared && unknown.declared == false);
+    assert_eq!(known.duplicate_keys, ["city"]);
+    // Last value at the first position, as the official parser does.
+    assert_eq!(args(known), r#"{"city": "c", "zip": "z"}"#);
+    assert_eq!(unknown.name, "rm_everything");
+    assert!(unknown.duplicate_keys.is_empty());
+}
+
+#[test]
+fn an_oversize_call_is_malformed_and_not_retained() {
+    let tools = weather_tools();
+    let big = "x".repeat(500);
+    let mut input = ids(&[Piece::T("hi")]);
+    input.extend(call_ids("get_weather", &[("city", &big)]));
+    input.extend(call_ids("get_weather", &[("city", "ok")]));
+    let tokenizer = Bytes::new();
+    let mut parser = ResponseParser::new(
+        &tokenizer,
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::max_call_bytes(200),
+    );
+    for id in input {
+        parser.push(id).unwrap();
+        // Nothing past the limit is buffered.
+        assert!(parser.buffered_call_bytes() <= 200);
+    }
+    let parsed = parser.finish().parsed;
+    assert_eq!(parsed.malformed_calls.len(), 1);
+    let bad = &parsed.malformed_calls[0];
+    assert_eq!(bad.kind, MalformedKind::TooLarge);
+    assert_eq!(bad.raw, "");
+    assert!(bad.detail.contains("limit of 200"), "{}", bad.detail);
+    assert_eq!(args(&parsed.tool_calls[0]), r#"{"city": "ok"}"#);
+    // The limit is exact: a call of exactly that many bytes passes.
+    let exact = call_text("get_weather", &[("city", "ok")]).len();
+    let mut ok = vec![];
+    ok.extend(call_ids("get_weather", &[("city", "ok")]));
+    let parsed = parse_all(
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::max_call_bytes(exact),
+        &ok,
+    );
+    assert!(parsed.is_clean());
+    let parsed = parse_all(
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::max_call_bytes(exact - 1),
+        &ok,
+    );
+    assert_eq!(parsed.malformed_calls.len(), 1);
+}
+
+#[test]
+fn text_after_calls_is_a_diagnostic_never_content() {
+    let tools = weather_tools();
+    let mut input = call_ids("get_weather", &[("city", "a")]);
+    input.extend(Bytes::text("Hope that helps!"));
+    let parsed = parse_all(
+        ResponseStart::Content,
+        &tools,
+        ParserLimits::unbounded(),
+        &input,
+    );
+    assert_eq!(parsed.content, None);
+    assert_eq!(parsed.after_call_text, "Hope that helps!");
+    assert!(!parsed.is_clean());
+    assert_eq!(parsed.tool_calls.len(), 1);
 }
 
 #[test]
@@ -1038,20 +1300,21 @@ fn official_parse_cases_match_by_ids() {
             .iter()
             .map(|v| v.as_i64().unwrap() as i32)
             .collect();
-        let result = parse_ids(&pieces, start, &tools, &input);
+        let result = parse_ids(&pieces, start, &tools, ParserLimits::unbounded(), &input).unwrap();
         let expected = &case["expected"];
         if let Some(kind) = expected.get("error") {
             errors += 1;
-            let got = match result {
-                Err(ParseError::IncompleteThink) => "incomplete_think",
-                Err(ParseError::IncompleteToolCall { .. }) => "incomplete_tool_call",
-                Err(ParseError::MalformedToolCall { .. }) => "malformed_tool_call",
+            let got = match result.error() {
+                Some(ParseError::IncompleteThink) => "incomplete_think",
+                Some(ParseError::IncompleteToolCall { .. }) => "incomplete_tool_call",
+                Some(ParseError::MalformedToolCall { .. }) => "malformed_tool_call",
                 other => panic!("{name}: expected an error, got {other:?}"),
             };
             assert_eq!(got, kind, "{name}");
             continue;
         }
-        let parsed = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = result;
+        assert!(parsed.is_clean(), "{name}: {:?}", parsed.error());
         let got = parsed_json(&parsed);
         assert_eq!(canonical(&got), canonical(expected), "{name}");
         // Against the official parser: the same structure, and the same
@@ -1099,38 +1362,11 @@ fn official_parse_cases_match_by_ids() {
 
 // ---- model witness ------------------------------------------------------------------
 
-/// Id equality against the reference, through the real tokenizer. Enable once
-/// the tokenizer has `encode_ordinary` and admits `pre = "qwen4"`:
-///
-/// 1. replace the body of `Witness::encode_ordinary` with
-///    `self.0.encode_ordinary(text)`;
-/// 2. run with the Qwen4 GGUF reachable through `QWEN_MODEL_SEARCH_PATH`:
-///    `cargo test -p qwen-llm --lib qwen4_chat::tests::witness -- --ignored`.
-///
-/// Until then the stand-in refuses data that yields special ids, so it cannot
-/// pass for the wrong reason.
-struct Witness(crate::tokenizer::NativeTokenizer);
-
-impl SegmentEncoder for Witness {
-    type Error = String;
-
-    fn encode_special(&self, text: &str) -> Result<Vec<i32>, String> {
-        self.0.encode(text, false).map_err(|e| e.to_string())
-    }
-
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>, String> {
-        let ids = self.0.encode(text, false).map_err(|e| e.to_string())?;
-        if ids.iter().any(|&id| id >= ENDOFTEXT_ID) {
-            return Err(format!(
-                "data produced special ids: switch Witness::encode_ordinary to NativeTokenizer::encode_ordinary ({text:?})"
-            ));
-        }
-        Ok(ids)
-    }
-}
-
+/// Id equality against the reference, through the real tokenizer. Run with
+/// the Qwen4 GGUF reachable through `QWEN_MODEL_SEARCH_PATH`:
+/// `cargo test -p qwen-llm --lib qwen4_chat::tests::witness -- --ignored`.
 #[test]
-#[ignore = "model witness: needs the Qwen4 GGUF and NativeTokenizer::encode_ordinary"]
+#[ignore = "model witness: needs the Qwen4 GGUF"]
 fn witness_chat_case_ids_equal_the_reference() {
     const GGUF: crate::test_fixtures::Fixture = crate::test_fixtures::Fixture {
         id: "qwen4-35b-a3b-ud-q4_k_xl",
@@ -1140,10 +1376,9 @@ fn witness_chat_case_ids_equal_the_reference() {
     let path = GGUF.required();
     let source = crate::gguf::GgufFile::open(path).unwrap();
     let tokenizer = crate::tokenizer::NativeTokenizer::from_gguf(&source).unwrap();
-    let witness = Witness(tokenizer);
     let f = fixture();
     for case in f["chat_cases"].as_array().unwrap() {
-        let ids = assemble_ids(&render_case(case), &witness).unwrap();
+        let ids = assemble_ids(&render_case(case), &tokenizer).unwrap();
         assert_eq!(json!(ids), case["ids"], "{}", case["name"]);
     }
 }

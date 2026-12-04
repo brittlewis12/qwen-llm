@@ -32,8 +32,8 @@ mod render;
 
 pub use input::{Message, Role, ToolCall, Tools, parse_messages};
 pub use parse::{
-    Event, Finish, ParseError, Parsed, ResponseParser, ResponseStart, TokenBytes, ToolCallOut,
-    parse_ids,
+    Event, Finish, MalformedCall, MalformedKind, OpenBlock, ParseError, Parsed, ParserLimits,
+    ResponseParser, ResponseStart, Termination, TokenBytes, ToolCallOut, parse_ids,
 };
 pub use render::{Effort, RenderOptions, Segment, render, render_text, resolve_effort};
 
@@ -101,6 +101,19 @@ pub trait SegmentEncoder {
     type Error;
     fn encode_special(&self, text: &str) -> std::result::Result<Vec<i32>, Self::Error>;
     fn encode_ordinary(&self, text: &str) -> std::result::Result<Vec<i32>, Self::Error>;
+}
+
+impl SegmentEncoder for crate::tokenizer::NativeTokenizer {
+    type Error = TokError;
+
+    /// Special-token text becomes control ids; no BOS or EOS is added.
+    fn encode_special(&self, text: &str) -> std::result::Result<Vec<i32>, TokError> {
+        self.encode(text, false)
+    }
+
+    fn encode_ordinary(&self, text: &str) -> std::result::Result<Vec<i32>, TokError> {
+        crate::tokenizer::NativeTokenizer::encode_ordinary(self, text)
+    }
 }
 
 /// Token ids for rendered segments: each segment is encoded on its own, in

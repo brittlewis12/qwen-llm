@@ -164,6 +164,20 @@ fn relative_rms(actual: &[f32], expected: &[f32]) -> f64 {
     (difference / reference.max(1e-30)).sqrt()
 }
 
+fn parity_error(actual: &[f32], expected: &[f32]) -> Result<(f64, f64), &'static str> {
+    if actual.len() != expected.len() {
+        return Err("output length differs");
+    }
+    if actual
+        .iter()
+        .chain(expected)
+        .any(|value| !value.is_finite())
+    {
+        return Err("output contains a NaN or infinity");
+    }
+    Ok((max_abs(actual, expected), relative_rms(actual, expected)))
+}
+
 struct Case {
     kind: GeometryKind,
     histories: &'static [usize],
@@ -241,24 +255,50 @@ fn run_case(
     for (member, &history) in histories.iter().enumerate() {
         let batched = read_f32(&batch_destinations[member]);
         let replay = read_f32(&serial[member].output);
-        let observed = max_abs(&batched, &replay);
-        let rms = relative_rms(&batched, &replay);
-        eprintln!(
-            "qsa_batch_parity {:?} b={b} member={member} history={history} max_abs={observed:.6e} relative_rms={rms:.6e}",
-            case.kind
-        );
-        // Batched norms and batched attention use independent SIMD grids and
-        // reductions, so the outputs are toleranced, not bitwise. The cutoff
-        // defect leaves a stale attention buffer and is orders of magnitude
-        // larger than this bound.
-        if rms > 2e-5 || observed > 2e-4 {
-            failures.push(format!(
-                "{:?} b={b} member={member} history={history}: max_abs={observed:.6e} relative_rms={rms:.6e}",
+        match parity_error(&batched, &replay) {
+            Ok((observed, rms)) => {
+                eprintln!(
+                    "qsa_batch_parity {:?} b={b} member={member} history={history} max_abs={observed:.6e} relative_rms={rms:.6e}",
+                    case.kind
+                );
+                // Batched norms and batched attention use independent SIMD
+                // grids and reductions, so the outputs are toleranced, not
+                // bitwise. The cutoff defect leaves a stale attention buffer
+                // and is orders of magnitude larger than this bound.
+                if rms > 2e-5 || observed > 2e-4 {
+                    failures.push(format!(
+                        "{:?} b={b} member={member} history={history}: max_abs={observed:.6e} relative_rms={rms:.6e}",
+                        case.kind
+                    ));
+                }
+            }
+            Err(reason) => failures.push(format!(
+                "{:?} b={b} member={member} history={history}: {reason}",
                 case.kind
-            ));
+            )),
         }
     }
     failures
+}
+
+#[test]
+fn parity_checker_rejects_non_finite_outputs() {
+    let replay = [0.25_f32, -0.5, 1.0];
+    assert!(parity_error(&replay, &replay).is_ok());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut batched = replay;
+        batched[1] = bad;
+        assert!(
+            parity_error(&batched, &replay).is_err(),
+            "batched {bad} must fail"
+        );
+        let mut serial = replay;
+        serial[1] = bad;
+        assert!(
+            parity_error(&replay, &serial).is_err(),
+            "serial {bad} must fail"
+        );
+    }
 }
 
 #[test]
@@ -296,6 +336,14 @@ fn batched_decode_matches_each_members_serial_replay() {
             histories: &[255, 256, 2_052, 4_096],
         },
         Case {
+            kind: GeometryKind::FlashNext24,
+            histories: &[256, 257, 2_051, 4_096],
+        },
+        Case {
+            kind: GeometryKind::FlashNext24,
+            histories: &[2_052, 2_053, 3_072, 4_096],
+        },
+        Case {
             kind: GeometryKind::Qwen4Sixteen,
             histories: &[255, 4_096],
         },
@@ -318,6 +366,14 @@ fn batched_decode_matches_each_members_serial_replay() {
         Case {
             kind: GeometryKind::Qwen4Sixteen,
             histories: &[255, 256, 2_052, 4_096],
+        },
+        Case {
+            kind: GeometryKind::Qwen4Sixteen,
+            histories: &[256, 257, 2_051, 4_096],
+        },
+        Case {
+            kind: GeometryKind::Qwen4Sixteen,
+            histories: &[2_052, 2_053, 3_072, 4_096],
         },
     ];
 

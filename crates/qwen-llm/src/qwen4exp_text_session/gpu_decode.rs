@@ -194,12 +194,7 @@ pub(crate) fn generate(
     drop(check);
     let inputs = match workspace.gpu_inputs.take() {
         Some(inputs) => Some(inputs),
-        None if max_tokens > 1 => Some(GpuInputs::new(
-            ctx,
-            table,
-            weights.zero_one.ple_config,
-            workspace,
-        )?),
+        None if max_tokens > 1 => Some(GpuInputs::new(ctx, table, weights, workspace)?),
         None => None,
     };
     if let Some(inputs) = &inputs {

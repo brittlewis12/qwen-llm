@@ -1724,14 +1724,20 @@ pub(crate) fn validate_projection_range(
     Ok(())
 }
 
+/// Family admission for token embeddings backed by the common Metal gather.
+pub(crate) const TOKEN_EMBEDDING_DTYPES: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::IQ4_XS,
+    GgmlType::Q6_K,
+    GgmlType::IQ4_NL,
+];
+
 /// Token embedding row-gather dispatch shared by scalar and packed sessions.
 pub(crate) fn token_embedding_kernel_name(dtype: GgmlType) -> Option<&'static str> {
-    match dtype {
-        GgmlType::Q8_0 => Some("kernel_get_rows_q8_0_f32"),
-        GgmlType::IQ4_XS => Some("kernel_get_rows_iq4_xs_f32"),
-        GgmlType::Q6_K => Some("kernel_get_rows_q6_K_f32"),
-        _ => None,
-    }
+    TOKEN_EMBEDDING_DTYPES
+        .contains(&dtype)
+        .then(|| crate::metal::get_rows_pipeline_name(dtype))
+        .flatten()
 }
 
 /// Kernel names every Flash-Next projection dtype must be able to build.

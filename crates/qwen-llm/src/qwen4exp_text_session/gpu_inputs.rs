@@ -2,7 +2,6 @@
 //! their mmap. Per-sequence hashes, history and controls belong to the loop.
 use super::*;
 use crate::metal::{Buffer, MetalGgufBacking};
-use crate::qwen4exp::PleConfig;
 use objc2_metal::{
     MTLArgumentEncoder, MTLComputeCommandEncoder, MTLFunction, MTLLibrary, MTLResourceUsage,
 };
@@ -172,9 +171,22 @@ impl GpuInputs {
     pub(super) fn new(
         ctx: &MetalContext,
         table: PleIq4NlTable<'_>,
-        config: &PleConfig,
+        weights: &Qwen4ExpTextSessionMetalWeights<'_>,
         workspace: &Qwen4ExpTextSessionMetalWorkspace,
     ) -> Result<Self, Qwen4ExpTextSessionError> {
+        if weights.zero_one.layer_zero.token_embedding.dtype == GgmlType::IQ4_NL {
+            return invalid("GPU inputs do not support IQ4_NL token embeddings; use scalar decode");
+        }
+        for moe in [
+            weights.zero_one.layer_zero.moe,
+            weights.zero_one.layer_one_moe,
+        ]
+        .into_iter()
+        .chain(weights.post_ple.iter().map(|block| block.moe))
+        {
+            crate::qwen4exp_moe::validate_non_scalar_experts(moe, "GPU inputs")?;
+        }
+        let config = weights.zero_one.ple_config;
         if !(2..=16).contains(&config.ngram_size) {
             return invalid("GPU PLE requires ngram size 2..=16");
         }

@@ -2226,6 +2226,12 @@ fn validate_and_preflight_packed(
     }
 
     let views = packed.views(&workspace.geometry, tokens)?;
+    let embedding_dtype = weights.zero_one.layer_zero.token_embedding.dtype;
+    if embedding_dtype == GgmlType::IQ4_NL {
+        return invalid(
+            "packed prefill does not support IQ4_NL token embeddings; use scalar decode",
+        );
+    }
     require_projection(
         "packed token embedding",
         weights.zero_one.layer_zero.token_embedding,
@@ -5157,6 +5163,62 @@ mod migrated_text_session_coverage {
         assert_eq!(argmax(&packed_logits), argmax(&scalar_logits));
         assert_eq!(packed.committed_length(), tokens.len() + 1);
         assert_eq!(packed.qsa_committed_lengths(), vec![(3, tokens.len() + 1)]);
+    }
+
+    #[test]
+    fn iq4_nl_embeddings_are_refused_by_packed_prefill_and_gpu_inputs() {
+        let Some(ctx) = context() else { return };
+        let mut fixture = SyntheticFixture::new(&ctx);
+        let tail = TextSessionTailFixture::new(&ctx);
+        let geometry =
+            Qwen4ExpTextSessionMetalGeometry::from_config(&fixture.config, CAPACITY).unwrap();
+        let embedding = quantize_rows(
+            &values(HIDDEN * VOCAB, 17, 0.02, 0.0),
+            GgmlType::IQ4_NL,
+            HIDDEN,
+        );
+        fixture.token = weight_bytes(
+            &ctx,
+            &embedding,
+            vec![HIDDEN as u64, VOCAB as u64],
+            GgmlType::IQ4_NL,
+        );
+        let weights = fixture.text_weights(&tail, &geometry);
+        let mut workspace =
+            Qwen4ExpTextSessionMetalWorkspace::new_for_tests_with_packed(&ctx, geometry.clone())
+                .unwrap();
+        let command = ctx.queue.commandBuffer().unwrap();
+        let encoder = KernelEncoder::begin(&command);
+        let Err(error) = encode_qwen4exp_text_packed(
+            &ctx,
+            &encoder,
+            &[1, 7],
+            0,
+            fixture.table.table(),
+            &weights,
+            &mut workspace,
+        ) else {
+            panic!("packed prefill admitted an IQ4_NL token embedding");
+        };
+        encoder.end();
+        assert!(
+            error
+                .to_string()
+                .contains("packed prefill does not support IQ4_NL token embeddings")
+        );
+        let Err(error) =
+            gpu_inputs::GpuInputs::new(&ctx, fixture.table.table(), &weights, &workspace)
+        else {
+            panic!("GPU inputs admitted an IQ4_NL token embedding");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("GPU inputs do not support IQ4_NL token embeddings")
+        );
+        let (_, logits) = run_text_session(&ctx, &fixture, &tail, &geometry, &mut workspace, 1, 0);
+        assert!(logits.iter().all(|value| value.is_finite()));
+        assert_eq!(workspace.committed_length(), 1);
     }
 
     #[test]

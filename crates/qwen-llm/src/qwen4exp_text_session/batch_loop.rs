@@ -164,7 +164,7 @@ pub(crate) fn generate(
     for member in members.iter_mut() {
         let inputs = match member.gpu_inputs.take() {
             Some(inputs) => inputs,
-            None => GpuInputs::new(ctx, table, config, member)?,
+            None => GpuInputs::new(ctx, table, weights, member)?,
         };
         inputs.reset_history(member);
         gpu_inputs.push(inputs);
@@ -447,7 +447,7 @@ pub(crate) fn step_gpu_inputs(
     for m in members.iter_mut() {
         let inputs = match m.gpu_inputs.take() {
             Some(inputs) => inputs,
-            None => GpuInputs::new(ctx, table, config, m)?,
+            None => GpuInputs::new(ctx, table, weights, m)?,
         };
         inputs.reset_history(m);
         gpu_inputs.push(inputs);
@@ -567,7 +567,7 @@ pub(crate) fn step_gpu_tokens(
     for m in members.iter_mut() {
         let inputs = match m.gpu_inputs.take() {
             Some(inputs) => inputs,
-            None => GpuInputs::new(ctx, table, config, m)?,
+            None => GpuInputs::new(ctx, table, weights, m)?,
         };
         inputs.reset_history(m);
         gpu_inputs.push(inputs);

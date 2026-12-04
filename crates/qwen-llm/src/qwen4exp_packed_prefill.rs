@@ -558,6 +558,11 @@ fn validate_contract(
     )?;
     let residual_mixed = workspace.residual.mixed_view(tokens)?;
 
+    if weights.layer_zero.token_embedding.dtype == GgmlType::IQ4_NL {
+        return invalid(
+            "packed prefill does not support IQ4_NL token embeddings; use scalar decode",
+        );
+    }
     require_projection(
         "packed token embedding",
         weights.layer_zero.token_embedding,

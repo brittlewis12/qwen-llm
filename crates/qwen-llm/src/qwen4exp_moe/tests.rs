@@ -3839,6 +3839,112 @@ fn iq3_xxs_iq4_nl_and_q8_paths_match_nonzero_cpu_dequant() {
     );
 }
 
+#[test]
+fn scalar_k_quant_expert_pairs_match_cpu_dequant() {
+    use GgmlType::{Q4_K, Q5_K, Q6_K, Q8_0};
+
+    let Some(ctx) = metal_context() else { return };
+    let (oracle, values) = parse_oracle();
+    let g = Qwen4ExpMoeMetalGeometry {
+        routed_intermediate_size: 256,
+        ..geometry(&oracle)
+    };
+    let (hidden, inner, shared, experts) = (
+        g.hidden_size,
+        g.routed_intermediate_size,
+        g.shared_intermediate_size,
+        g.expert_count,
+    );
+    let input = oracle_section(&oracle, &values, "input");
+    let router = oracle_section(&oracle, &values, "router");
+    let shared_router = oracle_section(&oracle, &values, "shared_router");
+    let input_gpu = tensor_f32(&ctx, input, vec![hidden as u64]);
+    let router_gpu = weight_f32(&ctx, router, vec![hidden as u64, experts as u64]);
+    let shared_router_gpu = weight_f32(&ctx, shared_router, vec![hidden as u64]);
+    let shared_gate = synthetic_q8_0_bank(hidden, shared, 1, 41);
+    let shared_up = synthetic_q8_0_bank(hidden, shared, 1, 43);
+    let shared_down = synthetic_q8_0_bank(shared, hidden, 1, 47);
+    let shared_gate_gpu =
+        weight_bytes(&ctx, &shared_gate, vec![hidden as u64, shared as u64], Q8_0);
+    let shared_up_gpu = weight_bytes(&ctx, &shared_up, vec![hidden as u64, shared as u64], Q8_0);
+    let shared_down_gpu =
+        weight_bytes(&ctx, &shared_down, vec![shared as u64, hidden as u64], Q8_0);
+    let make_bank = |n_in, n_out, seed, dtype| {
+        let bytes = quantize_rows(&synthetic_f32_bank(n_in, n_out, experts, seed), dtype, n_in);
+        let tensor = weight_bytes(
+            &ctx,
+            &bytes,
+            vec![n_in as u64, n_out as u64, experts as u64],
+            dtype,
+        );
+        (bytes, tensor)
+    };
+
+    let mut workspace = Qwen4ExpMoeMetalWorkspace::new(&ctx, g).unwrap();
+    let packed = Qwen4ExpMoePackedMotorScratch::new(&ctx, g, 2).unwrap();
+    for (gate_dtype, down_dtype) in [(Q4_K, Q5_K), (Q5_K, Q6_K), (Q4_K, Q6_K)] {
+        let (gate, gate_gpu) = make_bank(hidden, inner, 101, gate_dtype);
+        let (up, up_gpu) = make_bank(hidden, inner, 211, gate_dtype);
+        let (down, down_gpu) = make_bank(inner, hidden, 307, down_dtype);
+        let weights = Qwen4ExpMoeMetalWeights {
+            geometry: g,
+            router: &router_gpu,
+            routed_gate: &gate_gpu,
+            routed_up: &up_gpu,
+            routed_down: &down_gpu,
+            shared_router: &shared_router_gpu,
+            shared_gate: &shared_gate_gpu,
+            shared_up: &shared_up_gpu,
+            shared_down: &shared_down_gpu,
+        };
+        let expected = cpu_quantized_moe(CpuQuantizedInputs {
+            geometry: g,
+            input,
+            topk_ids: &oracle.topk_ids,
+            topk_weights: oracle_section(&oracle, &values, "topk_weights"),
+            shared_gate_scalar: oracle_section(&oracle, &values, "shared_gate")[0],
+            routed_gate: &gate,
+            routed_up: &up,
+            routed_dtype: gate_dtype,
+            routed_down: &down,
+            routed_down_dtype: down_dtype,
+            shared_gate: &shared_gate,
+            shared_up: &shared_up,
+            shared_down: &shared_down,
+        });
+        let error = validate_packed_contract(&ctx, &input_gpu, weights, &packed, 2).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("packed prefill does not support routed K-quant experts")
+        );
+        let command = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&command);
+        drop(encode_qwen4exp_moe(&ctx, &enc, &input_gpu, weights, &mut workspace).unwrap());
+        enc.end();
+        command.commit();
+        workspace.release_after().unwrap();
+        assert_eq!(read_i32(&workspace.topk_ids), oracle.topk_ids);
+        for (label, actual, expected) in [
+            ("gate/up", &workspace.routed_inner, &expected.routed_inner),
+            (
+                "down",
+                &workspace.routed_expert_output,
+                &expected.routed_expert_output,
+            ),
+            ("output", &workspace.output, &expected.output),
+        ] {
+            assert_close(
+                &format!("{gate_dtype:?}/{down_dtype:?} {label}"),
+                &read_f32(actual),
+                expected,
+                3e-5,
+                3e-5,
+            );
+        }
+    }
+}
+
 fn stable_topk(logits: &[f32], top_k: usize) -> (Vec<i32>, Vec<f32>) {
     let mut ids = (0..logits.len()).collect::<Vec<_>>();
     ids.sort_by(|&left, &right| {

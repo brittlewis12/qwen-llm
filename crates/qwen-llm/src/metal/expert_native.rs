@@ -24,7 +24,7 @@ use super::*;
 
 /// Actual native shader mapping, shared by all three projection modes.
 /// Unsupported types return None; there is no implicit dtype fallback.
-fn native_pipeline_name(dtype: GgmlType) -> Option<String> {
+pub(crate) fn native_pipeline_name(dtype: GgmlType) -> Option<String> {
     let suffix = match dtype {
         GgmlType::Q2_0 => "q2_0",
         GgmlType::Q2_K => "q2_K",

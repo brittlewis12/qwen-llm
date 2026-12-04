@@ -836,7 +836,7 @@ pub(crate) fn validate_contract(
         weights.token_embedding,
         g.hidden_size,
         g.vocab_size,
-        &[GgmlType::Q8_0, GgmlType::IQ4_XS, GgmlType::Q6_K],
+        crate::qwen4exp_metal::TOKEN_EMBEDDING_DTYPES,
     )?;
     for (name, tensor, dtype, shape) in [
         ("token ID", &workspace.token_id, GgmlType::I32, vec![1]),
@@ -1441,6 +1441,11 @@ mod tests {
     #[test]
     fn q6_k_token_embedding_path_matches_cpu() {
         two_tokens_embedding_path(GgmlType::Q6_K);
+    }
+
+    #[test]
+    fn iq4_nl_token_embedding_path_matches_cpu() {
+        two_tokens_embedding_path(GgmlType::IQ4_NL);
     }
 
     fn two_tokens_embedding_path(token_dtype: GgmlType) {

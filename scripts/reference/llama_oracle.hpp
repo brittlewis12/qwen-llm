@@ -83,6 +83,35 @@ inline std::vector<std::string> split_list(const std::string & list) {
     return out;
 }
 
+// Parses a comma-separated list of positions and inclusive ranges (e.g. "0-3,8-10,42").
+inline std::set<uint32_t> parse_step_spec(const std::string & spec, uint32_t count, const char * flag_name) {
+    std::set<uint32_t> out;
+    for (const auto & item : split_list(spec)) {
+        const auto dash = item.find('-');
+        if (dash == std::string::npos) {
+            const uint32_t value = parse_u32(item);
+            if (value >= count) {
+                throw std::runtime_error(std::string(flag_name) + " entry beyond the token count: " + item);
+            }
+            out.insert(value);
+        } else {
+            if (item.find('-', dash + 1) != std::string::npos) {
+                throw std::runtime_error(std::string("invalid range for ") + flag_name + ": " + item);
+            }
+            const uint32_t lo = parse_u32(item.substr(0, dash));
+            const uint32_t hi = parse_u32(item.substr(dash + 1));
+            if (lo > hi) {
+                throw std::runtime_error(std::string("descending range for ") + flag_name + ": " + item);
+            }
+            if (hi >= count) {
+                throw std::runtime_error(std::string(flag_name) + " range beyond the token count: " + item);
+            }
+            for (uint32_t v = lo; v <= hi; ++v) out.insert(v);
+        }
+    }
+    return out;
+}
+
 inline void write_u32(std::ostream & out, uint32_t value) {
     const char bytes[] = {char(value), char(value >> 8), char(value >> 16), char(value >> 24)};
     out.write(bytes, 4);
@@ -372,8 +401,10 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             return 0;
         }
         std::string captures;
+        std::string capture_extra;
         bool use_default_captures = false;
         std::string steps;
+        std::string logit_steps_spec;
         std::string backend = "metal";
         std::string tokens_file;
         uint32_t n_threads = 4;
@@ -394,8 +425,15 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                 use_default_captures = false;
                 captures = args[0];
                 args.erase(args.begin());
+            } else if (flag == "--capture-extra" && !args.empty()) {
+                if (!capture_extra.empty()) capture_extra += ",";
+                capture_extra += args[0];
+                args.erase(args.begin());
             } else if (flag == "--steps" && !args.empty()) {
                 steps = args[0];
+                args.erase(args.begin());
+            } else if (flag == "--logit-steps" && !args.empty()) {
+                logit_steps_spec = args[0];
                 args.erase(args.begin());
             } else if (flag == "--backend" && !args.empty()) {
                 backend = args[0];
@@ -422,7 +460,8 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                   << " [--batch] [--backend metal|cpu] [--threads N]"
                   << " [--capture NAME,... | --capture-default";
             if (cfg.checkpoint_extra != nullptr) usage << " | --capture-checkpoint";
-            usage << "] [--steps I,...] [--tokens-file PATH] MODEL OUTPUT [ID...] (1.."
+            usage << "] [--capture-extra NAME,...] [--steps SPEC] [--logit-steps SPEC]"
+                  << " [--tokens-file PATH] MODEL OUTPUT [ID...] (1.."
                   << cfg.max_tokens << " IDs)";
             throw std::runtime_error(usage.str());
         }
@@ -452,12 +491,16 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             const auto [base, layer] = split_name(item.c_str());
             state->requests.push_back({base, layer});
         }
-        for (const auto & step : split_list(steps)) {
-            const auto value = parse_u32(step);
-            if (value >= count) throw std::runtime_error("--steps entry beyond the token count");
-            state->steps.insert(value);
+        if (!steps.empty()) {
+            state->steps = parse_step_spec(steps, count, "--steps");
+            if (state->steps.empty()) throw std::runtime_error("--steps produced an empty step set");
         }
-        const bool any_capture_requested = use_default_captures || !state->requests.empty();
+        std::set<uint32_t> logit_steps;
+        if (!logit_steps_spec.empty()) {
+            logit_steps = parse_step_spec(logit_steps_spec, count, "--logit-steps");
+            if (logit_steps.empty()) throw std::runtime_error("--logit-steps produced an empty step set");
+        }
+        const bool any_capture_requested = use_default_captures || !state->requests.empty() || !capture_extra.empty();
         if (!steps.empty() && !any_capture_requested) {
             throw std::runtime_error("--steps requires a capture set");
         }
@@ -507,7 +550,16 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
 
         std::vector<expected_record> expectations;
         if (cfg.configure_captures && any_capture_requested) {
+            for (const auto & item : split_list(capture_extra)) {
+                const auto [base, layer] = split_name(item.c_str());
+                state->requests.push_back({base, layer});
+            }
             cfg.configure_captures(model.get(), cp, use_default_captures, state->requests, expectations);
+        } else if (!capture_extra.empty()) {
+            for (const auto & item : split_list(capture_extra)) {
+                const auto [base, layer] = split_name(item.c_str());
+                state->requests.push_back({base, layer});
+            }
         }
         state->index_requests();
 
@@ -524,12 +576,19 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             llama_init_from_model(model.get(), cp), llama_free);
         if (!context) throw std::runtime_error("context creation failed");
 
+        const uint32_t recorded_logit_count =
+            logit_steps.empty() ? count : static_cast<uint32_t>(logit_steps.size());
+        const auto want_logits_at = [&](uint32_t i) -> bool {
+            return logit_steps.empty() || logit_steps.count(i) != 0;
+        };
+
         std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
         if (!output) throw std::runtime_error("cannot open output");
         output.exceptions(std::ios::badbit | std::ios::failbit);
         output.write("GLMREF01", 8);
         write_u32(output, static_cast<uint32_t>(vocab));
-        write_u32(output, count);
+        write_u32(output, recorded_logit_count);
+        uint32_t written_logit_rows = 0;
         const auto write_logits = [&](uint32_t i, const float * logits) {
             if (!logits) throw std::runtime_error("missing logits");
             write_u32(output, i);
@@ -540,6 +599,7 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                 std::memcpy(&bits, &logits[j], sizeof(bits));
                 write_u32(output, bits);
             }
+            ++written_logit_rows;
         };
 
         auto batch = llama_batch_init(batched ? static_cast<int32_t>(count) : 1, 0, 1);
@@ -554,7 +614,9 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             }
             if (llama_decode(context.get(), batch) != 0) throw std::runtime_error("decode failed");
             for (uint32_t i = 0; i < count; ++i) {
-                write_logits(i, llama_get_logits_ith(context.get(), static_cast<int32_t>(i)));
+                if (want_logits_at(i)) {
+                    write_logits(i, llama_get_logits_ith(context.get(), static_cast<int32_t>(i)));
+                }
             }
         } else {
             batch.n_tokens = 1;
@@ -567,11 +629,16 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                 batch.pos[0] = static_cast<llama_pos>(i);
                 if (llama_decode(context.get(), batch) != 0) throw std::runtime_error("decode failed");
                 if (!state->error.empty()) throw std::runtime_error(state->error);
-                write_logits(i, llama_get_logits_ith(context.get(), -1));
+                if (want_logits_at(i)) {
+                    write_logits(i, llama_get_logits_ith(context.get(), -1));
+                }
             }
         }
         llama_batch_free(batch);
         output.close();
+        if (written_logit_rows != recorded_logit_count) {
+            throw std::runtime_error("recorded logit row count mismatch");
+        }
         if (state->out.is_open()) state->out.close();
 
         validate_captures(*state, expectations, count);
@@ -589,7 +656,26 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                  << "\"type_k\": \"f16\", \"type_v\": \"f16\", \"flash_attn\": false, \"n_seq_max\": 1, "
                  << "\"fused_ops\": \"library defaults\"},\n  \"tokens\": [";
         for (uint32_t i = 0; i < count; ++i) manifest << (i ? ", " : "") << tokens[i];
-        manifest << "],\n  \"capture_records\": {";
+        manifest << "]";
+        if (!logit_steps.empty()) {
+            manifest << ",\n  \"logit_steps\": [";
+            bool first_ls = true;
+            for (const uint32_t s : logit_steps) {
+                manifest << (first_ls ? "" : ", ") << s;
+                first_ls = false;
+            }
+            manifest << "]";
+        }
+        if (!state->steps.empty()) {
+            manifest << ",\n  \"capture_steps\": [";
+            bool first_cs = true;
+            for (const uint32_t s : state->steps) {
+                manifest << (first_cs ? "" : ", ") << s;
+                first_cs = false;
+            }
+            manifest << "]";
+        }
+        manifest << ",\n  \"capture_records\": {";
         bool first = true;
         for (const auto & [name, n] : state->per_name) {
             manifest << (first ? "" : ", ") << '"' << json_escape(name) << "\": " << n;

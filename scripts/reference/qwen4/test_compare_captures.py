@@ -18,13 +18,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_captures as cc
 
 
-def write_logits_file(path: Path, tokens: list[int], rows: np.ndarray) -> None:
+def write_logits_file(
+    path: Path, tokens: list[int], rows: np.ndarray, positions: list[int] | None = None
+) -> None:
     count, vocab = rows.shape
+    pos_list = list(range(count)) if positions is None else positions
+    assert len(pos_list) == count
     with path.open("wb") as f:
         f.write(b"GLMREF01")
         f.write(struct.pack("<II", vocab, count))
         for i in range(count):
-            f.write(struct.pack("<II", i, tokens[i]))
+            f.write(struct.pack("<II", pos_list[i], tokens[i]))
             f.write(rows[i].astype("<f4").tobytes())
 
 
@@ -157,3 +161,61 @@ def test_strict_failures_on_missing_or_mismatched_records(tmp_path: Path) -> Non
     )
     res = cc.compare_capture_files(ref_c, cand_c)
     assert res["exact_record_failures"] == 1
+
+
+def test_filtered_logit_step_sets(tmp_path: Path) -> None:
+    ref_rows = np.array([[4.0, 1.0, 0.0], [1.0, 5.0, 4.8]], dtype=np.float32)
+    cand_rows = np.array([[4.0, 1.0, 0.0], [1.0, 4.7, 5.1]], dtype=np.float32)
+    ref_p = tmp_path / "ref_sparse.bin"
+    cand_p = tmp_path / "cand_sparse.bin"
+    write_logits_file(ref_p, [10, 20], ref_rows, positions=[2051, 4096])
+    write_logits_file(cand_p, [10, 20], cand_rows, positions=[2051, 4096])
+
+    res = cc.compare_logits(ref_p, cand_p)
+    assert res["positions"] == [2051, 4096]
+    assert res["top1"]["disagreements"][0]["step"] == 4096
+    assert res["kl"]["worst_step"] == 4096
+
+    # Mismatched step set must fail strictly
+    bad_p = tmp_path / "bad_sparse.bin"
+    write_logits_file(bad_p, [10, 20], cand_rows, positions=[2051, 4097])
+    with pytest.raises(cc.ComparisonError, match="step-set mismatch"):
+        cc.compare_logits(ref_p, bad_p)
+
+
+def test_selection_disagreement_with_ref_scores(tmp_path: Path) -> None:
+    ref_c = tmp_path / "ref.captures"
+    cand_c = tmp_path / "cand.captures"
+    scores_c = tmp_path / "ref_scores.captures"
+
+    # 4 visible pools with scores [10.0, 5.0, 4.9, 1.0], selecting top 2: ref picks {0, 1}, cand picks {0, 2}
+    write_captures_file(
+        ref_c, [(2051, 3, 0, "indexer_top_k", 26, (2, 1, 1, 1), np.array([0, 1], dtype=np.int32))]
+    )
+    write_captures_file(
+        cand_c, [(2051, 3, 0, "indexer_top_k", 26, (2, 1, 1, 1), np.array([2, 0], dtype=np.int32))]
+    )
+    write_captures_file(
+        scores_c,
+        [
+            (
+                2051,
+                3,
+                0,
+                "indexer_score",
+                0,
+                (5, 1, 1, 1),
+                np.array([10.0, 5.0, 4.9, 1.0, -np.inf], dtype=np.float32),
+            )
+        ],
+    )
+    res = cc.compare_capture_files(ref_c, cand_c, ref_scores_path=scores_c)
+    assert res["exact_record_failures"] == 1
+    assert len(res["selection_disagreements"]) == 1
+    sc = res["selection_disagreements"][0]["ref_score_context"]
+    assert sc["visible_pools"] == 4
+    assert np.isclose(sc["ref_min_selected_score"], 5.0)
+    assert np.isclose(sc["ref_max_unselected_score"], 4.9)
+    assert np.isclose(sc["ref_cutoff_margin"], 0.1)
+    assert np.isclose(sc["max_swap_score_gap"], 0.1)
+

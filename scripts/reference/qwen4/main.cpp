@@ -55,6 +55,7 @@ void configure_qwen4_captures(
     }
 
     if (use_default_captures) {
+        const auto extra = requests;
         requests.clear();
         // Post-FFN HC residual streams at layers 0, 1, 3, midpoint-1 (19 for 40L), and last (39 for 40L).
         std::vector<int32_t> l_last_layers = {0, 1, 3, n_layer / 2 - 1, n_layer - 1};
@@ -77,6 +78,7 @@ void configure_qwen4_captures(
             requests.push_back({"indexer_sel", il});
         }
         requests.push_back({"result_norm", -1});
+        requests.insert(requests.end(), extra.begin(), extra.end());
     }
 
     const int32_t sel_type = (cp.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED)
@@ -110,6 +112,9 @@ void configure_qwen4_captures(
         } else if (base == "indexer_top_k") {
             exp.ggml_type = static_cast<int32_t>(GGML_TYPE_I32);
             exp.ne = {-1, 1, 1, 1};
+        } else if (base == "indexer_score") {
+            exp.ggml_type = static_cast<int32_t>(GGML_TYPE_F32);
+            exp.ne = {-1, 1, 1, 1};
         } else if (base == "indexer_sel") {
             exp.ggml_type = sel_type;
             exp.ne = {-1, 1, 1, 1};
@@ -126,7 +131,7 @@ void configure_qwen4_captures(
     };
 
     for (const auto & req : requests) {
-        if ((req.base == "indexer_top_k" || req.base == "indexer_sel") && req.layer < 0) {
+        if ((req.base == "indexer_top_k" || req.base == "indexer_sel" || req.base == "indexer_score") && req.layer < 0) {
             for (int32_t il : qsa_layers) {
                 add_expectation_for(req.base, il);
             }

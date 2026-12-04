@@ -34,6 +34,12 @@ target/qwen4-oracle/bin/qwen4_oracle \
 
 target/qwen4-oracle/bin/qwen4_oracle --backend cpu --capture-default \
   --tokens-file forced-ids.txt "$MODEL" out/cpu_cap.bin
+
+# Filtered positions (inclusive ranges supported for both --steps and --logit-steps):
+target/qwen4-oracle/bin/qwen4_oracle --capture-default \
+  --steps 0-3,8-10,2045-2060,4090-4100 \
+  --logit-steps 0-3,8-10,2045-2060,4090-4100 \
+  --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal.bin
 ```
 
 ## Default capture set (`--capture-default`)

@@ -74,8 +74,12 @@ def _read_exact(f, n: int, what: str, path: Path) -> bytes:
     return data
 
 
-def read_logits(path: Path) -> tuple[int, np.ndarray, np.ndarray]:
-    """Read a GLMREF01 logits file -> (vocab, tokens[count], logits[count, vocab] f32)."""
+def read_logits(path: Path) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Read a GLMREF01 logits file -> (vocab, positions[count], tokens[count], logits[count, vocab] f32).
+
+    Accepts both contiguous (0..count-1) and filtered step sets as long as
+    recorded positions are strictly increasing.
+    """
     if not path.is_file():
         raise ComparisonError(f"missing logits file: {path}")
     file_size = path.stat().st_size
@@ -93,18 +97,24 @@ def read_logits(path: Path) -> tuple[int, np.ndarray, np.ndarray]:
                 f"{path}: file size {file_size} does not match expected {expected_size} "
                 f"(vocab={vocab}, count={count})"
             )
+        positions = np.empty(count, dtype=np.uint32)
         tokens = np.empty(count, dtype=np.uint32)
         logits = np.empty((count, vocab), dtype=np.float32)
+        prev_pos = -1
         for i in range(count):
             pos, token = struct.unpack("<II", _read_exact(f, 8, f"row {i} header", path))
-            if pos != i:
-                raise ComparisonError(f"{path}: row {i} has position {pos}, expected {i}")
+            if int(pos) <= prev_pos:
+                raise ComparisonError(
+                    f"{path}: row {i} has non-increasing position {pos} after {prev_pos}"
+                )
+            prev_pos = int(pos)
+            positions[i] = pos
             tokens[i] = token
             row = np.frombuffer(_read_exact(f, 4 * vocab, f"row {i} logits", path), dtype="<f4")
             if not np.all(np.isfinite(row)):
-                raise ComparisonError(f"{path}: non-finite logits at position {i}")
+                raise ComparisonError(f"{path}: non-finite logits at position {pos}")
             logits[i] = row
-    return vocab, tokens, logits
+    return vocab, positions, tokens, logits
 
 
 def read_captures(path: Path) -> dict[tuple[int, int, int, str], CaptureRecord]:
@@ -173,17 +183,25 @@ def _rel_rms(ref: np.ndarray, cand: np.ndarray) -> tuple[float, float]:
 
 
 def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
-    ref_vocab, ref_tokens, ref_logits = read_logits(ref_path)
-    cand_vocab, cand_tokens, cand_logits = read_logits(cand_path)
+    ref_vocab, ref_positions, ref_tokens, ref_logits = read_logits(ref_path)
+    cand_vocab, cand_positions, cand_tokens, cand_logits = read_logits(cand_path)
     if ref_vocab != cand_vocab:
         raise ComparisonError(f"vocab mismatch: ref={ref_vocab} cand={cand_vocab}")
-    if len(ref_tokens) != len(cand_tokens):
-        raise ComparisonError(f"position count mismatch: ref={len(ref_tokens)} cand={len(cand_tokens)}")
+    if len(ref_positions) != len(cand_positions) or not np.array_equal(ref_positions, cand_positions):
+        ref_set = set(int(x) for x in ref_positions.tolist())
+        cand_set = set(int(x) for x in cand_positions.tolist())
+        missing = sorted(ref_set - cand_set)
+        extra = sorted(cand_set - ref_set)
+        raise ComparisonError(
+            f"logit step-set mismatch: ref_count={len(ref_positions)} cand_count={len(cand_positions)} "
+            f"missing_from_cand={missing[:10]} extra_in_cand={extra[:10]}"
+        )
     if not np.array_equal(ref_tokens, cand_tokens):
         mismatches = np.flatnonzero(ref_tokens != cand_tokens)
         idx = int(mismatches[0])
         raise ComparisonError(
-            f"token ID mismatch at position {idx}: ref={int(ref_tokens[idx])} cand={int(cand_tokens[idx])}"
+            f"token ID mismatch at position {int(ref_positions[idx])}: "
+            f"ref={int(ref_tokens[idx])} cand={int(cand_tokens[idx])}"
         )
 
     count = len(ref_tokens)
@@ -196,6 +214,7 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
     abs_diffs_all = np.empty((count, ref_vocab), dtype=np.float32)
 
     for i in range(count):
+        step = int(ref_positions[i])
         r = ref_logits[i].astype(np.float64)
         c = cand_logits[i].astype(np.float64)
         diff = np.abs(c - r)
@@ -221,7 +240,7 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
         regret_vals[i] = regret
 
         entry = {
-            "step": i,
+            "step": step,
             "token_id": int(ref_tokens[i]),
             "kl": kl,
             "max_abs": max_abs,
@@ -238,7 +257,7 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
             cand_margin = float(cand_top2[1] - cand_top2[0])
             disagreements.append(
                 {
-                    "step": i,
+                    "step": step,
                     "token_id": int(ref_tokens[i]),
                     "ref_top1": ref_top1,
                     "cand_top1": cand_top1,
@@ -252,13 +271,14 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
 
     flat_abs = abs_diffs_all.ravel()
     agree_count = count - len(disagreements)
-    worst_kl_step = int(np.argmax(kl_vals))
-    worst_abs_step = int(np.argmax(row_max_abs))
-    worst_rms_step = int(np.argmax(row_rel_rms))
+    worst_kl_step = int(ref_positions[int(np.argmax(kl_vals))])
+    worst_abs_step = int(ref_positions[int(np.argmax(row_max_abs))])
+    worst_rms_step = int(ref_positions[int(np.argmax(row_rel_rms))])
 
     return {
         "vocab": ref_vocab,
         "count": count,
+        "positions": [int(x) for x in ref_positions.tolist()],
         "kl": {
             "max": float(np.max(kl_vals)),
             "mean": float(np.mean(kl_vals)),
@@ -454,9 +474,68 @@ def _compare_capture_pair(ref: CaptureRecord, cand: CaptureRecord) -> dict[str, 
     return base_entry
 
 
-def compare_capture_files(ref_cap_path: Path, cand_cap_path: Path) -> dict[str, Any]:
+def _annotate_topk_scores(
+    ref_blocks: np.ndarray,
+    cand_blocks: np.ndarray,
+    scores_arr: np.ndarray,
+) -> dict[str, Any]:
+    """Summarize reference indexer_score values around a top-k selection disagreement."""
+    scores = scores_arr.astype(np.float64)
+    n_pool = scores.size
+    r_set = {int(b) for b in ref_blocks.tolist() if 0 <= int(b) < n_pool}
+    c_set = {int(b) for b in cand_blocks.tolist() if 0 <= int(b) < n_pool}
+    finite_mask = np.isfinite(scores)
+    visible_indices = {int(i) for i in np.flatnonzero(finite_mask).tolist()}
+    ref_visible = sorted(r_set & visible_indices)
+    unselected_visible = sorted(visible_indices - r_set)
+
+    missing = sorted(r_set - c_set)
+    extra = sorted(c_set - r_set)
+
+    ref_min_sel = float(min(scores[b] for b in ref_visible)) if ref_visible else float("nan")
+    ref_max_unsel = (
+        float(max(scores[b] for b in unselected_visible)) if unselected_visible else float("-inf")
+    )
+    cutoff_margin = (
+        float(ref_min_sel - ref_max_unsel)
+        if math.isfinite(ref_min_sel) and math.isfinite(ref_max_unsel)
+        else float("nan")
+    )
+
+    missing_scores = [{"block": b, "ref_score": float(scores[b])} for b in missing]
+    extra_scores = [{"block": b, "ref_score": float(scores[b])} for b in extra]
+    missing_finite = [float(scores[b]) for b in missing if math.isfinite(scores[b])]
+    extra_finite = [float(scores[b]) for b in extra if math.isfinite(scores[b])]
+    max_swap_gap = (
+        float(max(missing_finite) - min(extra_finite))
+        if missing_finite and extra_finite
+        else float("nan")
+    )
+    return {
+        "visible_pools": len(visible_indices),
+        "ref_min_selected_score": ref_min_sel,
+        "ref_max_unselected_score": ref_max_unsel,
+        "ref_cutoff_margin": cutoff_margin,
+        "max_swap_score_gap": max_swap_gap,
+        "missing_block_scores": missing_scores[:12],
+        "extra_block_scores": extra_scores[:12],
+    }
+
+
+def compare_capture_files(
+    ref_cap_path: Path,
+    cand_cap_path: Path,
+    ref_scores_path: Path | None = None,
+) -> dict[str, Any]:
     ref_records = read_captures(ref_cap_path)
     cand_records = read_captures(cand_cap_path)
+    score_records: dict[tuple[int, int, int, str], CaptureRecord] = {}
+    if ref_scores_path is not None:
+        score_records = read_captures(ref_scores_path)
+    else:
+        for k, rec in ref_records.items():
+            if rec.name == "indexer_score":
+                score_records[k] = rec
 
     ref_keys = set(ref_records.keys())
     cand_keys = set(cand_records.keys())
@@ -473,11 +552,21 @@ def compare_capture_files(ref_cap_path: Path, cand_cap_path: Path) -> dict[str, 
         raise ComparisonError("capture record mismatch: " + "; ".join(parts))
 
     per_record: list[dict[str, Any]] = []
+    selection_disagreements: list[dict[str, Any]] = []
     # Group summaries by (name, layer, occurrence) across all steps
     groups: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
 
     for key in sorted(ref_keys):
         res = _compare_capture_pair(ref_records[key], cand_records[key])
+        if res["name"] in ("indexer_top_k", "indexer_sel") and not res["exact_match"]:
+            skey = (res["step"], res["layer"], res["occurrence"], "indexer_score")
+            if res["name"] == "indexer_top_k" and skey in score_records:
+                res["ref_score_context"] = _annotate_topk_scores(
+                    ref_records[key].data,
+                    cand_records[key].data,
+                    score_records[skey].data,
+                )
+            selection_disagreements.append(res)
         per_record.append(res)
         gkey = (res["name"], res["layer"], res["occurrence"])
         groups.setdefault(gkey, []).append(res)
@@ -543,6 +632,7 @@ def compare_capture_files(ref_cap_path: Path, cand_cap_path: Path) -> dict[str, 
     return {
         "total_records": len(per_record),
         "exact_record_failures": exact_failures,
+        "selection_disagreements": selection_disagreements,
         "groups": summary_groups,
         "per_record": per_record,
     }
@@ -659,6 +749,30 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
                         f"{_fmt_float(st['rel_rms_max'])} | {_fmt_float(st['rel_rms_mean'])} |"
                     )
 
+        if caps.get("selection_disagreements"):
+            lines.append("")
+            lines.append("### Selection disagreements (`indexer_top_k` / `indexer_sel`)")
+            lines.append(
+                "| Step | Layer | Record | Missing / Extra | Ref cutoff (min_sel / max_unsel / margin) | Max swap score gap |"
+            )
+            lines.append("|---:|---:|---|---|---|---:|")
+            for sd in caps["selection_disagreements"]:
+                sc = sd.get("ref_score_context")
+                if sc:
+                    cutoff_str = (
+                        f"{_fmt_float(sc['ref_min_selected_score'])} / "
+                        f"{_fmt_float(sc['ref_max_unselected_score'])} / "
+                        f"{_fmt_float(sc['ref_cutoff_margin'])}"
+                    )
+                    gap_str = _fmt_float(sc["max_swap_score_gap"])
+                else:
+                    cutoff_str = "n/a"
+                    gap_str = "n/a"
+                lines.append(
+                    f"| {sd['step']} | {sd['layer']} | `{sd['name']}` | "
+                    f"-{sd['missing_count']} / +{sd['extra_count']} | {cutoff_str} | {gap_str} |"
+                )
+
     return "\n".join(lines)
 
 
@@ -668,6 +782,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("cand_logits", type=Path, help="Candidate GLMREF01 logits file")
     parser.add_argument("--ref-captures", type=Path, default=None, help="Override reference GLMCAP01 path")
     parser.add_argument("--cand-captures", type=Path, default=None, help="Override candidate GLMCAP01 path")
+    parser.add_argument(
+        "--ref-scores",
+        type=Path,
+        default=None,
+        help="Optional reference GLMCAP01 file containing indexer_score records for selection disagreement context",
+    )
     parser.add_argument("--logits-only", action="store_true", help="Compare logits only (skip .captures)")
     parser.add_argument("--per-position", action="store_true", help="Include per-position logit table")
     parser.add_argument("--json", type=Path, default=None, help="Write full JSON report to PATH")
@@ -690,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
             cand_cap = args.cand_captures or Path(f"{args.cand_logits}.captures")
             report["ref_captures"] = str(ref_cap)
             report["cand_captures"] = str(cand_cap)
-            report["captures"] = compare_capture_files(ref_cap, cand_cap)
+            report["captures"] = compare_capture_files(ref_cap, cand_cap, ref_scores_path=args.ref_scores)
     except ComparisonError as exc:
         print(f"compare_captures: ERROR: {exc}", file=sys.stderr)
         return 2

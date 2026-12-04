@@ -102,6 +102,7 @@ pub mod pid_metrics;
 pub mod prefetch;
 pub mod prefix_cache;
 pub mod prompt_lookup;
+pub mod qwen4_chat;
 pub mod qwen4exp;
 #[cfg(test)]
 pub(crate) mod qwen4exp_child_profile;

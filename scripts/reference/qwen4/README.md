@@ -133,11 +133,21 @@ the exact little-endian formats documented in `scripts/reference/glm53/README.md
 ```sh
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \
-  --gate scripts/reference/qwen4/p1-bounds.json --corpus v3_frontier \
-  --cand-decisions CAND.bin.decisions.captures
-uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json
+  --gate scripts/reference/qwen4/p1-bounds.json --corpus v4_heldout \
+  --cand-decisions CAND.bin.decisions.captures \
+  --floor-manifest v4_floor_manifest.json
+uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json \
+  --floor-manifest v3_floor_manifest.json
 ```
 
+In schema v4 floored mode (`--floor-manifest`, `--load-floor`, or explicit
+`--native-baseline` / `--native-perturbed` / `--ref-fused` /
+`--f32-pool-control`), each continuous point uses
+`max(frozen_bound, 3 * max_ensemble_dev)` (with the F32-pooling control applied
+to `indexer_score` only), and any point whose floor exceeds `10 * frozen_bound`
+is flagged `UNMEASURABLE` (never passing).
+
 Gate exit codes: `0` = `PASS`, `1` = `FAIL`, `2` = structural error,
-`3` = `INCOMPLETE` (returned for `--logits-only --gate` or legacy v2 bounds
-with a `null` calibration value).
+`3` = `INCOMPLETE` (`--logits-only --gate` or legacy v2 `null` delta),
+`4` = `UNMEASURABLE` (one or more points exceeded the 10x floor cap with no
+measurable `FAIL`).

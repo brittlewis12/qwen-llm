@@ -1,7 +1,7 @@
 {
-  "schema_version": 3,
-  "name": "qwen4-p1-serial-injected-bounds-v3",
-  "authority": "docs/QWEN4-BRINGUP.md section 4 (P0/P1 serial bounds and Decision injection, amended)",
+  "schema_version": 4,
+  "name": "qwen4-p1-serial-floored-bounds-v4",
+  "authority": "docs/QWEN4-BRINGUP.md section 4 (P0/P1 serial bounds, Decision injection, and Serial sensitivity floor, amended 2026-12-05)",
   "reference": {
     "engine": "llama.cpp",
     "revision": "191f9b78f177789a6c1daaac02fcf1603c0b4479",
@@ -16,7 +16,7 @@
       "type_k": "f16",
       "type_v": "f16",
       "flash_attn": false,
-      "fused_ops": "library defaults (decision captures split fused topk-moe; v1 logits-only control KL max 1.65e-9, rel RMS max 3.78e-5)"
+      "fused_ops": "split-decision reference uses --capture-decisions (splits fused topk-moe; v1 control KL max 1.65e-9, rel RMS max 3.78e-5); fused ensemble control omits --capture-decisions"
     }
   },
   "corpora": {
@@ -37,6 +37,15 @@
       "ids_sha256": "b5dd43b696df00291ca82a9d1357a3e9c2fb8715dad93af8cb202ae0727970b0",
       "endoftext_248044_pos": 59,
       "filtered_steps": "0-3,8-10,59-61,2045-2060,4090-4100,4308"
+    },
+    "v4_heldout": {
+      "token_count": 3942,
+      "n_ctx": 8192,
+      "ids_sha256": "ed32519c7d51debbafe6ca4bc79a5092d4c9ce22720e6114b3f5ed0fe99f2274",
+      "ids_file_sha256": "728b126d02d58b9feef27be3871f9b7cc16babb1a6e70d907f099dad2c60f4ef",
+      "endoftext_248044_pos": 2475,
+      "filtered_steps": "0-3,64,128,192,256,320,384,448,512,576,640,704,768,832,896,960,1024,1088,1152,1216,1280,1344,1408,1472,1536,1600,1664,1728,1792,1856,1920,1984,2045-2060,2112,2176,2240,2304,2368,2432,2474-2477,2496,2560,2624,2688,2752,2816,2880,2944,3008,3072,3136,3200,3264,3328,3392,3456,3520,3584,3648,3712,3776,3840,3904,3938-3941",
+      "filtered_steps_rationale": "Sidecar recommended 28 steps union every 64th step (88 total steps); all 3,942 steps would require ~3.65 GiB per run for logits alone across the sensitivity ensemble."
     }
   },
   "calibration_provenance": {
@@ -65,7 +74,60 @@
         "expected": "PASS"
       }
     },
-    "note": "Serial bounds are ~10x the 29-position v1 pilot worst values. The 920-position v2 and 4,309-position v3 corpora only judge; gradual drift past 1e-3 without flips on v3 is a finding, not a reason to loosen bounds."
+    "note": "Frozen serial bounds are unchanged from schema v1..v3 (~10x v1 pilot). Schema v4 adds the sensitivity-floor amendment (last serial amendment for P1): per-point effective bound is max(frozen_bound, 3 * max_ensemble_deviation), capped at 10 * frozen_bound (above cap is UNMEASURABLE, never PASS)."
+  },
+  "sensitivity_floor": {
+    "mode": "per_point_max_frozen_and_floor",
+    "multiplier": 3.0,
+    "cap_multiplier": 10.0,
+    "above_cap_status": "UNMEASURABLE",
+    "seeds": [101, 202, 303, 404, 505, 606, 707, 808],
+    "decisions_injected": true,
+    "perturbation": {
+      "method": "last-ULP stochastic rounding via nextafter toward +inf or -inf chosen by counter-based hash of (seed, step, layer, op, element_index), independently per element",
+      "included_ops": [
+        "attention q/k/v/output",
+        "GDN qkv-gate, beta-alpha and output",
+        "HC down/inject/up (attention and FFN sides) and output HC projections",
+        "PLE key and value",
+        "MoE router and shared-expert gate",
+        "shared and routed expert gate/up/down",
+        "LM head"
+      ],
+      "excluded_ops": [
+        "norms",
+        "activations",
+        "attention softmax",
+        "recurrences"
+      ]
+    },
+    "ensemble_members": [
+      "native_perturbed_vs_native_unperturbed (8 frozen seeds)",
+      "llama_cpp_fused_vs_llama_cpp_split_decision"
+    ],
+    "f32_pooling_control": {
+      "applies_to": ["indexer_score_rel_rms_max"],
+      "multiplier": 3.0,
+      "cap_multiplier": 10.0,
+      "description": "native F32-pooled compared against native F16-pooled, applied to indexer scores only"
+    },
+    "floored_criteria": [
+      "kl_max",
+      "kl_mean",
+      "logit_rel_rms_max",
+      "hc_stream_rel_rms_max",
+      "ple_embd_rel_rms_max",
+      "ple_gate_rel_rms_max",
+      "ple_gated_value_rel_rms_max",
+      "ple_conv_out_rel_rms_max",
+      "result_norm_rel_rms_max",
+      "moe_router_logits_rel_rms_max",
+      "indexer_score_rel_rms_max"
+    ],
+    "judged_corpus": "v4_heldout",
+    "planted_bug_corpus": "v3_frontier",
+    "reported_without_gating": ["v2_calibration", "v3_frontier"],
+    "formula": "At each captured point p and continuous metric m, floor(p, m) = multiplier * max_member_dev(p, m) (including F32-pooling control for indexer_score only). If floor(p, m) > cap_multiplier * frozen_bound(m), point p is UNMEASURABLE (never passes). Otherwise effective_bound(p, m) = max(frozen_bound(m), floor(p, m)); a floor can never lower a bound. Criterion ratio is max over measurable points of value(p, m) / effective_bound(p, m)."
   },
   "capture_points": {
     "l_last_layers": [0, 1, 3, 19, 39],
@@ -215,7 +277,7 @@
       },
       {
         "name": "wrong_rope_section",
-        "description": "M-RoPE / IMRoPE dimension section misconfigured",
+        "description": "Rotary pairing / IMRoPE dimension section misconfigured",
         "expected_outcome": "FAIL",
         "require_continuous": true,
         "expected_criteria": [

@@ -92,6 +92,7 @@ def verify_cases(
     ids_file: Path | None = None,
     ref_manifest: Path | None = None,
     min_fail_ratio: float | None = None,
+    sensitivity_floor: cc.SensitivityFloor | None = None,
 ) -> dict[str, Any]:
     bar = (
         float(min_fail_ratio)
@@ -139,6 +140,7 @@ def verify_cases(
                 ids_file=ids_file,
                 ref_manifest=ref_manifest,
                 cand_manifest=case.cand_manifest,
+                sensitivity_floor=sensitivity_floor,
             )
             gate = comp["gate"]
             gate_status = str(gate["status"])
@@ -268,14 +270,18 @@ def verify_cases(
         )
 
     all_ok = all(r["verified"] for r in results)
-    return {
+    out_summary: dict[str, Any] = {
         "bounds_name": bounds.get("name", "unknown"),
+        "floored_mode": sensitivity_floor is not None,
         "min_fail_ratio": bar,
         "all_verified": all_ok,
         "passed_cases": sum(1 for r in results if r["verified"]),
         "total_cases": len(results),
         "cases": results,
     }
+    if sensitivity_floor is not None:
+        out_summary["floor_provenance"] = sensitivity_floor.provenance
+    return out_summary
 
 
 def format_verifier_report(summary: dict[str, Any]) -> str:
@@ -355,6 +361,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--corpus", type=str, default=None, help="Named corpus in bounds to enforce coverage against")
     parser.add_argument("--ids-file", type=Path, default=None, help="Corpus token IDs file for hash verification")
     parser.add_argument("--ref-manifest", type=Path, default=None, help="Override reference manifest.json path")
+    parser.add_argument("--native-baseline", type=Path, default=None, help="Native unperturbed logits file for sensitivity floor")
+    parser.add_argument(
+        "--native-perturbed",
+        action="append",
+        default=[],
+        help="Native perturbed ensemble member ([SEED=]PATH; repeatable) for floored mode",
+    )
+    parser.add_argument("--ref-fused", type=Path, default=None, help="llama.cpp fused logits file (compared vs --ref) for floored mode")
+    parser.add_argument(
+        "--f32-pool-control",
+        type=Path,
+        default=None,
+        help="Native F32-pooled control run (compared vs --native-baseline, applied to indexer_score only)",
+    )
+    parser.add_argument("--floor-manifest", type=Path, default=None, help="JSON manifest describing sensitivity ensemble or precomputed floor")
+    parser.add_argument("--load-floor", type=Path, default=None, help="Load precomputed SensitivityFloor JSON")
+    parser.add_argument("--save-floor", type=Path, default=None, help="Save computed SensitivityFloor JSON to PATH")
     parser.add_argument("--logits-only", action="store_true", help="Run cases in logits-only mode")
     parser.add_argument("--min-fail-ratio", type=float, default=None, help="Minimum failure ratio (default from bounds)")
     parser.add_argument(
@@ -389,6 +412,19 @@ def main(argv: list[str] | None = None) -> int:
     corpus_name = args.corpus
     ids_file = args.ids_file
     ref_manifest = args.ref_manifest
+    native_baseline = args.native_baseline
+    ref_fused = args.ref_fused
+    f32_pool_control = args.f32_pool_control
+    floor_manifest = args.floor_manifest
+    load_floor = args.load_floor
+    perturbed_specs: list[tuple[str, Path]] = []
+    for spec in args.native_perturbed:
+        if "=" in spec:
+            lbl, pstr = spec.split("=", 1)
+            perturbed_specs.append((lbl, Path(pstr)))
+        else:
+            p = Path(spec)
+            perturbed_specs.append((p.stem, p))
 
     if args.manifest is not None:
         doc = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -409,6 +445,24 @@ def main(argv: list[str] | None = None) -> int:
             ids_file = (base / doc["ids_file"]).resolve()
         if ref_manifest is None and doc.get("ref_manifest"):
             ref_manifest = (base / doc["ref_manifest"]).resolve()
+        if floor_manifest is None and doc.get("floor_manifest"):
+            floor_manifest = (base / doc["floor_manifest"]).resolve()
+        if load_floor is None and doc.get("load_floor"):
+            load_floor = (base / doc["load_floor"]).resolve()
+        if native_baseline is None and doc.get("native_baseline"):
+            native_baseline = (base / doc["native_baseline"]).resolve()
+        if ref_fused is None and doc.get("ref_fused"):
+            ref_fused = (base / doc["ref_fused"]).resolve()
+        if f32_pool_control is None and doc.get("f32_pool_control"):
+            f32_pool_control = (base / doc["f32_pool_control"]).resolve()
+        if not perturbed_specs and doc.get("native_perturbed"):
+            for item in doc["native_perturbed"]:
+                if isinstance(item, str):
+                    p = (base / item).resolve()
+                    perturbed_specs.append((p.stem, p))
+                else:
+                    p = (base / item["path"]).resolve()
+                    perturbed_specs.append((str(item.get("seed", item.get("label", p.stem))), p))
         for item in doc.get("cases", []):
             cases.append(
                 VerifierCase(
@@ -442,6 +496,28 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("require --ref, --bounds, and at least one --case (or --manifest)")
 
     bounds = json.loads(bounds_path.read_text(encoding="utf-8"))
+    sf: cc.SensitivityFloor | None = None
+    if load_floor is not None:
+        sf = cc.load_floor_manifest(load_floor, bounds=bounds)
+    elif floor_manifest is not None:
+        sf = cc.load_floor_manifest(
+            floor_manifest,
+            bounds=bounds,
+            default_native_baseline=native_baseline,
+            default_ref_split=ref_logits,
+        )
+    elif perturbed_specs or ref_fused is not None or f32_pool_control is not None:
+        sf = cc.compute_sensitivity_floor(
+            bounds=bounds,
+            native_baseline=native_baseline,
+            native_perturbed=perturbed_specs,
+            ref_split=ref_logits if ref_fused is not None else None,
+            ref_fused=ref_fused,
+            f32_pool_control=f32_pool_control,
+        )
+    if sf is not None and args.save_floor is not None:
+        cc._write_json(args.save_floor, sf.to_dict())
+
     summary = verify_cases(
         ref_logits=ref_logits,
         ref_captures=ref_captures,
@@ -453,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         ids_file=ids_file,
         ref_manifest=ref_manifest,
         min_fail_ratio=args.min_fail_ratio,
+        sensitivity_floor=sf,
     )
 
     cc._write_json(args.json, summary)

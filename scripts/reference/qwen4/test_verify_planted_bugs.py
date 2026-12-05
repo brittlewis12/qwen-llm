@@ -261,10 +261,25 @@ def _write_v3_candidate(
 
 def test_p1_bounds_file_matches_spec() -> None:
     b = load_bounds()
-    assert b["schema_version"] == 3
+    assert b["schema_version"] == 4
     assert b["reference"]["context"]["n_ctx"] == 8192
-    for cname in ("v1_pilot", "v2_calibration", "v3_frontier"):
+    for cname in ("v1_pilot", "v2_calibration", "v3_frontier", "v4_heldout"):
         assert b["corpora"][cname]["n_ctx"] == 8192
+    v4 = b["corpora"]["v4_heldout"]
+    assert v4["token_count"] == 3942
+    assert v4["endoftext_248044_pos"] == 2475
+    assert v4["ids_file_sha256"] == "728b126d02d58b9feef27be3871f9b7cc16babb1a6e70d907f099dad2c60f4ef"
+    assert len(cc._parse_step_spec(v4["filtered_steps"], 3942)) == 88
+
+    sf = b["sensitivity_floor"]
+    assert sf["multiplier"] == 3.0
+    assert sf["cap_multiplier"] == 10.0
+    assert sf["above_cap_status"] == "UNMEASURABLE"
+    assert sf["seeds"] == [101, 202, 303, 404, 505, 606, 707, 808]
+    assert sf["decisions_injected"] is True
+    assert sf["f32_pooling_control"]["applies_to"] == ["indexer_score_rel_rms_max"]
+    assert sf["judged_corpus"] == "v4_heldout"
+    assert sf["planted_bug_corpus"] == "v3_frontier"
     sb = b["serial_bounds"]
     assert sb["kl_max"] == 1e-5
     assert sb["kl_mean"] == 1e-6
@@ -1023,3 +1038,278 @@ def test_cli_json_overwritten_on_fail_and_colon_case_paths(tmp_path: Path) -> No
     assert parsed.expected == "PASS"
     assert parsed.cand_logits == cand_p
     assert parsed.cand_decisions == colon_dir / "clean.decisions"
+
+
+def test_sensitivity_floor_never_lowers_bound_and_cap_unmeasurable(tmp_path: Path) -> None:
+    """Verify: (1) a floor can never lower a frozen bound; (2) per-point effective bound
+    max(frozen, 3*dev) lets elevated-floor points pass while catching unfloored points;
+    (3) floor > 10x frozen bound flags UNMEASURABLE (exit 4, never PASS)."""
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
+    bounds = meta["bounds"]
+
+    # 1. Tiny floor (dev = 1e-6 -> floor = 3e-6 < 1e-3): bound MUST remain 1e-3 (never lowered!)
+    sf_tiny = cc.SensitivityFloor(
+        multiplier=3.0,
+        cap_multiplier=10.0,
+        hc_stream={(4, 19, 0): (1e-6, "native_perturbed:101")},
+    )
+    # Candidate with 0.8e-3 error at (4, 19, s0): passes against frozen 1e-3 (would fail if bound were lowered to 3e-6!)
+    def _perturb_l_last_stream(recs, step_t, layer_t, stream_t, target_rel):
+        out = []
+        for s, l, o, n, t, ne, arr in recs:
+            if s == step_t and l == layer_t and n == "l_last":
+                mat = arr.reshape(4, -1).copy()
+                norm = float(np.linalg.norm(mat[stream_t].astype(np.float64)))
+                mat[stream_t] = (mat[stream_t] + (target_rel * norm / math.sqrt(mat.shape[1]))).astype(np.float32)
+                arr = mat.ravel()
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    cand_sub, _ = _write_v3_candidate(
+        tmp_path, "sub_frozen", meta, cap_fn=lambda rs: _perturb_l_last_stream(rs, 4, 19, 0, 8e-4)
+    )
+    rep_sub = cc.run_comparison(
+        ref_logits, cand_sub, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file, sensitivity_floor=sf_tiny
+    )
+    assert rep_sub["gate"]["status"] == "PASS"
+    hc_sub = next(c for c in rep_sub["gate"]["criteria"] if c["name"] == "hc_stream_rel_rms_max")
+    assert math.isclose(hc_sub["bound"], 1e-3, rel_tol=1e-6)
+    assert hc_sub["floor_stats"]["floored_points"] == 0
+
+    # 2. Elevated floor within cap (dev = 1.5e-3 -> floor = 4.5e-3 <= 1e-2 cap) at (4, 19, s0):
+    #    - Candidate with 3.5e-3 at (4, 19, s0) alone -> PASS (3.5e-3 / 4.5e-3 = 0.778x), floored_points = 1
+    #    - Candidate with 3.5e-3 at (4, 19, s0) AND 1.5e-3 at unfloored (0, 19, s0) -> FAIL on (0, 19, s0) (1.5x > 0.778x!)
+    sf_mid = cc.SensitivityFloor(
+        multiplier=3.0,
+        cap_multiplier=10.0,
+        hc_stream={(4, 19, 0): (1.5e-3, "native_perturbed:101")},
+    )
+    cand_floored_ok, _ = _write_v3_candidate(
+        tmp_path, "floored_ok", meta, cap_fn=lambda rs: _perturb_l_last_stream(rs, 4, 19, 0, 3.5e-3)
+    )
+    rep_fok = cc.run_comparison(
+        ref_logits, cand_floored_ok, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file, sensitivity_floor=sf_mid
+    )
+    assert rep_fok["gate"]["status"] == "PASS"
+    assert rep_fok["gate"]["floor_summary"]["floored_points"] == 1
+    assert rep_fok["gate"]["floor_summary"]["unmeasurable_points"] == 0
+    hc_fok = next(c for c in rep_fok["gate"]["criteria"] if c["name"] == "hc_stream_rel_rms_max")
+    assert math.isclose(hc_fok["bound"], 4.5e-3, rel_tol=1e-6)
+    assert math.isclose(hc_fok["ratio"], 3.5e-3 / 4.5e-3, rel_tol=2e-2)
+
+    cand_unfloored_fail, _ = _write_v3_candidate(
+        tmp_path,
+        "unfloored_fail",
+        meta,
+        cap_fn=lambda rs: _perturb_l_last_stream(
+            _perturb_l_last_stream(rs, 4, 19, 0, 3.5e-3), 0, 19, 0, 1.5e-3
+        ),
+    )
+    rep_uf = cc.run_comparison(
+        ref_logits,
+        cand_unfloored_fail,
+        bounds=bounds,
+        corpus_name="synth_v3",
+        ids_file=ids_file,
+        sensitivity_floor=sf_mid,
+    )
+    assert rep_uf["gate"]["status"] == "FAIL"
+    hc_uf = next(c for c in rep_uf["gate"]["criteria"] if c["name"] == "hc_stream_rel_rms_max")
+    assert hc_uf["status"] == "FAIL"
+    assert hc_uf["worst_offender"]["step"] == 0  # per-point ratio caught step 0 despite smaller raw value!
+    assert math.isclose(hc_uf["bound"], 1e-3, rel_tol=1e-6)
+    assert hc_uf["ratio"] > 1.4
+
+    # 3. Floor above 10x cap (dev = 4e-3 -> floor = 1.2e-2 > cap 1.0e-2) -> UNMEASURABLE (never PASS, CLI exit 4!)
+    sf_cap = cc.SensitivityFloor(
+        multiplier=3.0,
+        cap_multiplier=10.0,
+        hc_stream={(4, 19, 0): (4.0e-3, "native_perturbed:202")},
+    )
+    clean_p, _ = _write_v3_candidate(tmp_path, "clean_exact_for_cap", meta)
+    rep_um = cc.run_comparison(
+        ref_logits, clean_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file, sensitivity_floor=sf_cap
+    )
+    assert rep_um["gate"]["status"] == "UNMEASURABLE"
+    assert rep_um["gate"]["passed"] is False
+    assert rep_um["gate"]["unmeasurable"] is True
+    assert rep_um["gate"]["floor_summary"]["unmeasurable_points"] == 1
+    hc_um = next(c for c in rep_um["gate"]["criteria"] if c["name"] == "hc_stream_rel_rms_max")
+    assert hc_um["status"] == "UNMEASURABLE"
+    assert hc_um["worst_offender"]["step"] == 4
+    assert hc_um["worst_offender"]["layer"] == 19
+
+    # Verify CLI returns EXIT_UNMEASURABLE (4) and verifier rejects PASS expectation on UNMEASURABLE
+    floor_json = tmp_path / "cap_floor.json"
+    floor_json.write_text(json.dumps(sf_cap.to_dict()), encoding="utf-8")
+    bounds_p = tmp_path / "v4_bounds.json"
+    bounds_p.write_text(json.dumps(bounds), encoding="utf-8")
+    code = cc.main(
+        [
+            "--gate",
+            str(bounds_p),
+            "--corpus",
+            "synth_v3",
+            "--ids-file",
+            str(ids_file),
+            "--load-floor",
+            str(floor_json),
+            str(ref_logits),
+            str(clean_p),
+        ]
+    )
+    assert code == cc.EXIT_UNMEASURABLE
+    v_um = vpb.verify_cases(
+        ref_logits=ref_logits,
+        bounds=bounds,
+        cases=[vpb.VerifierCase("clean_exact", "PASS", clean_p)],
+        corpus_name="synth_v3",
+        ids_file=ids_file,
+        sensitivity_floor=sf_cap,
+    )
+    assert not v_um["all_verified"]
+    assert v_um["cases"][0]["gate_status"] == "UNMEASURABLE"
+
+
+def test_f32_pooling_control_and_ensemble_end_to_end_with_verifier(tmp_path: Path) -> None:
+    """Verify compute_sensitivity_floor with native perturbed seeds, llama.cpp fused-vs-split,
+    and F32-pooling control (applied to indexer_score ONLY), round-trip serialization,
+    and planted-bug verification under the same floors."""
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
+    bounds = meta["bounds"]
+
+    # Native unperturbed baseline (matches ref cleanly except a 3.5e-3 indexer_score offset at (5, L3))
+    def _scale_indexer(decs, step_t, factor):
+        return [
+            (s, l, o, n, t, ne, (arr * factor).astype(np.float32) if (s == step_t and n == "native_indexer_score") else arr)
+            for (s, l, o, n, t, ne, arr) in decs
+        ]
+
+    base_p, _ = _write_v3_candidate(
+        tmp_path, "native_base", meta, dec_fn=lambda ds: _scale_indexer(ds, 5, 1.0035)
+    )
+
+    # Perturbed seed 101: 1.5e-3 rel RMS on native_moe_logits at (6, L0) -> floor = 4.5e-3
+    seed101_p, _ = _write_v3_candidate(
+        tmp_path,
+        "native_s101",
+        meta,
+        dec_fn=lambda ds: [
+            (s, l, o, n, t, ne, (arr * 1.0015).astype(np.float32) if (s == 6 and l == 0 and n == "native_moe_logits") else arr)
+            for (s, l, o, n, t, ne, arr) in _scale_indexer(ds, 5, 1.0035)
+        ],
+    )
+
+    # F32-pooling control: differs from native_base by ~2e-3 on indexer_score at (5, L3) (floor = 6e-3 <= 1e-2),
+    # AND intentionally has huge 5% diff on l_last and native_moe_logits to prove it NEVER affects them!
+    f32_pool_p, _ = _write_v3_candidate(
+        tmp_path,
+        "native_f32_pool",
+        meta,
+        cap_fn=lambda rs: [
+            (s, l, o, n, t, ne, (arr * 1.05).astype(np.float32) if n == "l_last" else arr)
+            for (s, l, o, n, t, ne, arr) in rs
+        ],
+        dec_fn=lambda ds: [
+            (
+                s,
+                l,
+                o,
+                n,
+                t,
+                ne,
+                (arr * 1.05).astype(np.float32)
+                if n == "native_moe_logits"
+                else ((arr * 1.0015).astype(np.float32) if (s == 5 and n == "native_indexer_score") else arr),
+            )
+            for (s, l, o, n, t, ne, arr) in ds
+        ],
+    )
+
+    # llama.cpp fused control (continuous captures only, no decision captures): 1.2e-3 rel RMS on result_norm at step 8
+    ref_fused_p = tmp_path / "ref_fused.bin"
+    tcc.write_logits_file(ref_fused_p, meta["tokens"], meta["logits"], positions=meta["positions"])
+    fused_caps = [
+        (s, l, o, n, t, ne, (arr * 1.0012).astype(np.float32) if (s == 8 and n == "result_norm") else arr)
+        for (s, l, o, n, t, ne, arr) in meta["cand_cont_records"]
+    ]
+    tcc.write_captures_file(tmp_path / "ref_fused.bin.captures", fused_caps)
+
+    sf = cc.compute_sensitivity_floor(
+        bounds=bounds,
+        native_baseline=base_p,
+        native_perturbed=[("101", seed101_p)],
+        ref_split=ref_logits,
+        ref_fused=ref_fused_p,
+        f32_pool_control=f32_pool_p,
+        compress_ratio=bounds["decision_near_tie"]["qsa"]["compress_ratio"],
+    )
+    # Round-trip JSON serialization
+    sf_rt = cc.SensitivityFloor.from_dict(json.loads(json.dumps(sf.to_dict(), allow_nan=False)))
+
+    # 1. Verify f32_pool_control did NOT affect l_last or moe_router_logits!
+    assert sf_rt.hc_stream == {} or all(v[0] < 1e-6 for v in sf_rt.hc_stream.values())
+    assert all(v[1] != "f32_pool_control" for v in sf_rt.moe_router_logits.values())
+    assert sf_rt.indexer_score[(5, 3)][1] == "f32_pool_control"
+    assert sf_rt.tensors["result_norm"][(8, -1)][1] == "llama_cpp_fused"
+
+    # 2. Candidate using all three floored channels passes under sf_rt:
+    #    - result_norm at step 8: 2.5e-3 <= 3.6e-3 (llama.cpp fused floor)
+    #    - moe_router_logits at (6, L0): 3.0e-3 <= 4.5e-3 (native seed 101 floor)
+    #    - indexer_score at (5, L3): 3.5e-3 <= 6.0e-3 (f32_pool_control floor)
+    cand_pass_p, _ = _write_v3_candidate(
+        tmp_path,
+        "cand_floored_all",
+        meta,
+        cap_fn=lambda rs: [
+            (s, l, o, n, t, ne, (arr * 1.0025).astype(np.float32) if (s == 8 and n == "result_norm") else arr)
+            for (s, l, o, n, t, ne, arr) in rs
+        ],
+        dec_fn=lambda ds: [
+            (
+                s,
+                l,
+                o,
+                n,
+                t,
+                ne,
+                (arr * 1.003).astype(np.float32)
+                if (s == 6 and l == 0 and n == "native_moe_logits")
+                else arr,
+            )
+            for (s, l, o, n, t, ne, arr) in _scale_indexer(ds, 5, 1.0035)
+        ],
+    )
+    rep_ok = cc.run_comparison(
+        ref_logits, cand_pass_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file, sensitivity_floor=sf_rt
+    )
+    assert rep_ok["gate"]["status"] == "PASS", cc.format_report(rep_ok)
+    assert rep_ok["gate"]["floor_summary"]["floored_points"] == 3
+    assert rep_ok["gate"]["floor_summary"]["f32_pool_floored_points"] == 1
+    assert rep_ok["gate"]["floor_summary"]["unmeasurable_points"] == 0
+
+    # 3. Planted bug (hc_streams_swapped) STILL fails by >= 10x under the same sensitivity floor!
+    def _bug_hc_swap(recs):
+        out = []
+        for s, l, o, n, t, ne, arr in recs:
+            if n == "l_last" and l == 19:
+                mat = arr.reshape(4, -1).copy()
+                mat[[0, 1]] = mat[[1, 0]]
+                arr = mat.ravel()
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    bug_p, _ = _write_v3_candidate(tmp_path, "planted_hc_floored", meta, cap_fn=_bug_hc_swap)
+    v_res = vpb.verify_cases(
+        ref_logits=ref_logits,
+        bounds=bounds,
+        cases=[
+            vpb.VerifierCase("clean_floored", "PASS", cand_pass_p),
+            vpb.VerifierCase("hc_streams_swapped", "FAIL", bug_p),
+        ],
+        corpus_name="synth_v3",
+        ids_file=ids_file,
+        sensitivity_floor=sf_rt,
+    )
+    assert v_res["all_verified"], vpb.format_verifier_report(v_res)
+    assert v_res["floored_mode"] is True

@@ -76,6 +76,15 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_STRUCTURAL = 2
 EXIT_INCOMPLETE = 3
+EXIT_UNMEASURABLE = 4
+
+FLOORED_CONTINUOUS_TENSORS = (
+    ("ple_embd", "ple_embd_rel_rms_max"),
+    ("ple_gate", "ple_gate_rel_rms_max"),
+    ("ple_gated_value", "ple_gated_value_rel_rms_max"),
+    ("ple_conv_out", "ple_conv_out_rel_rms_max"),
+    ("result_norm", "result_norm_rel_rms_max"),
+)
 
 
 class ComparisonError(RuntimeError):
@@ -1058,14 +1067,15 @@ def _load_manifest(logits_path: Path, manifest_override: Path | None) -> tuple[d
 
 def _make_criterion(
     name: str,
-    status: str,  # "PASS", "FAIL", or "INCOMPLETE"
+    status: str,  # "PASS", "FAIL", "INCOMPLETE", or "UNMEASURABLE"
     value: float | int | None,
     bound: float | int | None,
     worst_offender: dict[str, Any],
     detail: str = "",
     exact_violation: bool = False,
+    floor_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    assert status in ("PASS", "FAIL", "INCOMPLETE")
+    assert status in ("PASS", "FAIL", "INCOMPLETE", "UNMEASURABLE")
     passed = status == "PASS"
     if status == "INCOMPLETE" or value is None or bound is None:
         ratio: float | None = None
@@ -1077,11 +1087,12 @@ def _make_criterion(
             exact_violation = True
     else:
         ratio = float(value) / float(bound)
-    return {
+    entry: dict[str, Any] = {
         "name": name,
         "status": status,
         "passed": passed,
         "incomplete": status == "INCOMPLETE",
+        "unmeasurable": status == "UNMEASURABLE",
         "value": value,
         "bound": bound,
         "ratio": ratio,
@@ -1089,6 +1100,9 @@ def _make_criterion(
         "worst_offender": worst_offender,
         "detail": detail,
     }
+    if floor_stats is not None:
+        entry["floor_stats"] = floor_stats
+    return entry
 
 
 def _load_full_corpus_ids(
@@ -1242,6 +1256,25 @@ def _evaluate_corpus_and_coverage(
                 )
             )
             return criteria, context_info
+        if ids_file is not None and corp_entry.get("ids_file_sha256"):
+            raw_hash = hashlib.sha256(ids_file.read_bytes()).hexdigest()
+            exp_raw_hash = str(corp_entry["ids_file_sha256"])
+            if raw_hash != exp_raw_hash:
+                criteria.append(
+                    _make_criterion(
+                        "corpus_coverage",
+                        "FAIL",
+                        1,
+                        0,
+                        {"record": f"corpus:{selected_corpus}"},
+                        detail=(
+                            f"raw ids_file sha256 mismatch ({id_source}): "
+                            f"got {raw_hash[:12]} expected {exp_raw_hash[:12]}"
+                        ),
+                        exact_violation=True,
+                    )
+                )
+                return criteria, context_info
         if exp_n_ctx is not None:
             if ref_n_ctx is None:
                 criteria.append(
@@ -2124,6 +2157,654 @@ def evaluate_local_decision_pair(
     return result
 
 
+class _FlooredPointAccumulator:
+    """O(1)-memory per-point evaluator for continuous criteria with optional sensitivity floors.
+
+    Enforces:
+      - floor(p) = multiplier * dev(p) >= 0
+      - if floored_mode and floor(p) > cap_multiplier * frozen_bound: point is UNMEASURABLE (never passes)
+      - effective_bound(p) = max(frozen_bound, floor(p))  (a floor can NEVER lower a bound)
+      - worst measurable point is ranked by value(p) / effective_bound(p)
+    """
+
+    def __init__(
+        self,
+        criterion_name: str,
+        frozen_bound: float,
+        *,
+        multiplier: float = 3.0,
+        cap_multiplier: float = 10.0,
+        floored_mode: bool = False,
+    ) -> None:
+        self.criterion_name = criterion_name
+        self.frozen_bound = float(frozen_bound)
+        self.multiplier = float(multiplier)
+        self.cap_multiplier = float(cap_multiplier)
+        self.cap = self.cap_multiplier * self.frozen_bound
+        self.floored_mode = bool(floored_mode)
+
+        self.total_points = 0
+        self.floored_points = 0
+        self.f32_pool_floored_points = 0
+        self.unmeasurable_points = 0
+        self.worst_measurable: dict[str, Any] | None = None
+        self.worst_unmeasurable: dict[str, Any] | None = None
+        self.unmeasurable_samples: list[dict[str, Any]] = []
+
+    def add(
+        self,
+        value: float,
+        *,
+        dev: float = 0.0,
+        dev_source: str | None = None,
+        meta: dict[str, Any],
+    ) -> None:
+        val = float(value)
+        if dev < 0.0 or not math.isfinite(dev):
+            raise ComparisonError(
+                f"{self.criterion_name}: invalid sensitivity deviation {dev!r} at {meta}"
+            )
+        self.total_points += 1
+        floor_val = (self.multiplier * float(dev)) if self.floored_mode else 0.0
+        if floor_val < 0.0:
+            floor_val = 0.0
+
+        if self.floored_mode and floor_val > self.cap:
+            self.unmeasurable_points += 1
+            um = dict(meta)
+            um.update(
+                {
+                    "value": val,
+                    "frozen_bound": self.frozen_bound,
+                    "floor": floor_val,
+                    "cap": self.cap,
+                    "floor_over_frozen": floor_val / self.frozen_bound if self.frozen_bound > 0 else float("inf"),
+                    "floor_source": dev_source,
+                }
+            )
+            if self.worst_unmeasurable is None or floor_val > self.worst_unmeasurable["floor"]:
+                self.worst_unmeasurable = um
+            if len(self.unmeasurable_samples) < 16:
+                self.unmeasurable_samples.append(um)
+            return
+
+        eff_bound = max(self.frozen_bound, floor_val)
+        used_floor = self.floored_mode and (floor_val > self.frozen_bound)
+        if used_floor:
+            self.floored_points += 1
+            if dev_source == "f32_pool_control":
+                self.f32_pool_floored_points += 1
+        ratio = val / eff_bound if eff_bound > 0.0 else (0.0 if val == 0.0 else float("inf"))
+        cand = {
+            "value": val,
+            "eff_bound": eff_bound,
+            "ratio": ratio,
+            "floor": floor_val,
+            "used_floor": used_floor,
+            "floor_source": dev_source if used_floor else None,
+            "meta": meta,
+        }
+        if self.worst_measurable is None or (ratio, val) > (
+            self.worst_measurable["ratio"],
+            self.worst_measurable["value"],
+        ):
+            self.worst_measurable = cand
+
+    def finish(
+        self,
+        *,
+        missing_record: str = "",
+        missing_detail: str = "",
+        empty_pass_detail: str | None = None,
+        extra_detail: str = "",
+    ) -> dict[str, Any]:
+        stats = (
+            {
+                "total_points": self.total_points,
+                "floored_points": self.floored_points,
+                "f32_pool_floored_points": self.f32_pool_floored_points,
+                "unmeasurable_points": self.unmeasurable_points,
+                "frozen_bound": self.frozen_bound,
+                "cap": self.cap,
+                "unmeasurable_samples": self.unmeasurable_samples,
+            }
+            if self.floored_mode
+            else None
+        )
+        if self.total_points == 0:
+            if empty_pass_detail is not None:
+                return _make_criterion(
+                    self.criterion_name,
+                    "PASS",
+                    0.0,
+                    self.frozen_bound,
+                    {"record": missing_record},
+                    detail=empty_pass_detail,
+                    floor_stats=stats,
+                )
+            return _make_criterion(
+                self.criterion_name,
+                "FAIL",
+                1,
+                0,
+                {"record": missing_record},
+                detail=missing_detail or f"missing required {missing_record} records",
+                exact_violation=True,
+                floor_stats=stats,
+            )
+
+        wm = self.worst_measurable
+        floor_note_parts: list[str] = []
+        if extra_detail:
+            floor_note_parts.append(extra_detail)
+        if self.floored_mode:
+            if self.f32_pool_floored_points > 0:
+                floor_note_parts.append(
+                    f"floored={self.floored_points}/{self.total_points} "
+                    f"(f32_pool={self.f32_pool_floored_points})"
+                )
+            else:
+                floor_note_parts.append(f"floored={self.floored_points}/{self.total_points}")
+            if self.unmeasurable_points > 0:
+                floor_note_parts.append(f"unmeasurable={self.unmeasurable_points}")
+
+        if wm is not None and wm["ratio"] > 1.0:
+            wo = dict(wm["meta"])
+            if self.floored_mode:
+                wo.update(
+                    {
+                        "frozen_bound": self.frozen_bound,
+                        "floor": wm["floor"],
+                        "effective_bound": wm["eff_bound"],
+                        "used_floor": wm["used_floor"],
+                        "floor_source": wm["floor_source"],
+                    }
+                )
+            return _make_criterion(
+                self.criterion_name,
+                "FAIL",
+                wm["value"],
+                wm["eff_bound"],
+                wo,
+                detail="; ".join(floor_note_parts),
+                floor_stats=stats,
+            )
+
+        if self.unmeasurable_points > 0 and self.worst_unmeasurable is not None:
+            wu = self.worst_unmeasurable
+            floor_note_parts.append(
+                f"UNMEASURABLE: floor={_fmt_float(wu['floor'])} > cap={_fmt_float(self.cap)} "
+                f"({self.cap_multiplier:g}x frozen {_fmt_float(self.frozen_bound)}; source={wu['floor_source']})"
+            )
+            return _make_criterion(
+                self.criterion_name,
+                "UNMEASURABLE",
+                wu["floor"],
+                self.cap,
+                wu,
+                detail="; ".join(floor_note_parts),
+                floor_stats=stats,
+            )
+
+        assert wm is not None
+        wo = dict(wm["meta"])
+        if self.floored_mode:
+            wo.update(
+                {
+                    "frozen_bound": self.frozen_bound,
+                    "floor": wm["floor"],
+                    "effective_bound": wm["eff_bound"],
+                    "used_floor": wm["used_floor"],
+                    "floor_source": wm["floor_source"],
+                }
+            )
+        return _make_criterion(
+            self.criterion_name,
+            "PASS",
+            wm["value"],
+            wm["eff_bound"],
+            wo,
+            detail="; ".join(floor_note_parts),
+            floor_stats=stats,
+        )
+
+
+@dataclass
+class SensitivityFloor:
+    """Per-point max ensemble deviations for schema v4 floored serial bounds."""
+
+    multiplier: float = 3.0
+    cap_multiplier: float = 10.0
+    provenance: dict[str, Any] = None  # type: ignore[assignment]
+    kl: dict[int, tuple[float, str]] = None  # type: ignore[assignment]
+    kl_mean: tuple[float, str] = (0.0, "")
+    logit_rel_rms: dict[int, tuple[float, str]] = None  # type: ignore[assignment]
+    hc_stream: dict[tuple[int, int, int], tuple[float, str]] = None  # type: ignore[assignment]
+    tensors: dict[str, dict[tuple[int, int], tuple[float, str]]] = None  # type: ignore[assignment]
+    moe_router_logits: dict[tuple[int, int], tuple[float, str]] = None  # type: ignore[assignment]
+    indexer_score: dict[tuple[int, int], tuple[float, str, float, float]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.provenance is None:
+            self.provenance = {}
+        if self.kl is None:
+            self.kl = {}
+        if self.logit_rel_rms is None:
+            self.logit_rel_rms = {}
+        if self.hc_stream is None:
+            self.hc_stream = {}
+        if self.tensors is None:
+            self.tensors = {tname: {} for tname, _ in FLOORED_CONTINUOUS_TENSORS}
+        if self.moe_router_logits is None:
+            self.moe_router_logits = {}
+        if self.indexer_score is None:
+            self.indexer_score = {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "qwen4-sensitivity-floor-v1",
+            "multiplier": self.multiplier,
+            "cap_multiplier": self.cap_multiplier,
+            "provenance": self.provenance,
+            "kl": {str(k): [v[0], v[1]] for k, v in sorted(self.kl.items())},
+            "kl_mean": [self.kl_mean[0], self.kl_mean[1]],
+            "logit_rel_rms": {str(k): [v[0], v[1]] for k, v in sorted(self.logit_rel_rms.items())},
+            "hc_stream": {
+                f"{s}:{l}:{st}": [v[0], v[1]] for (s, l, st), v in sorted(self.hc_stream.items())
+            },
+            "tensors": {
+                tname: {f"{s}:{l}": [v[0], v[1]] for (s, l), v in sorted(tmap.items())}
+                for tname, tmap in sorted(self.tensors.items())
+            },
+            "moe_router_logits": {
+                f"{s}:{l}": [v[0], v[1]] for (s, l), v in sorted(self.moe_router_logits.items())
+            },
+            "indexer_score": {
+                f"{s}:{l}": [v[0], v[1], v[2], v[3]]
+                for (s, l), v in sorted(self.indexer_score.items())
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, doc: dict[str, Any]) -> "SensitivityFloor":
+        def _parse_pair(k: str) -> tuple[int, int]:
+            a, b = k.split(":")
+            return (int(a), int(b))
+
+        def _parse_triple(k: str) -> tuple[int, int, int]:
+            a, b, c = k.split(":")
+            return (int(a), int(b), int(c))
+
+        sf = cls(
+            multiplier=float(doc.get("multiplier", 3.0)),
+            cap_multiplier=float(doc.get("cap_multiplier", 10.0)),
+            provenance=dict(doc.get("provenance") or {}),
+            kl={int(k): (float(v[0]), str(v[1])) for k, v in (doc.get("kl") or {}).items()},
+            kl_mean=(float(doc["kl_mean"][0]), str(doc["kl_mean"][1])) if "kl_mean" in doc else (0.0, ""),
+            logit_rel_rms={
+                int(k): (float(v[0]), str(v[1])) for k, v in (doc.get("logit_rel_rms") or {}).items()
+            },
+            hc_stream={
+                _parse_triple(k): (float(v[0]), str(v[1]))
+                for k, v in (doc.get("hc_stream") or {}).items()
+            },
+            tensors={
+                tname: {_parse_pair(k): (float(v[0]), str(v[1])) for k, v in tmap.items()}
+                for tname, tmap in (doc.get("tensors") or {}).items()
+            },
+            moe_router_logits={
+                _parse_pair(k): (float(v[0]), str(v[1]))
+                for k, v in (doc.get("moe_router_logits") or {}).items()
+            },
+            indexer_score={
+                _parse_pair(k): (float(v[0]), str(v[1]), float(v[2]), float(v[3]))
+                for k, v in (doc.get("indexer_score") or {}).items()
+            },
+        )
+        for tname, _ in FLOORED_CONTINUOUS_TENSORS:
+            sf.tensors.setdefault(tname, {})
+        return sf
+
+
+def _update_max_dev(mapping: dict[Any, tuple[float, str]], key: Any, dev: float, source: str) -> None:
+    if not math.isfinite(dev) or dev < 0.0:
+        raise ComparisonError(f"invalid deviation {dev!r} from {source} at {key}")
+    cur = mapping.get(key)
+    if cur is None or dev > cur[0]:
+        mapping[key] = (dev, source)
+
+
+def _update_max_indexer_dev(
+    mapping: dict[tuple[int, int], tuple[float, str, float, float]],
+    key: tuple[int, int],
+    *,
+    dev: float,
+    source: str,
+    is_f32_pool: bool,
+) -> None:
+    if not math.isfinite(dev) or dev < 0.0:
+        raise ComparisonError(f"invalid indexer_score deviation {dev!r} from {source} at {key}")
+    cur = mapping.get(key)
+    if cur is None:
+        ens_dev = 0.0 if is_f32_pool else dev
+        pool_dev = dev if is_f32_pool else 0.0
+        mapping[key] = (dev, source, ens_dev, pool_dev)
+        return
+    best_dev, best_src, ens_dev, pool_dev = cur
+    if is_f32_pool:
+        if dev > pool_dev:
+            pool_dev = dev
+    else:
+        if dev > ens_dev:
+            ens_dev = dev
+    if dev > best_dev:
+        best_dev = dev
+        best_src = source
+    mapping[key] = (best_dev, best_src, ens_dev, pool_dev)
+
+
+def _load_decision_records_for_run(
+    run_logits: Path,
+    *,
+    decisions_override: Path | None = None,
+    captures_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    names: frozenset[str],
+) -> dict[tuple[int, int, int, str], CaptureRecord]:
+    out: dict[tuple[int, int, int, str], CaptureRecord] = {}
+    if decisions_override is not None:
+        dec_path: Path | None = decisions_override
+    elif run_logits.name.endswith(".captures"):
+        dec_path = run_logits
+    else:
+        cand = Path(f"{run_logits}.decisions.captures")
+        dec_path = cand if cand.is_file() else None
+    if dec_path is not None:
+        for k, v in read_captures(dec_path).items():
+            if k[3] in names:
+                out[k] = v
+    if captures_recs is not None:
+        for k, v in captures_recs.items():
+            if k[3] in names:
+                if k in out:
+                    raise ComparisonError(f"duplicate decision record {_format_key(k)} for {run_logits}")
+                out[k] = v
+    return out
+
+
+def compute_sensitivity_floor(
+    *,
+    bounds: dict[str, Any] | None = None,
+    native_baseline: Path | None = None,
+    native_perturbed: list[tuple[str, Path]] | None = None,
+    ref_split: Path | None = None,
+    ref_fused: Path | None = None,
+    f32_pool_control: Path | None = None,
+    multiplier: float | None = None,
+    cap_multiplier: float | None = None,
+    compress_ratio: int = 4,
+    n_experts: int = 256,
+) -> SensitivityFloor:
+    """Compute per-point sensitivity ensemble deviations (one member in RAM at a time).
+
+    Members:
+      - Each native perturbed run compared against native_baseline (all continuous metrics +
+        native_moe_logits + native_indexer_score).
+      - llama.cpp ref_fused compared against ref_split (logits + continuous captures; also
+        decision scores if present in ref_fused).
+      - f32_pool_control compared against native_baseline, applied to indexer_score ONLY.
+    """
+    sf_cfg = (bounds or {}).get("sensitivity_floor") or {}
+    mult = float(multiplier if multiplier is not None else sf_cfg.get("multiplier", 3.0))
+    cap_mult = float(cap_multiplier if cap_multiplier is not None else sf_cfg.get("cap_multiplier", 10.0))
+    if mult <= 0.0 or cap_mult < 1.0:
+        raise ComparisonError(f"invalid sensitivity floor parameters: multiplier={mult} cap_multiplier={cap_mult}")
+
+    perturbed_list = list(native_perturbed or [])
+    if (perturbed_list or f32_pool_control is not None) and native_baseline is None:
+        raise ComparisonError("native_baseline is required when native_perturbed or f32_pool_control is supplied")
+    if ref_fused is not None and ref_split is None:
+        raise ComparisonError("ref_split is required when ref_fused is supplied")
+
+    sf = SensitivityFloor(
+        multiplier=mult,
+        cap_multiplier=cap_mult,
+        provenance={
+            "native_baseline": str(native_baseline) if native_baseline else None,
+            "native_perturbed": [{"label": lbl, "path": str(p)} for lbl, p in perturbed_list],
+            "native_perturbed_count": len(perturbed_list),
+            "ref_split": str(ref_split) if ref_split else None,
+            "ref_fused": str(ref_fused) if ref_fused else None,
+            "f32_pool_control": str(f32_pool_control) if f32_pool_control else None,
+            "frozen_seeds": sf_cfg.get("seeds"),
+        },
+    )
+
+    def _accumulate_continuous(
+        base_logits_path: Path,
+        mem_logits_path: Path,
+        base_cont_recs: dict[tuple[int, int, int, str], CaptureRecord],
+        mem_cont_recs: dict[tuple[int, int, int, str], CaptureRecord],
+        source: str,
+    ) -> None:
+        lg = compare_logits(base_logits_path, mem_logits_path)
+        for p in lg["per_position"]:
+            step = int(p["step"])
+            _update_max_dev(sf.kl, step, float(p["kl"]), source)
+            _update_max_dev(sf.logit_rel_rms, step, float(p["rel_rms"]), source)
+        mean_kl = float(lg["kl"]["mean"])
+        if mean_kl > sf.kl_mean[0]:
+            sf.kl_mean = (mean_kl, source)
+
+        base_keys = set(base_cont_recs.keys())
+        mem_keys = set(mem_cont_recs.keys())
+        if base_keys != mem_keys:
+            missing = sorted(base_keys - mem_keys)
+            extra = sorted(mem_keys - base_keys)
+            raise ComparisonError(
+                f"ensemble member {source} continuous capture mismatch: "
+                f"missing={len(missing)} extra={len(extra)}"
+            )
+        tensor_names = {tname for tname, _ in FLOORED_CONTINUOUS_TENSORS}
+        for key in sorted(base_keys):
+            step, layer, _, name = key
+            if name == "l_last":
+                r_rec = base_cont_recs[key]
+                c_rec = mem_cont_recs[key]
+                if r_rec.ne != c_rec.ne or r_rec.ggml_type != c_rec.ggml_type:
+                    raise ComparisonError(f"ensemble member {source}: shape/dtype mismatch at {_format_key(key)}")
+                if not np.all(np.isfinite(r_rec.data)) or not np.all(np.isfinite(c_rec.data)):
+                    raise ComparisonError(f"ensemble member {source}: non-finite values at {_format_key(key)}")
+                if r_rec.ne[1] > 1 and r_rec.ne[2] == 1 and r_rec.ne[3] == 1:
+                    hc = int(r_rec.ne[1])
+                    width = int(r_rec.ne[0])
+                    r_st = r_rec.data.reshape(hc, width)
+                    c_st = c_rec.data.reshape(hc, width)
+                    for st in range(hc):
+                        _, rel = _rel_rms(r_st[st], c_st[st])
+                        _update_max_dev(sf.hc_stream, (step, layer, st), rel, source)
+            elif name in tensor_names:
+                r_rec = base_cont_recs[key]
+                c_rec = mem_cont_recs[key]
+                if r_rec.ne != c_rec.ne or r_rec.ggml_type != c_rec.ggml_type:
+                    raise ComparisonError(f"ensemble member {source}: shape/dtype mismatch at {_format_key(key)}")
+                if not np.all(np.isfinite(r_rec.data)) or not np.all(np.isfinite(c_rec.data)):
+                    raise ComparisonError(f"ensemble member {source}: non-finite values at {_format_key(key)}")
+                _, rel = _rel_rms(r_rec.data, c_rec.data)
+                _update_max_dev(sf.tensors[name], (step, layer), rel, source)
+
+    # 1. Native baseline vs native perturbed members (+ optional f32_pool_control)
+    base_native_cont: dict[tuple[int, int, int, str], CaptureRecord] | None = None
+    base_native_scores: dict[tuple[int, int, int, str], CaptureRecord] = {}
+    if native_baseline is not None:
+        if perturbed_list:
+            raw_nb = read_captures(Path(f"{native_baseline}.captures"))
+            base_native_cont = {k: v for k, v in raw_nb.items() if k[3] not in CAND_DECISION_NAMES}
+            base_native_scores = _load_decision_records_for_run(
+                native_baseline,
+                captures_recs=raw_nb,
+                names=frozenset({"native_moe_logits", "native_indexer_score"}),
+            )
+            del raw_nb
+        elif f32_pool_control is not None:
+            base_native_scores = _load_decision_records_for_run(
+                native_baseline,
+                names=frozenset({"native_indexer_score"}),
+            )
+
+        base_moe_keys = sorted(k for k in base_native_scores if k[3] == "native_moe_logits")
+        base_qsa_keys = sorted(k for k in base_native_scores if k[3] == "native_indexer_score")
+
+        for label, mem_path in perturbed_list:
+            source = f"native_perturbed:{label}"
+            raw_mem = read_captures(Path(f"{mem_path}.captures"))
+            mem_cont = {k: v for k, v in raw_mem.items() if k[3] not in CAND_DECISION_NAMES}
+            assert base_native_cont is not None
+            _accumulate_continuous(native_baseline, mem_path, base_native_cont, mem_cont, source)
+            mem_scores = _load_decision_records_for_run(
+                mem_path,
+                captures_recs=raw_mem,
+                names=frozenset({"native_moe_logits", "native_indexer_score"}),
+            )
+            del raw_mem, mem_cont
+
+            mem_moe_keys = sorted(k for k in mem_scores if k[3] == "native_moe_logits")
+            mem_qsa_keys = sorted(k for k in mem_scores if k[3] == "native_indexer_score")
+            if mem_moe_keys != base_moe_keys:
+                raise ComparisonError(
+                    f"ensemble member {source}: native_moe_logits key mismatch "
+                    f"(base={len(base_moe_keys)}, member={len(mem_moe_keys)})"
+                )
+            if mem_qsa_keys != base_qsa_keys:
+                raise ComparisonError(
+                    f"ensemble member {source}: native_indexer_score key mismatch "
+                    f"(base={len(base_qsa_keys)}, member={len(mem_qsa_keys)})"
+                )
+            for k in base_moe_keys:
+                r_sc = _canonical_moe_scores(base_native_scores[k], role="native_baseline", n_experts=n_experts)
+                c_sc = _canonical_moe_scores(mem_scores[k], role=source, n_experts=n_experts)
+                _, rel = _rel_rms(r_sc, c_sc)
+                _update_max_dev(sf.moe_router_logits, (k[0], k[1]), rel, source)
+            for k in base_qsa_keys:
+                r_sc = _canonical_score(base_native_scores[k], role="native_baseline", compress_ratio=compress_ratio)
+                c_sc = _canonical_score(mem_scores[k], role=source, compress_ratio=compress_ratio)
+                if r_sc.size > 0:
+                    _, rel = _rel_rms(r_sc, c_sc)
+                    _update_max_indexer_dev(
+                        sf.indexer_score, (k[0], k[1]), dev=rel, source=source, is_f32_pool=False
+                    )
+            del mem_scores
+
+        if f32_pool_control is not None:
+            pool_scores = _load_decision_records_for_run(
+                f32_pool_control,
+                names=frozenset({"native_indexer_score"}),
+            )
+            pool_qsa_keys = sorted(k for k in pool_scores if k[3] == "native_indexer_score")
+            if not base_qsa_keys:
+                raise ComparisonError("f32_pool_control supplied but native_baseline has no native_indexer_score records")
+            if pool_qsa_keys != base_qsa_keys:
+                raise ComparisonError(
+                    f"f32_pool_control native_indexer_score key mismatch "
+                    f"(base={len(base_qsa_keys)}, f32_pool={len(pool_qsa_keys)})"
+                )
+            for k in base_qsa_keys:
+                r_sc = _canonical_score(base_native_scores[k], role="native_baseline", compress_ratio=compress_ratio)
+                c_sc = _canonical_score(pool_scores[k], role="f32_pool_control", compress_ratio=compress_ratio)
+                if r_sc.size > 0:
+                    _, rel = _rel_rms(r_sc, c_sc)
+                    _update_max_indexer_dev(
+                        sf.indexer_score,
+                        (k[0], k[1]),
+                        dev=rel,
+                        source="f32_pool_control",
+                        is_f32_pool=True,
+                    )
+            del pool_scores
+
+        del base_native_cont, base_native_scores
+
+    # 2. llama.cpp fused vs llama.cpp split-decision
+    if ref_fused is not None:
+        assert ref_split is not None
+        source = "llama_cpp_fused"
+        _, _, split_pos_iter = iter_logits_rows(ref_split)
+        split_step_set = {pos for pos, _, _ in split_pos_iter}
+        raw_split = read_captures(Path(f"{ref_split}.captures"))
+        raw_fused = read_captures(Path(f"{ref_fused}.captures"))
+        split_cont = {
+            k: v
+            for k, v in raw_split.items()
+            if (k[3] not in REF_DECISION_NAMES) or (k[3] == "indexer_top_k" and k[0] in split_step_set)
+        }
+        fused_cont = {
+            k: v
+            for k, v in raw_fused.items()
+            if (k[3] not in REF_DECISION_NAMES) or (k[3] == "indexer_top_k" and k[0] in split_step_set)
+        }
+        _accumulate_continuous(ref_split, ref_fused, split_cont, fused_cont, source)
+        # If ref_fused also captured decision scores, include them too
+        for k, f_rec in raw_fused.items():
+            if k[3] == "ffn_moe_logits" and k in raw_split:
+                r_sc = _canonical_moe_scores(raw_split[k], role="ref_split", n_experts=n_experts)
+                c_sc = _canonical_moe_scores(f_rec, role=source, n_experts=n_experts)
+                _, rel = _rel_rms(r_sc, c_sc)
+                _update_max_dev(sf.moe_router_logits, (k[0], k[1]), rel, source)
+            elif k[3] == "indexer_score" and k in raw_split:
+                r_sc = _canonical_score(raw_split[k], role="ref_split", compress_ratio=compress_ratio)
+                c_sc = _canonical_score(f_rec, role=source, compress_ratio=compress_ratio)
+                if r_sc.size > 0:
+                    _, rel = _rel_rms(r_sc, c_sc)
+                    _update_max_indexer_dev(
+                        sf.indexer_score, (k[0], k[1]), dev=rel, source=source, is_f32_pool=False
+                    )
+        del raw_split, raw_fused, split_cont, fused_cont
+
+    return sf
+
+
+def load_floor_manifest(
+    manifest_path: Path,
+    *,
+    bounds: dict[str, Any] | None = None,
+    default_native_baseline: Path | None = None,
+    default_ref_split: Path | None = None,
+) -> SensitivityFloor:
+    """Load a floor-manifest JSON (or saved floor JSON) and return a SensitivityFloor."""
+    if not manifest_path.is_file():
+        raise ComparisonError(f"missing floor manifest: {manifest_path}")
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if doc.get("schema") == "qwen4-sensitivity-floor-v1":
+        return SensitivityFloor.from_dict(doc)
+    base = manifest_path.parent
+
+    def _res(val: str | None) -> Path | None:
+        return (base / val).resolve() if val else None
+
+    native_baseline = _res(doc.get("native_baseline")) or default_native_baseline
+    ref_split = _res(doc.get("ref_split")) or default_ref_split
+    ref_fused = _res(doc.get("ref_fused"))
+    f32_pool = _res(doc.get("f32_pool_control"))
+    perturbed: list[tuple[str, Path]] = []
+    for item in doc.get("native_perturbed", []):
+        if isinstance(item, str):
+            p = (base / item).resolve()
+            perturbed.append((p.stem, p))
+        else:
+            p = (base / item["path"]).resolve()
+            lbl = str(item.get("seed", item.get("label", p.stem)))
+            perturbed.append((lbl, p))
+    return compute_sensitivity_floor(
+        bounds=bounds,
+        native_baseline=native_baseline,
+        native_perturbed=perturbed,
+        ref_split=ref_split,
+        ref_fused=ref_fused,
+        f32_pool_control=f32_pool,
+        multiplier=doc.get("multiplier"),
+        cap_multiplier=doc.get("cap_multiplier"),
+    )
+
+
 def _evaluate_decision_family(
     *,
     family: str,  # "moe" or "qsa"
@@ -2131,6 +2812,7 @@ def _evaluate_decision_family(
     cand_dec_records: dict[tuple[int, int, int, str], CaptureRecord],
     score_bound: float,
     dnt_cfg: dict[str, Any],
+    sensitivity_floor: SensitivityFloor | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Evaluate all-step score relative RMS and local near-tie decisions for MoE or QSA."""
     fam_cfg = dnt_cfg[family]
@@ -2185,6 +2867,14 @@ def _evaluate_decision_family(
     worst_rel_rms_info: dict[str, Any] = {"record": cand_score_name}
     rel_rms_sum = 0.0
     worst_max_abs = 0.0
+    floored_mode = sensitivity_floor is not None
+    score_acc = _FlooredPointAccumulator(
+        score_crit_name,
+        score_bound,
+        multiplier=sensitivity_floor.multiplier if sensitivity_floor else 3.0,
+        cap_multiplier=sensitivity_floor.cap_multiplier if sensitivity_floor else 10.0,
+        floored_mode=floored_mode,
+    )
 
     worst_allowed: dict[str, Any] | None = None
     worst_violation: dict[str, Any] | None = None
@@ -2255,6 +2945,28 @@ def _evaluate_decision_family(
                     "record": f"{cand_score_name}-{layer}",
                     "max_abs": max_abs,
                 }
+            pt_dev = 0.0
+            pt_src: str | None = None
+            if sensitivity_floor is not None:
+                if family == "moe":
+                    f_ent = sensitivity_floor.moe_router_logits.get((step, layer))
+                    if f_ent is not None:
+                        pt_dev, pt_src = f_ent
+                else:
+                    f_ent_q = sensitivity_floor.indexer_score.get((step, layer))
+                    if f_ent_q is not None:
+                        pt_dev, pt_src = f_ent_q[0], f_ent_q[1]
+            score_acc.add(
+                rel_rms,
+                dev=pt_dev,
+                dev_source=pt_src,
+                meta={
+                    "step": step,
+                    "layer": layer,
+                    "record": f"{cand_score_name}-{layer}",
+                    "max_abs": max_abs,
+                },
+            )
 
         if r_sc.size > k:
             frontier_pairs += 1
@@ -2332,25 +3044,12 @@ def _evaluate_decision_family(
             ):
                 worst_violation = wm
 
-    # Score relative RMS criterion
-    if scored_pairs == 0:
-        score_crit = _make_criterion(
-            score_crit_name,
-            "PASS",
-            0.0,
-            score_bound,
-            {"record": cand_score_name},
-            detail=f"0 non-empty score vectors across {total_pairs} pairs",
-        )
-    else:
-        score_crit = _make_criterion(
-            score_crit_name,
-            "PASS" if worst_rel_rms <= score_bound else "FAIL",
-            worst_rel_rms,
-            score_bound,
-            worst_rel_rms_info,
-            detail=f"worst across {scored_pairs} (step,layer) pairs (max_abs={_fmt_float(worst_max_abs)})",
-        )
+    # Score relative RMS criterion (floored when sensitivity_floor is supplied)
+    score_crit = score_acc.finish(
+        missing_record=cand_score_name,
+        empty_pass_detail=f"0 non-empty score vectors across {total_pairs} pairs",
+        extra_detail=f"worst across {scored_pairs} (step,layer) pairs (max_abs={_fmt_float(worst_max_abs)})",
+    )
 
     # Local decision check criterion: infinite-ratio invalid/cardinality violations take
     # precedence over finite swap violations (inf > finite).
@@ -2443,6 +3142,7 @@ def _evaluate_decision_gates(
     cand_dec_records: dict[tuple[int, int, int, str], CaptureRecord],
     sb: dict[str, Any],
     dnt_cfg: dict[str, Any],
+    sensitivity_floor: SensitivityFloor | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     criteria: list[dict[str, Any]] = []
     summaries: dict[str, Any] = {}
@@ -2459,6 +3159,7 @@ def _evaluate_decision_gates(
             cand_dec_records=cand_dec_records,
             score_bound=score_bound,
             dnt_cfg=dnt_cfg,
+            sensitivity_floor=sensitivity_floor,
         )
         criteria.append(sc_crit)
         criteria.append(dec_crit)
@@ -2471,28 +3172,29 @@ def _gate_float_tensor(
     tensor_name: str,
     criterion_name: str,
     bound: float,
+    sensitivity_floor: SensitivityFloor | None = None,
 ) -> dict[str, Any]:
     recs = [r for r in caps["per_record"] if r["name"] == tensor_name]
-    if not recs:
-        return _make_criterion(
-            criterion_name,
-            "FAIL",
-            1,
-            0,
-            {"record": tensor_name},
-            detail=f"missing required {tensor_name} records",
-            exact_violation=True,
-        )
-    worst = max(recs, key=lambda r: float(r["rel_rms"]))
-    val = float(worst["rel_rms"])
-    label = f"{tensor_name}-{worst['layer']}" if worst["layer"] >= 0 else tensor_name
-    return _make_criterion(
+    acc = _FlooredPointAccumulator(
         criterion_name,
-        "PASS" if val <= bound else "FAIL",
-        val,
         bound,
-        {"step": worst["step"], "layer": worst["layer"], "record": label, "max_abs": worst["max_abs"]},
+        multiplier=sensitivity_floor.multiplier if sensitivity_floor else 3.0,
+        cap_multiplier=sensitivity_floor.cap_multiplier if sensitivity_floor else 10.0,
+        floored_mode=sensitivity_floor is not None,
     )
+    tmap = sensitivity_floor.tensors.get(tensor_name, {}) if sensitivity_floor is not None else {}
+    for r in recs:
+        step, layer = int(r["step"]), int(r["layer"])
+        label = f"{tensor_name}-{layer}" if layer >= 0 else tensor_name
+        f_ent = tmap.get((step, layer))
+        dev, src = f_ent if f_ent is not None else (0.0, None)
+        acc.add(
+            float(r["rel_rms"]),
+            dev=dev,
+            dev_source=src,
+            meta={"step": step, "layer": layer, "record": label, "max_abs": r["max_abs"]},
+        )
+    return acc.finish(missing_record=tensor_name, missing_detail=f"missing required {tensor_name} records")
 
 
 def evaluate_gate(
@@ -2511,11 +3213,15 @@ def evaluate_gate(
     ids_file: Path | None = None,
     ref_manifest: Path | None = None,
     cand_manifest: Path | None = None,
+    sensitivity_floor: SensitivityFloor | None = None,
 ) -> dict[str, Any]:
     sb = bounds["serial_bounds"]
     lg = report["logits"]
     caps = report.get("captures")
     logits_only = caps is None
+    floored_mode = sensitivity_floor is not None
+    sf_mult = sensitivity_floor.multiplier if sensitivity_floor is not None else 3.0
+    sf_cap = sensitivity_floor.cap_multiplier if sensitivity_floor is not None else 10.0
     criteria: list[dict[str, Any]] = []
 
     # 0. Corpus ID hash, frozen n_ctx, capture_points, and decision_capture_points coverage
@@ -2536,44 +3242,58 @@ def evaluate_gate(
     criteria.extend(cov_criteria)
     report["context"] = context_info
 
-    # 1. KL(ref, cand) worst
-    kl_max = float(lg["kl"]["max"])
-    kl_max_bound = float(sb["kl_max"])
-    criteria.append(
-        _make_criterion(
-            "kl_max",
-            "PASS" if kl_max <= kl_max_bound else "FAIL",
-            kl_max,
-            kl_max_bound,
-            {"step": lg["kl"]["worst_step"], "layer": -1, "record": "logits"},
-        )
+    # 1. KL(ref, cand) worst (per-step floored when sensitivity_floor is active)
+    kl_acc = _FlooredPointAccumulator(
+        "kl_max",
+        float(sb["kl_max"]),
+        multiplier=sf_mult,
+        cap_multiplier=sf_cap,
+        floored_mode=floored_mode,
     )
+    for p in lg["per_position"]:
+        step = int(p["step"])
+        f_ent = sensitivity_floor.kl.get(step) if sensitivity_floor is not None else None
+        dev, src = f_ent if f_ent is not None else (0.0, None)
+        kl_acc.add(float(p["kl"]), dev=dev, dev_source=src, meta={"step": step, "layer": -1, "record": "logits"})
+    criteria.append(kl_acc.finish(missing_record="logits"))
 
-    # 2. KL(ref, cand) mean
-    kl_mean = float(lg["kl"]["mean"])
-    kl_mean_bound = float(sb["kl_mean"])
-    criteria.append(
-        _make_criterion(
-            "kl_mean",
-            "PASS" if kl_mean <= kl_mean_bound else "FAIL",
-            kl_mean,
-            kl_mean_bound,
-            {"step": None, "layer": -1, "record": f"logits({lg['count']} pos)"},
-        )
+    # 2. KL(ref, cand) mean (floored by max member mean KL when sensitivity_floor is active)
+    kl_mean_acc = _FlooredPointAccumulator(
+        "kl_mean",
+        float(sb["kl_mean"]),
+        multiplier=sf_mult,
+        cap_multiplier=sf_cap,
+        floored_mode=floored_mode,
     )
+    km_dev, km_src = (
+        (sensitivity_floor.kl_mean[0], sensitivity_floor.kl_mean[1] or None)
+        if sensitivity_floor is not None
+        else (0.0, None)
+    )
+    kl_mean_acc.add(
+        float(lg["kl"]["mean"]),
+        dev=km_dev,
+        dev_source=km_src,
+        meta={"step": None, "layer": -1, "record": f"logits({lg['count']} pos)"},
+    )
+    criteria.append(kl_mean_acc.finish(missing_record="logits"))
 
-    # 3. Logit relative RMS worst
-    logit_rms = float(lg["rel_rms"]["max"])
-    logit_rms_bound = float(sb["logit_rel_rms_max"])
-    criteria.append(
-        _make_criterion(
-            "logit_rel_rms_max",
-            "PASS" if logit_rms <= logit_rms_bound else "FAIL",
-            logit_rms,
-            logit_rms_bound,
-            {"step": lg["rel_rms"]["worst_step"], "layer": -1, "record": "logits"},
-        )
+    # 3. Logit relative RMS worst (per-step floored when sensitivity_floor is active)
+    lrms_acc = _FlooredPointAccumulator(
+        "logit_rel_rms_max",
+        float(sb["logit_rel_rms_max"]),
+        multiplier=sf_mult,
+        cap_multiplier=sf_cap,
+        floored_mode=floored_mode,
     )
+    for p in lg["per_position"]:
+        step = int(p["step"])
+        f_ent = sensitivity_floor.logit_rel_rms.get(step) if sensitivity_floor is not None else None
+        dev, src = f_ent if f_ent is not None else (0.0, None)
+        lrms_acc.add(
+            float(p["rel_rms"]), dev=dev, dev_source=src, meta={"step": step, "layer": -1, "record": "logits"}
+        )
+    criteria.append(lrms_acc.finish(missing_record="logits"))
 
     # 4. Top-1 agreement above margin threshold
     t1_rule = sb["top1_margin_rule"]
@@ -2632,54 +3352,54 @@ def evaluate_gate(
             )
         )
     else:
-        # 5. Every captured HC stream rel RMS worst
-        hc_bound = float(sb["hc_stream_rel_rms_max"])
-        worst_hc: dict[str, Any] | None = None
+        # 5. Every captured HC stream rel RMS worst (per-(step,layer,stream) floored when active)
+        hc_acc = _FlooredPointAccumulator(
+            "hc_stream_rel_rms_max",
+            float(sb["hc_stream_rel_rms_max"]),
+            multiplier=sf_mult,
+            cap_multiplier=sf_cap,
+            floored_mode=floored_mode,
+        )
         for rec in caps["per_record"]:
             if rec["name"] == "l_last" and "hc_streams" in rec:
+                step, layer = int(rec["step"]), int(rec["layer"])
                 for st in rec["hc_streams"]:
-                    if worst_hc is None or st["rel_rms"] > worst_hc["rel_rms"]:
-                        worst_hc = {
-                            "step": rec["step"],
-                            "layer": rec["layer"],
-                            "stream": st["stream"],
-                            "record": f"l_last-{rec['layer']}.s{st['stream']}",
+                    s_idx = int(st["stream"])
+                    f_ent = (
+                        sensitivity_floor.hc_stream.get((step, layer, s_idx))
+                        if sensitivity_floor is not None
+                        else None
+                    )
+                    dev, src = f_ent if f_ent is not None else (0.0, None)
+                    hc_acc.add(
+                        float(st["rel_rms"]),
+                        dev=dev,
+                        dev_source=src,
+                        meta={
+                            "step": step,
+                            "layer": layer,
+                            "stream": s_idx,
+                            "record": f"l_last-{layer}.s{s_idx}",
                             "rel_rms": float(st["rel_rms"]),
                             "max_abs": float(st["max_abs"]),
-                        }
-        if worst_hc is None:
-            criteria.append(
-                _make_criterion(
-                    "hc_stream_rel_rms_max",
-                    "FAIL",
-                    1,
-                    0,
-                    {"record": "l_last"},
-                    detail="missing required l_last HC stream records",
-                    exact_violation=True,
-                )
-            )
-        else:
-            criteria.append(
-                _make_criterion(
-                    "hc_stream_rel_rms_max",
-                    "PASS" if worst_hc["rel_rms"] <= hc_bound else "FAIL",
-                    worst_hc["rel_rms"],
-                    hc_bound,
-                    worst_hc,
-                )
-            )
+                        },
+                    )
+        criteria.append(
+            hc_acc.finish(missing_record="l_last", missing_detail="missing required l_last HC stream records")
+        )
 
         # 6. Gated PLE and result_norm continuous tensors (when present in serial_bounds)
-        for tensor_name, bound_key in (
-            ("ple_embd", "ple_embd_rel_rms_max"),
-            ("ple_gate", "ple_gate_rel_rms_max"),
-            ("ple_gated_value", "ple_gated_value_rel_rms_max"),
-            ("ple_conv_out", "ple_conv_out_rel_rms_max"),
-            ("result_norm", "result_norm_rel_rms_max"),
-        ):
+        for tensor_name, bound_key in FLOORED_CONTINUOUS_TENSORS:
             if bound_key in sb:
-                criteria.append(_gate_float_tensor(caps, tensor_name, bound_key, float(sb[bound_key])))
+                criteria.append(
+                    _gate_float_tensor(
+                        caps,
+                        tensor_name,
+                        bound_key,
+                        float(sb[bound_key]),
+                        sensitivity_floor=sensitivity_floor,
+                    )
+                )
 
         # 7. ple_rows exact
         ple_recs = [r for r in caps["per_record"] if r["name"] == "ple_rows"]
@@ -2745,6 +3465,7 @@ def evaluate_gate(
                 cand_dec_records=cand_decision_records or {},
                 sb=sb,
                 dnt_cfg=dnt_cfg,
+                sensitivity_floor=sensitivity_floor,
             )
             criteria.extend(dec_criteria)
             report["decisions"] = dec_summaries
@@ -2760,24 +3481,58 @@ def evaluate_gate(
             )
 
     any_fail = any(c["status"] == "FAIL" for c in criteria)
+    any_unmeasurable = any(c["status"] == "UNMEASURABLE" for c in criteria)
     any_incomplete = any(c["status"] == "INCOMPLETE" for c in criteria)
     if any_fail:
         status = "FAIL"
+    elif any_unmeasurable:
+        status = "UNMEASURABLE"
     elif any_incomplete:
         status = "INCOMPLETE"
     else:
         status = "PASS"
 
-    return {
+    floor_summary: dict[str, Any] | None = None
+    if sensitivity_floor is not None:
+        per_crit: dict[str, Any] = {}
+        total_pts = 0
+        total_floored = 0
+        total_f32_pool = 0
+        total_unmeasurable = 0
+        for c in criteria:
+            fs = c.get("floor_stats")
+            if fs is not None:
+                per_crit[c["name"]] = fs
+                total_pts += int(fs["total_points"])
+                total_floored += int(fs["floored_points"])
+                total_f32_pool += int(fs.get("f32_pool_floored_points", 0))
+                total_unmeasurable += int(fs["unmeasurable_points"])
+        floor_summary = {
+            "multiplier": sensitivity_floor.multiplier,
+            "cap_multiplier": sensitivity_floor.cap_multiplier,
+            "total_points": total_pts,
+            "floored_points": total_floored,
+            "f32_pool_floored_points": total_f32_pool,
+            "unmeasurable_points": total_unmeasurable,
+            "provenance": sensitivity_floor.provenance,
+            "per_criterion": per_crit,
+        }
+
+    gate_out: dict[str, Any] = {
         "bounds_name": bounds.get("name", "unknown"),
         "schema_version": bounds.get("schema_version"),
         "logits_only": logits_only,
+        "floored_mode": floored_mode,
         "status": status,
         "passed": status == "PASS",
         "incomplete": status == "INCOMPLETE",
+        "unmeasurable": status == "UNMEASURABLE",
         "context": context_info,
         "criteria": criteria,
     }
+    if floor_summary is not None:
+        gate_out["floor_summary"] = floor_summary
+    return gate_out
 
 
 def _default_decision_near_tie_cfg() -> dict[str, Any]:
@@ -2819,6 +3574,7 @@ def run_comparison(
     ids_file: Path | None = None,
     ref_manifest: Path | None = None,
     cand_manifest: Path | None = None,
+    sensitivity_floor: SensitivityFloor | None = None,
 ) -> dict[str, Any]:
     """Run full comparison (and optional gate evaluation). Raises ComparisonError on structural failures."""
     if bounds and "decision_near_tie" in bounds:
@@ -2949,6 +3705,7 @@ def run_comparison(
             ids_file=ids_file,
             ref_manifest=ref_manifest,
             cand_manifest=cand_manifest,
+            sensitivity_floor=sensitivity_floor,
         )
     return report
 
@@ -3130,8 +3887,22 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
     gate = report.get("gate")
     if gate is not None:
         lines.append("")
-        mode_note = " (logits-only)" if gate.get("logits_only") else ""
+        mode_bits = []
+        if gate.get("logits_only"):
+            mode_bits.append("logits-only")
+        if gate.get("floored_mode"):
+            mode_bits.append("floored")
+        mode_note = f" ({', '.join(mode_bits)})" if mode_bits else ""
         lines.append(f"## Gate verdict: **{gate['status']}** (`{gate['bounds_name']}`{mode_note})")
+        fs = gate.get("floor_summary")
+        if fs is not None:
+            lines.append("")
+            lines.append(
+                f"Sensitivity floor ({fs['multiplier']:g}x max ensemble dev, cap {fs['cap_multiplier']:g}x frozen): "
+                f"**{fs['floored_points']}/{fs['total_points']}** points use a floor "
+                f"(F32-pool control: {fs['f32_pool_floored_points']}), "
+                f"**{fs['unmeasurable_points']}** unmeasurable."
+            )
         lines.append("")
         lines.append("| Criterion | Status | Value | Bound | Ratio | Worst offender |")
         lines.append("|---|---|---:|---:|---:|---|")
@@ -3211,9 +3982,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ids-file", type=Path, default=None, help="Space-separated corpus token IDs file for hash verification")
     parser.add_argument("--ref-manifest", type=Path, default=None, help="Override reference manifest.json path")
     parser.add_argument("--cand-manifest", type=Path, default=None, help="Override candidate manifest.json path")
+    parser.add_argument("--native-baseline", type=Path, default=None, help="Native unperturbed logits file for sensitivity floor (default: cand_logits)")
+    parser.add_argument(
+        "--native-perturbed",
+        action="append",
+        default=[],
+        help="Native perturbed ensemble member ([SEED=]PATH; repeatable) for floored mode",
+    )
+    parser.add_argument("--ref-fused", type=Path, default=None, help="llama.cpp fused logits file (compared vs ref_logits) for floored mode")
+    parser.add_argument(
+        "--f32-pool-control",
+        type=Path,
+        default=None,
+        help="Native F32-pooled control run (compared vs native_baseline, applied to indexer_score only)",
+    )
+    parser.add_argument("--floor-manifest", type=Path, default=None, help="JSON manifest describing sensitivity ensemble or precomputed floor")
+    parser.add_argument("--load-floor", type=Path, default=None, help="Load precomputed SensitivityFloor JSON")
+    parser.add_argument("--save-floor", type=Path, default=None, help="Save computed SensitivityFloor JSON to PATH")
     parser.add_argument("--logits-only", action="store_true", help="Compare logits only (reports INCOMPLETE under --gate)")
     parser.add_argument("--per-position", action="store_true", help="Include per-position logit table")
-    parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH (written on FAIL/INCOMPLETE too)")
+    parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH (written on FAIL/INCOMPLETE/UNMEASURABLE too)")
     parser.add_argument(
         "--check-exact",
         action="store_true",
@@ -3230,7 +4018,36 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_STRUCTURAL
         bounds_doc = json.loads(args.gate.read_text(encoding="utf-8"))
 
+    def _parse_perturbed_arg(spec: str) -> tuple[str, Path]:
+        if "=" in spec:
+            lbl, pstr = spec.split("=", 1)
+            return lbl, Path(pstr)
+        p = Path(spec)
+        return p.stem, p
+
     try:
+        sf: SensitivityFloor | None = None
+        if args.load_floor is not None:
+            sf = load_floor_manifest(args.load_floor, bounds=bounds_doc)
+        elif args.floor_manifest is not None:
+            sf = load_floor_manifest(
+                args.floor_manifest,
+                bounds=bounds_doc,
+                default_native_baseline=args.native_baseline or args.cand_logits,
+                default_ref_split=args.ref_logits,
+            )
+        elif args.native_perturbed or args.ref_fused is not None or args.f32_pool_control is not None:
+            sf = compute_sensitivity_floor(
+                bounds=bounds_doc,
+                native_baseline=args.native_baseline or args.cand_logits,
+                native_perturbed=[_parse_perturbed_arg(s) for s in args.native_perturbed],
+                ref_split=args.ref_logits if args.ref_fused is not None else None,
+                ref_fused=args.ref_fused,
+                f32_pool_control=args.f32_pool_control,
+            )
+        if sf is not None and args.save_floor is not None:
+            _write_json(args.save_floor, sf.to_dict())
+
         report = run_comparison(
             args.ref_logits,
             args.cand_logits,
@@ -3246,6 +4063,7 @@ def main(argv: list[str] | None = None) -> int:
             ids_file=args.ids_file,
             ref_manifest=args.ref_manifest,
             cand_manifest=args.cand_manifest,
+            sensitivity_floor=sf,
         )
     except ComparisonError as exc:
         err_payload: dict[str, Any] = {
@@ -3285,6 +4103,8 @@ def main(argv: list[str] | None = None) -> int:
         gstatus = report["gate"]["status"]
         if gstatus == "PASS":
             return EXIT_PASS
+        if gstatus == "UNMEASURABLE":
+            return EXIT_UNMEASURABLE
         if gstatus == "INCOMPLETE":
             return EXIT_INCOMPLETE
         return EXIT_FAIL

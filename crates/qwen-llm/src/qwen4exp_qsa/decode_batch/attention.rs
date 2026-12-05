@@ -14,9 +14,8 @@ pub(super) fn eligible(
 ) -> bool {
     enabled()
         && decode_reuse::batch_enabled()
-        // The batched logits kernel covers exactly three groups of four
-        // heads per KV head; independent of prefill-selected eligibility.
-        && g.query_heads == 24
+        // Batched logits groups four query heads per KV head and split value
+        // specializes 4/8/12 heads per KV head; supports_split_decode enforces those bounds.
         && g.supports_split_decode()
         && members.iter().zip(controls).all(|(w, &(_, n))| {
             w.split_decode_scratch.is_some() && split_decode::eligible(g, ids(g, n))
@@ -77,10 +76,12 @@ pub(in crate::qwen4exp_qsa) fn encode(
             enc.set_tensor(slot, t);
         }
     }
+    let heads_per_kv = g.query_heads / g.kv_heads;
+    let head_groups = heads_per_kv / 4;
     enc.dispatch(
         MTLSize {
-            width: 3 * counts.iter().max().unwrap().div_ceil(32),
-            height: 2,
+            width: head_groups * counts.iter().max().unwrap().div_ceil(32),
+            height: g.kv_heads,
             depth: b,
         },
         MTLSize {
@@ -99,7 +100,7 @@ pub(in crate::qwen4exp_qsa) fn encode(
     enc.set_threadgroup_memory(0, ATTENTION_SCRATCH_BYTES);
     enc.dispatch(
         MTLSize {
-            width: 24,
+            width: g.query_heads,
             height: b,
             depth: 1,
         },
@@ -127,7 +128,7 @@ pub(in crate::qwen4exp_qsa) fn encode(
     enc.dispatch(
         MTLSize {
             width: splits.iter().map(|s| s.splits as usize).max().unwrap(),
-            height: 2,
+            height: g.kv_heads,
             depth: b,
         },
         MTLSize {
@@ -151,7 +152,7 @@ pub(in crate::qwen4exp_qsa) fn encode(
     }
     enc.dispatch(
         MTLSize {
-            width: 24,
+            width: g.query_heads,
             height: b,
             depth: 1,
         },

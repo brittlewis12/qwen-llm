@@ -277,6 +277,7 @@ fn batch_controls_match_singleton_prepare_for_flash_next_and_qwen4() {
         enc.end();
         cmd.commit();
         crate::metal::wait_completed(&cmd).unwrap();
+        drop(batch_refs);
         for (bw, sw) in batch_ws.iter().zip(&serial_ws) {
             for (batch_t, serial_t) in [
                 (&bw.alpha, &sw.alpha),
@@ -296,6 +297,7 @@ fn batch_controls_match_singleton_prepare_for_flash_next_and_qwen4() {
         let mut unaligned = inputs[0].clone();
         unaligned.offset += 4;
         let bad_inputs = [&unaligned, &inputs[1], &inputs[2]];
+        let mut batch_refs: Vec<_> = batch_ws.iter_mut().collect();
         assert!(!encode_batch(&ctx, &enc, &bad_inputs, weights, &mut batch_refs).unwrap());
         enc.end();
         cmd.commit();

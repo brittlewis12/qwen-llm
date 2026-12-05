@@ -1242,11 +1242,6 @@ fn handle_responses(
                     for event in events.drain(..) {
                         response.on_partition(&event)?;
                     }
-                    if let Some(failure) = partition.failure() {
-                        let error = failure.clone();
-                        note_server_failure(backend, &error);
-                        return write_serve_error(&mut writer, &error);
-                    }
                 }
                 drop(sink);
                 let incomplete = match partition.finish_with_status(outcome.end, &mut events) {

@@ -1709,6 +1709,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn qwen4_reference_is_a_valid_distinct_geometry() {
+        let qwen4 = Qwen4ExpConfig::qwen4_35b_a3b_reference();
+        qwen4.validate().unwrap();
+        qwen4.validate_artifact().unwrap();
+        assert_ne!(qwen4, Qwen4ExpConfig::flash_next_reference());
+        assert_eq!((qwen4.layer_count, qwen4.hidden_size), (40, 2048));
+        assert_eq!(qwen4.qsa_layer_count(), 10);
+        let ple = qwen4.ple.as_ref().unwrap();
+        assert_eq!(ple.head_offsets.len(), 16);
+        assert_eq!(
+            ple.head_offsets[15] + ple.head_vocab_sizes[15],
+            150_002_747 + 10_000_339
+        );
+    }
+
+    #[test]
     fn release_contract_is_self_consistent() {
         let config = Qwen4ExpConfig::flash_next_reference();
         config.validate().unwrap();

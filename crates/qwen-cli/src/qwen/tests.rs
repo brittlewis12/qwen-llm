@@ -5984,3 +5984,95 @@ fn qwen_xml_preserve_modern_run_uses_contract_for_user_messages_and_raw() {
         }
     }
 }
+
+/// Qwen4 chat opens only for the qualified release. Every other `qwen4exp`
+/// file keeps refusing each structured entry point (and Lens), while raw input
+/// stays available; the qualified release renders through its own protocol.
+#[test]
+fn qwen4_chat_entry_points_open_only_for_the_qualified_release() {
+    use crate::qwen_contract_fixture::qwen4_release_gguf;
+    let template = include_str!("../../tests/fixtures/templates/qwen4_chat_template.jinja");
+    let qualified = qwen4_release_gguf("Qwen4-35B-A3B", template, |_| {}, &[], &[]);
+    let other = qwen4_release_gguf(
+        "Qwen4-35B-A3B",
+        "{# not the published template #}",
+        |_| {},
+        &[],
+        &[],
+    );
+    let dir = qwen_llm::test_fixtures::TestDir::new("qwen4-run-entry");
+    let doc = dir.path().join("messages.json");
+    std::fs::write(
+        &doc,
+        r#"{"messages":[{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#,
+    )
+    .unwrap();
+    let doc = doc.to_str().unwrap().to_owned();
+    let prepare = |gguf: &qwen_llm::gguf::GgufFile, extra: &[&str]| {
+        let mut argv = vec!["qwen", "run", "-m", "model.gguf"];
+        argv.extend_from_slice(extra);
+        let mut args = Args::try_parse_from(argv).unwrap();
+        let invocation = cli::normalize(&mut args);
+        invocation.apply_option_overrides(&mut args);
+        let cli::Invocation::Run(run) = invocation else {
+            panic!("expected run");
+        };
+        prepare_modern_run_prompt(run, Some(ModelFamily::Qwen4Exp), gguf, &args)
+    };
+    let forms: [&[&str]; 5] = [
+        &["--user", "hi"],
+        &["--user", "hi", "--system", "terse"],
+        &["--user", "hi", "--no-thinking"],
+        &["--user", "hi", "--reasoning-effort", "low"],
+        &["--messages", &doc],
+    ];
+    for form in forms {
+        // Not the published template: refused at every structured form.
+        let refused = prepare(&other, form).unwrap_err().to_string();
+        assert!(refused.contains("Flash-Next"), "{form:?}: {refused}");
+        // The release renders through Qwen4's protocol, never Qwen3.8's.
+        let prepared = prepare(&qualified, form).unwrap();
+        let qwen4 = prepared.qwen4.expect("segments for the Qwen4 protocol");
+        assert!(
+            prepared
+                .text
+                .starts_with("<|im_start|>system\nReasoning effort is set to ")
+        );
+        assert!(!prepared.text.contains("<tool_response>"));
+        assert_eq!(prepared.template, Some("qwen4"));
+        assert!(
+            prepared
+                .text
+                .ends_with(if qwen4.effort == qwen_llm::qwen4_chat::Effort::Off {
+                    "<think></think>"
+                } else {
+                    "<think>"
+                })
+        );
+    }
+    // Levels bind to Qwen4's own; Qwen3.8's `none`/`medium` are not Qwen4 levels.
+    for level in ["none", "medium", "max"] {
+        assert!(
+            prepare(&qualified, &["--user", "hi", "--reasoning-effort", level]).is_err(),
+            "{level}"
+        );
+    }
+    let off = prepare(&qualified, &["--user", "hi", "--reasoning-effort", "off"]).unwrap();
+    assert_eq!(off.qwen4.unwrap().effort, qwen_llm::qwen4_chat::Effort::Off);
+    // A transcript that does not end where a model turn starts is refused.
+    let tail = dir.path().join("tail.json");
+    std::fs::write(
+        &tail,
+        r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#,
+    )
+    .unwrap();
+    assert!(prepare(&qualified, &["--messages", tail.to_str().unwrap()]).is_err());
+    // Raw input stays untemplated for both; Lens structured input refuses both.
+    for gguf in [&qualified, &other] {
+        assert!(prepare(gguf, &["--raw-prompt", "hello"]).is_ok());
+        assert!(
+            crate::prompt_template::qwen4_prompt_capability_failure(ModelFamily::Qwen4Exp, gguf)
+                .is_some()
+        );
+    }
+}

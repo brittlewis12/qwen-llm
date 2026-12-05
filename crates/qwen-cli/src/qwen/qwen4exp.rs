@@ -1115,6 +1115,24 @@ pub(crate) fn run_qwen4exp_single_turn(
         }
         stdout.flush().context("flush Qwen4 output")?;
         eprintln!("{}", summary.line());
+        if let Some(path) = std::env::var_os(crate::qwen4_run::RECORD_ENV) {
+            let record = serde_json::json!({
+                "effort": qwen4.map(|q| q.effort.as_str()),
+                "prompt_sha256": crate::token_ids_sha256_i32le(&prompt_ids),
+                "prompt_tokens": prompt_ids.len(),
+                "max_tokens": args.tokens,
+                "seed": args.seed,
+                "stop_reason": generation.stop_reason.as_str(),
+                "ids": generation.tokens,
+                "native": summary.parse_json(),
+            });
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .with_context(|| format!("open {}", crate::qwen4_run::RECORD_ENV))?;
+            writeln!(file, "{record}")?;
+        }
     } else if !generation.tokens.is_empty() {
         writeln!(stdout)?;
         stdout

@@ -121,6 +121,11 @@ impl OutputProtocol {
         }
     }
 
+    /// Output is framed by token ids: sinks must keep them with the pieces.
+    pub(crate) fn frames_by_id(&self) -> bool {
+        matches!(self, Self::Qwen4(_))
+    }
+
     /// Calls to functions the request did not declare are delivered (the
     /// partition logs them) rather than suppressed with the other
     /// non-executable names.

@@ -259,6 +259,165 @@ mod tests {
         );
     }
 
+    const QWEN4_TEMPLATE: &str =
+        include_str!("../../tests/fixtures/templates/qwen4_chat_template.jinja");
+
+    /// Qwen4 identity is keyed on evidence in the file; a name is not evidence,
+    /// and every piece of evidence that is missing leaves the file refusing chat.
+    #[test]
+    fn qwen4_identity_needs_every_piece_of_file_evidence() {
+        use crate::prompt_template::{
+            is_qwen4_release, qwen4_chat_admission_failure, qwen4_prompt_capability_failure,
+            qwen4_release_mismatch,
+        };
+        use crate::qwen_contract_fixture::{Value, qwen4_release_gguf};
+        use crate::release_sampling::{gguf_sampling_defaults, release_sampling_defaults};
+        let release = |name: &str,
+                       template: &str,
+                       mutate: fn(&mut qwen_llm::qwen4exp::Qwen4ExpConfig),
+                       extra: &[(&str, Value<'_>)],
+                       tokens: &[(usize, &str)]| {
+            qwen4_release_gguf(name, template, mutate, extra, tokens)
+        };
+        let qualified = release("anything", QWEN4_TEMPLATE, |_| {}, &[], &[]);
+        assert_eq!(qwen4_release_mismatch(&qualified), None);
+        assert!(is_qwen4_release(&qualified));
+        let identity = ReleaseIdentity::detect(ModelFamily::Qwen4Exp, &qualified);
+        assert_eq!(identity, ReleaseIdentity::Qwen4);
+        assert_eq!(identity.label(), "qwen4_35b_a3b");
+        // The name does not matter either way.
+        for name in ["", "Qwen3.8-Flash-Next", "renamed"] {
+            let named = release(name, QWEN4_TEMPLATE, |_| {}, &[], &[]);
+            assert_eq!(
+                ReleaseIdentity::detect(ModelFamily::Qwen4Exp, &named),
+                ReleaseIdentity::Qwen4,
+                "{name}"
+            );
+        }
+        // The generation-config preset at every effort; the header does not decide it.
+        let preset = release_sampling_defaults(identity);
+        assert_eq!(
+            (preset.temperature, preset.top_k, preset.top_p, preset.min_p),
+            (1.0, 20, 0.95, 0.0)
+        );
+        let odd = release(
+            "x",
+            QWEN4_TEMPLATE,
+            |_| {},
+            &[("general.sampling.temp", Value::Float(0.37))],
+            &[],
+        );
+        assert_eq!(gguf_sampling_defaults(identity, &odd), preset);
+        // Chat admission: open for the release, closed elsewhere; Lens keeps refusing.
+        assert!(qwen4_chat_admission_failure(ModelFamily::Qwen4Exp, &qualified).is_none());
+        assert!(qwen4_prompt_capability_failure(ModelFamily::Qwen4Exp, &qualified).is_some());
+
+        let edited_template = QWEN4_TEMPLATE.replacen("Jinja", "jinja", 1);
+        let mismatches: Vec<(&str, GgufFile)> = vec![
+            (
+                "template edited",
+                release("x", &edited_template, |_| {}, &[], &[]),
+            ),
+            (
+                "template is the Qwen3.8 one",
+                release(
+                    "x",
+                    include_str!("../../tests/fixtures/templates/qwen38_27b_chat_template.jinja"),
+                    |_| {},
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "pre is qwen35",
+                release(
+                    "x",
+                    QWEN4_TEMPLATE,
+                    |_| {},
+                    &[("tokenizer.ggml.pre", Value::Text("qwen35"))],
+                    &[],
+                ),
+            ),
+            (
+                "eos is not <|im_end|>",
+                release(
+                    "x",
+                    QWEN4_TEMPLATE,
+                    |_| {},
+                    &[("tokenizer.ggml.eos_token_id", Value::Unsigned(248_044))],
+                    &[],
+                ),
+            ),
+            (
+                "think id moved",
+                release("x", QWEN4_TEMPLATE, |_| {}, &[], &[(248_068, "<thinks>")]),
+            ),
+            (
+                "tool_call id missing",
+                release("x", QWEN4_TEMPLATE, |_| {}, &[], &[(248_058, "")]),
+            ),
+            (
+                "geometry differs",
+                release("x", QWEN4_TEMPLATE, |c| c.hidden_size = 4096, &[], &[]),
+            ),
+            (
+                "expert count differs",
+                release("x", QWEN4_TEMPLATE, |c| c.moe.expert_count = 128, &[], &[]),
+            ),
+            (
+                "architecture alias",
+                crate::qwen_contract_fixture::qwen4_gguf("qwen4", "Qwen4", QWEN4_TEMPLATE, true),
+            ),
+        ];
+        for (what, gguf) in &mismatches {
+            assert!(qwen4_release_mismatch(gguf).is_some(), "{what}");
+            let detected = ReleaseIdentity::detect(ModelFamily::Qwen4Exp, gguf);
+            assert_eq!(detected, ReleaseIdentity::Qwen4Unknown, "{what}");
+            // A file on the Qwen3.5 tokenizer is the existing Flash-Next lane
+            // (its own protocol and gate); every other mismatch keeps refusing chat.
+            if *what != "pre is qwen35" {
+                assert!(
+                    qwen4_chat_admission_failure(ModelFamily::Qwen4Exp, gguf).is_some(),
+                    "{what} must keep refusing chat"
+                );
+            }
+        }
+        // Flash-Next is unaffected.
+        let flash = crate::qwen_contract_fixture::qwen4_reference_gguf(
+            "qwen4exp",
+            "Qwen3.8-Flash-Next",
+            |_| {},
+        );
+        assert_eq!(
+            ReleaseIdentity::detect(ModelFamily::Qwen4Exp, &flash),
+            ReleaseIdentity::FlashNext
+        );
+        assert!(qwen4_release_mismatch(&flash).is_some());
+    }
+
+    /// `qwen info` reports Qwen4's own levels and renderer, never Flash-Next's.
+    #[test]
+    fn qwen4_template_projection_names_its_renderer_and_levels() {
+        let projection = qwen_cli::capabilities::qwen4_template_projection();
+        assert_eq!(projection["version"], "qwen4");
+        assert_eq!(projection["rendered_as"], "qwen4_chat_v1");
+        assert_eq!(
+            projection["reasoning_effort_levels"],
+            serde_json::json!(["xhigh", "high", "low", "off"])
+        );
+        assert_eq!(projection["stops"], serde_json::json!([248046, 248044]));
+        let qualified =
+            crate::qwen_contract_fixture::qwen4_release_gguf("x", QWEN4_TEMPLATE, |_| {}, &[], &[]);
+        assert_eq!(
+            qwen_cli::capabilities::template_for(
+                Some(ModelFamily::Qwen4Exp),
+                &qualified,
+                |_| unreachable!("not GLM")
+            ),
+            projection
+        );
+    }
+
     #[test]
     fn qwen_shapes_classify_from_released_geometry_only() {
         let dense = |blocks, width| {

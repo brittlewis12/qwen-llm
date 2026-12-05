@@ -740,6 +740,20 @@ impl Qwen4ExpDecodeOptions {
 }
 
 impl<'gguf> Qwen4ExpLoadedModel<'gguf> {
+    /// Bytes the GPU PLE banks will register with Metal on the first GPU token
+    /// loop, which `MetalContext::memory_signals` does not yet include: zero
+    /// when the loop is off, the banks are live, or no mapping is retained.
+    /// Serve prices this before it sizes a budget from those signals.
+    pub fn gpu_ple_bank_bytes(&self) -> u64 {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return 0;
+        };
+        if !workspace.gpu_token_loop || workspace.gpu_inputs_ready() {
+            return 0;
+        }
+        crate::qwen4exp_text_session::gpu_ple_registration_bytes(&self.ple_table).unwrap_or(0)
+    }
+
     /// The retained no-copy Metal weight buffers (for idle residency
     /// keep-alive). The PLE table is read on the CPU from the mapping and is
     /// not among them.

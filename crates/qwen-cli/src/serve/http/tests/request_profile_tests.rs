@@ -172,6 +172,7 @@ fn all_family_request_profile_snapshot() {
             } => format!(
                 "MuseAtem {{ eos_token_id: {eos_token_id}, eot_token_id: {eot_token_id}, declared_tools: {declared_tools:?} }}"
             ),
+            OutputProtocol::Qwen4(output) => format!("Qwen4 {output:?}"),
             OutputProtocol::Glm5NextChat => "Glm5NextChat".into(),
             OutputProtocol::Glm5NextTools {
                 definitions,

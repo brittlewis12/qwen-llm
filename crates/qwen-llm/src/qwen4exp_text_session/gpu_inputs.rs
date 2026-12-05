@@ -50,6 +50,20 @@ pub(super) struct GpuInputs {
     args: Args,
 }
 
+/// The bytes the GPU PLE banks register with Metal for `table`: its page-rounded
+/// span in whole 1 GiB no-copy windows plus a final partial page copy. `None`
+/// without a retained mapping (the GPU path then refuses to start).
+pub(crate) fn registration_bytes(table: &PleIq4NlTable<'_>) -> Option<u64> {
+    let (mmap, _, start) = table.gpu_backing()?;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let base = start / page * page;
+    let data_end = start + table.gpu_bytes().len();
+    let end = (data_end.div_ceil(page) * page).min(mmap.len() / page * page);
+    let windows = end.saturating_sub(base);
+    let tail = if data_end > end { data_end - end } else { 0 };
+    u64::try_from(windows + tail).ok()
+}
+
 impl GpuPleBankCache {
     pub(super) fn ready(&self) -> bool {
         self.0.lock().is_ok_and(|cached| cached.upgrade().is_some())

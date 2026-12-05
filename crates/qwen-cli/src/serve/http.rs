@@ -811,9 +811,10 @@ fn shutdown_checkpoint() -> io::Result<()> {
 struct CollectSink<'a> {
     bytes: Vec<u8>,
     ends: Vec<usize>,
-    /// The id of each piece in `ends`, for families that frame by id (a
-    /// piece that arrived without one is `None`).
+    /// The id of each piece in `ends`, kept only for families that frame by
+    /// id (`track_ids`); a piece that arrived without one is `None`.
     ids: Vec<Option<i32>>,
+    track_ids: bool,
     fragment_remaining: usize,
     stream: &'a TcpStream,
     headroom: Headroom,
@@ -825,6 +826,7 @@ impl<'a> CollectSink<'a> {
             bytes: Vec::new(),
             ends: Vec::new(),
             ids: Vec::new(),
+            track_ids: false,
             fragment_remaining: 0,
             stream,
             headroom,
@@ -896,12 +898,21 @@ impl<'a> CollectSink<'a> {
 
     /// The original pieces, in order (every piece must be complete), each with
     /// its token id when it arrived with one.
-    fn pieces(&self) -> impl Iterator<Item = (Option<i32>, &[u8])> {
+    fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        self.pieces_with_ids().map(|(_, bytes)| bytes)
+    }
+
+    fn pieces_with_ids(&self) -> impl Iterator<Item = (Option<i32>, &[u8])> {
         let starts = std::iter::once(0).chain(self.ends.iter().copied());
         starts
             .zip(self.ends.iter().copied())
-            .zip(self.ids.iter().copied())
-            .map(|((start, end), id)| (id, &self.bytes[start..end]))
+            .enumerate()
+            .map(|(index, (start, end))| {
+                (
+                    self.ids.get(index).copied().flatten(),
+                    &self.bytes[start..end],
+                )
+            })
     }
 }
 
@@ -915,7 +926,9 @@ impl GenerationSink for CollectSink<'_> {
         self.reserve_piece(bytes.len())?;
         self.bytes.extend_from_slice(bytes);
         self.ends.push(self.bytes.len());
-        self.ids.push(None);
+        if self.track_ids {
+            self.ids.push(None);
+        }
         Ok(())
     }
     fn tick(&mut self) -> io::Result<()> {
@@ -925,7 +938,9 @@ impl GenerationSink for CollectSink<'_> {
 
     fn token(&mut self, id: i32, bytes: &[u8]) -> io::Result<()> {
         self.piece(bytes)?;
-        *self.ids.last_mut().expect("piece recorded its id slot") = Some(id);
+        if let Some(slot) = self.ids.last_mut() {
+            *slot = Some(id);
+        }
         Ok(())
     }
 
@@ -936,8 +951,10 @@ impl GenerationSink for CollectSink<'_> {
         new_piece_bytes: Option<usize>,
     ) -> io::Result<()> {
         self.piece_fragment(bytes, new_piece_bytes)?;
-        if new_piece_bytes.is_some() {
-            *self.ids.last_mut().expect("fragment started a piece") = id;
+        if new_piece_bytes.is_some()
+            && let Some(slot) = self.ids.last_mut()
+        {
+            *slot = id;
         }
         Ok(())
     }
@@ -950,7 +967,9 @@ impl GenerationSink for CollectSink<'_> {
             }
             self.reserve_piece(length)?;
             self.ends.push(self.bytes.len() + length);
-            self.ids.push(None);
+            if self.track_ids {
+                self.ids.push(None);
+            }
             self.fragment_remaining = length;
         }
         if self.ends.is_empty() {
@@ -1193,6 +1212,7 @@ fn handle_responses(
     }
     if !request.stream {
         let mut sink = CollectSink::new(stream, backend.output_headroom());
+        sink.track_ids = output_protocol.frames_by_id();
         match backend.generate_prepared(Arc::clone(&prepared), &mut sink) {
             Ok(outcome) => {
                 if sink.fragment_remaining != 0 {
@@ -1217,7 +1237,7 @@ fn handle_responses(
                 let mut partition =
                     OutputPartition::with_headroom(output_protocol, backend.output_headroom());
                 let mut events = Vec::new();
-                for (id, piece) in sink.pieces() {
+                for (id, piece) in sink.pieces_with_ids() {
                     partition.push_token(id, piece, &mut events);
                     for event in events.drain(..) {
                         response.on_partition(&event)?;

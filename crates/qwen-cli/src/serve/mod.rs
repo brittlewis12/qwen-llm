@@ -1317,6 +1317,8 @@ mod batch_lifecycle_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod qwen4_response_tests;
+#[cfg(test)]
 mod signal_tests;
 
 #[cfg(test)]

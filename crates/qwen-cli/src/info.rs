@@ -9,7 +9,8 @@ pub struct ProjectionInput {
     pub model: String,
     pub architecture: Option<String>,
     pub family: Option<&'static str>,
-    /// Release identity label (`qwen4_35b_a3b`, `qwen3.8_flash_next`, ...).
+    /// The release identity label, reported only where the family has a
+    /// header-qualified release of its own (Qwen4: `qwen4_35b_a3b`).
     pub release: Option<String>,
     pub drafter_run: Value,
     pub drafter_serve: Value,
@@ -22,12 +23,11 @@ pub struct ProjectionInput {
 
 /// Assemble the versioned `qwen info --json` record.
 pub fn assemble_projection(input: ProjectionInput) -> Value {
-    json!({
+    let mut projection = json!({
         "version": "qwen_info_v1",
         "model": input.model,
         "architecture": input.architecture,
         "family": input.family,
-        "release": input.release,
         "drafter": {
             "run": input.drafter_run,
             "serve": input.drafter_serve,
@@ -37,7 +37,11 @@ pub fn assemble_projection(input: ProjectionInput) -> Value {
         "weight_storage": input.weight_storage,
         "os_build": input.os_build,
         "capabilities": input.capabilities,
-    })
+    });
+    if let Some(release) = input.release {
+        projection["release"] = json!(release);
+    }
+    projection
 }
 
 /// One line per capability for the text view of `qwen info`.

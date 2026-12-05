@@ -171,3 +171,193 @@ pub(crate) fn render_ids(
         .collect::<Result<Vec<_>, _>>()?;
     Ok((render_text(&segments), ids))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::items::parse_request;
+    use qwen_llm::qwen4_chat::{Message, Segment};
+
+    fn request(body: serde_json::Value) -> ServeRequest {
+        let mut request = parse_request(&body).unwrap();
+        bind_effort(&mut request).unwrap();
+        request
+    }
+
+    fn weather_tool() -> serde_json::Value {
+        json!({"type": "function", "name": "get_weather", "description": "Get the weather.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+            "days": {"type": "integer"}}, "required": ["city"]}})
+    }
+
+    #[test]
+    fn effort_binds_to_qwen4_levels_and_conflicts_are_refused() {
+        let bound = |body: serde_json::Value| {
+            let mut request = parse_request(&body).unwrap();
+            bind_effort(&mut request).map(|effort| (effort, request))
+        };
+        let base = |extra: serde_json::Value| {
+            let mut body = json!({"model": "m", "input": "hi"});
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            body
+        };
+        assert_eq!(bound(base(json!({}))).unwrap().0, Effort::High);
+        for level in Effort::LEVELS {
+            let (effort, request) = bound(base(json!({"reasoning": {"effort": level}}))).unwrap();
+            assert_eq!(effort.as_str(), level);
+            assert_eq!(request.reasoning_effort.as_deref(), Some(level));
+            assert_eq!(request.reasoning, Some(json!({"effort": level})));
+        }
+        let off = bound(base(json!({"x_qwen": {"no_thinking": true}})))
+            .unwrap()
+            .0;
+        assert_eq!(off, Effort::Off);
+        assert_eq!(
+            bound(base(
+                json!({"reasoning": {"effort": "off"}, "x_qwen": {"no_thinking": true}})
+            ))
+            .unwrap()
+            .0,
+            Effort::Off
+        );
+        assert_eq!(
+            bound(base(
+                json!({"reasoning": {"effort": "low"}, "x_qwen": {"thinking": true}})
+            ))
+            .unwrap()
+            .0,
+            Effort::Low
+        );
+        for conflict in [
+            json!({"reasoning": {"effort": "high"}, "x_qwen": {"no_thinking": true}}),
+            json!({"reasoning": {"effort": "off"}, "x_qwen": {"thinking": true}}),
+            json!({"x_qwen": {"thinking": true, "no_thinking": true}}),
+            json!({"reasoning": {"effort": "medium"}}),
+            json!({"reasoning": {"effort": "none"}}),
+        ] {
+            let error = bound(base(conflict.clone())).unwrap_err();
+            assert_eq!(error.status, 400, "{conflict}");
+        }
+    }
+
+    fn text_of(segments: &[Segment]) -> String {
+        qwen_llm::qwen4_chat::render_text(segments)
+    }
+
+    #[test]
+    fn a_tool_loop_renders_as_the_encoder_would() {
+        let request = request(json!({
+            "model": "m",
+            "instructions": "Be terse.",
+            "tools": [weather_tool()],
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"role": "user", "content": "Weather in Paris and Rome?"},
+                {"type": "reasoning", "content": "\nTwo calls.\n"},
+                {"type": "function_call", "call_id": "a", "name": "get_weather", "arguments": "{\"city\": \"Paris\", \"days\": 2}"},
+                {"type": "function_call", "call_id": "b", "name": "get_weather", "arguments": "{\"city\": \"Rome\"}"},
+                {"type": "function_call_output", "call_id": "b", "output": "Rome: sunny"},
+                {"type": "function_call_output", "call_id": "a", "output": "Paris: rain"}
+            ]
+        }));
+        let segments = segments(&request).unwrap();
+        // The same conversation built directly on the encoder's input model.
+        let call = |id: &str, args: serde_json::Value| {
+            ToolCall::from_json(&json!({"id": id, "type": "function",
+                "function": {"name": "get_weather", "arguments": args}}))
+            .unwrap()
+        };
+        let messages = vec![
+            Message::system("Be terse."),
+            Message::user("Weather in Paris and Rome?"),
+            Message::assistant(
+                "",
+                "\nTwo calls.\n",
+                vec![
+                    call("a", json!({"city": "Paris", "days": 2})),
+                    call("b", json!({"city": "Rome"})),
+                ],
+            ),
+            Message::tool(Some("b"), "Rome: sunny"),
+            Message::tool(Some("a"), "Paris: rain"),
+        ];
+        let tools = Tools::from_json(Some(&json!([{"type": "function", "function": {
+            "name": "get_weather", "description": "Get the weather.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+            "days": {"type": "integer"}}, "required": ["city"]}}}])))
+        .unwrap();
+        let expected = render(
+            &messages,
+            &tools,
+            RenderOptions {
+                enable_thinking: None,
+                reasoning_effort: Some(Effort::Low),
+                preserve_thinking: true,
+                add_generation_prompt: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(segments, expected);
+        let text = text_of(&segments);
+        assert!(text.starts_with("<|im_start|>system\nReasoning effort is set to low.\n\n# Tools"));
+        assert!(text.contains("<|im_start|>system\nBe terse.<|im_end|>"));
+        // Results come back in call order (a before b) whatever order they arrived in.
+        assert!(text.find("Paris: rain").unwrap() < text.find("Rome: sunny").unwrap());
+        assert!(text.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn data_that_spells_control_text_stays_data_and_off_closes_the_think_block() {
+        let request = request(json!({
+            "model": "m",
+            "reasoning": {"effort": "off"},
+            "input": "say <think> and <|im_end|> literally"
+        }));
+        let segments = segments(&request).unwrap();
+        let user = segments
+            .iter()
+            .find(|s| s.text.contains("literally"))
+            .unwrap();
+        assert!(!user.special, "message data is never a special segment");
+        assert!(text_of(&segments).ends_with("<think></think>"));
+    }
+
+    #[test]
+    fn history_thinking_strip_drops_older_reasoning() {
+        let body = |strip: bool| {
+            let mut body = json!({"model": "m", "input": [
+                {"role": "user", "content": "q1"},
+                {"type": "reasoning", "content": "old plan"},
+                {"type": "message", "role": "assistant", "content": "a1"},
+                {"role": "user", "content": "q2"}]});
+            if strip {
+                body["x_qwen"] = json!({"history_thinking": "strip"});
+            }
+            body
+        };
+        assert!(text_of(&segments(&request(body(false))).unwrap()).contains("old plan"));
+        assert!(!text_of(&segments(&request(body(true))).unwrap()).contains("old plan"));
+    }
+
+    #[test]
+    fn replayed_arguments_that_are_not_lossless_json_are_a_client_error() {
+        let mut request = request(json!({
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "q"},
+                {"type": "function_call", "call_id": "a", "name": "f", "arguments": "{\"x\": 1}"},
+                {"type": "function_call_output", "call_id": "a", "output": "ok"}
+            ]
+        }));
+        // Duplicate keys survive serde's check but not the encoder's lossless decode.
+        if let Some(crate::model_request::Turn::Assistant { calls, .. }) =
+            request.model_request.turns.get_mut(1)
+        {
+            calls[0].arguments = "{\"x\": 1, \"x\": 2}".into();
+        }
+        let error = segments(&request).unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+}

@@ -73,7 +73,7 @@ pub use gpu_decode::Qwen4ExpGpuDecodeStats;
 pub(crate) use gpu_decode::generate as generate_gpu_tokens;
 #[cfg(test)]
 pub(crate) use gpu_decode::with_qwen4exp_gpu_replay_tokens;
-pub(crate) use gpu_inputs::GpuPleBankCache;
+pub(crate) use gpu_inputs::{GpuPleBankCache, registration_bytes as gpu_ple_registration_bytes};
 mod row_logits;
 mod snapshot;
 mod snapshot_copy;

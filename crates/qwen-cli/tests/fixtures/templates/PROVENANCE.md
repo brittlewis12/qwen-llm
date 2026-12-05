@@ -17,6 +17,7 @@ Qwen3.6 template; regenerate with `--check` to detect drift.
 | `ds4_flash_chat_template.jinja` | 13,772 | `e643c31fcec17f34` | `DeepSeek-V4-Flash-0731-UD-IQ3_XXS-00001-of-00004.gguf` |
 | `qwen38_27b_unsloth_chat_template.jinja` | 9,993 | `12827f24b742ea4e` | `Qwen3.8-27B-Q8_0.gguf` (Unsloth-patched; also Flash-Next's template; renders identically to the canonical file on `qwen38_chat_template_oracle_cases.json`, verified 2026-09-06) |
 | `qwen35_chat_template.jinja` | 7,816 | `7f0e529032c25183` | `Qwen3.5-0.8B-Q8_0.gguf` (extracted 2026-09-06; pinned as `QWEN35_CHAT_TEMPLATE_SHA256`) |
+| `qwen4_chat_template.jinja` | 11,373 | `50383841da44f207` | `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (also `UD-Q8_K_XL`; published "for compatibility only", it renders nothing here and is identity evidence only: `QWEN4_CHAT_TEMPLATE_SHA256`) |
 
 Key facts pinned from these oracles (see SERVE.md S2 correction):
 

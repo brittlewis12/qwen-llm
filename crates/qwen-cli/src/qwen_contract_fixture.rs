@@ -40,6 +40,16 @@ pub(crate) fn temp_file() -> (std::path::PathBuf, std::fs::File) {
 }
 
 pub(crate) fn gguf(name: &str, template: &str, extra: &[(&str, Value<'_>)]) -> GgufFile {
+    gguf_with_tokens(name, template, extra, &[])
+}
+
+/// [`gguf`] whose vocabulary has the given `(id, text)` entries (the rest empty).
+pub(crate) fn gguf_with_tokens(
+    name: &str,
+    template: &str,
+    extra: &[(&str, Value<'_>)],
+    tokens: &[(usize, &str)],
+) -> GgufFile {
     use Value::*;
     let mut entries = vec![
         ("general.architecture", Text("qwen35moe")),
@@ -92,8 +102,12 @@ pub(crate) fn gguf(name: &str, template: &str, extra: &[(&str, Value<'_>)]) -> G
     bytes.extend(9u32.to_le_bytes());
     bytes.extend(8u32.to_le_bytes());
     bytes.extend(248_320u64.to_le_bytes());
-    for _ in 0..248_320 {
-        string(&mut bytes, "");
+    for id in 0..248_320 {
+        let text = tokens
+            .iter()
+            .find(|(at, _)| *at == id)
+            .map_or("", |(_, text)| *text);
+        string(&mut bytes, text);
     }
     bytes.resize(bytes.len().div_ceil(32) * 32, 0);
     let (path, mut file) = temp_file();
@@ -274,8 +288,71 @@ pub(crate) fn qwen4_reference_gguf_with_extra(
     mutate: impl FnOnce(&mut qwen_llm::qwen4exp::Qwen4ExpConfig),
     extra: &[(&str, Value<'_>)],
 ) -> GgufFile {
+    qwen4_config_gguf(
+        qwen_llm::qwen4exp::Qwen4ExpConfig::flash_next_reference(),
+        architecture,
+        name,
+        TEMPLATE,
+        mutate,
+        extra,
+        &[],
+    )
+}
+
+/// The released Qwen4-35B-A3B header facts, for identity tests: canonical
+/// architecture, `qwen4` pre-tokenizer, control tokens, EOS `<|im_end|>`, the
+/// published template and the reference geometry. `mutate` edits the geometry,
+/// `extra` replaces or adds header keys and `tokens` replaces control tokens.
+pub(crate) fn qwen4_release_gguf(
+    name: &str,
+    template: &str,
+    mutate: impl FnOnce(&mut qwen_llm::qwen4exp::Qwen4ExpConfig),
+    extra: &[(&str, Value<'_>)],
+    tokens: &[(usize, &str)],
+) -> GgufFile {
     use Value::*;
-    let mut c = qwen_llm::qwen4exp::Qwen4ExpConfig::flash_next_reference();
+    let mut all: Vec<(&str, Value<'_>)> = vec![
+        ("tokenizer.ggml.pre", Text("qwen4")),
+        ("tokenizer.ggml.eos_token_id", Unsigned(248_046)),
+    ];
+    all.retain(|(key, _)| !extra.iter().any(|(other, _)| other == key));
+    all.extend(extra.iter().cloned());
+    let mut vocabulary: Vec<(usize, &str)> = tokens.to_vec();
+    for control in [
+        (248_044, "<|endoftext|>"),
+        (248_045, "<|im_start|>"),
+        (248_046, "<|im_end|>"),
+        (248_056, "<|image_pad|>"),
+        (248_058, "<tool_call>"),
+        (248_059, "</tool_call>"),
+        (248_068, "<think>"),
+        (248_069, "</think>"),
+    ] {
+        if !vocabulary.iter().any(|(id, _)| *id == control.0) {
+            vocabulary.push(control);
+        }
+    }
+    qwen4_config_gguf(
+        qwen_llm::qwen4exp::Qwen4ExpConfig::qwen4_35b_a3b_reference(),
+        "qwen4exp",
+        name,
+        template,
+        mutate,
+        &all,
+        &vocabulary,
+    )
+}
+
+fn qwen4_config_gguf(
+    mut c: qwen_llm::qwen4exp::Qwen4ExpConfig,
+    architecture: &str,
+    name: &str,
+    template: &str,
+    mutate: impl FnOnce(&mut qwen_llm::qwen4exp::Qwen4ExpConfig),
+    extra: &[(&str, Value<'_>)],
+    tokens: &[(usize, &str)],
+) -> GgufFile {
+    use Value::*;
     mutate(&mut c);
     let ple = c.ple.as_ref().unwrap();
     let mut fields = vec![("general.architecture".into(), Text(architecture))];
@@ -354,5 +431,5 @@ pub(crate) fn qwen4_reference_gguf_with_extra(
         .iter()
         .map(|(key, value)| (key.as_str(), value.clone()))
         .collect();
-    gguf(name, TEMPLATE, &extra)
+    gguf_with_tokens(name, template, &extra, tokens)
 }

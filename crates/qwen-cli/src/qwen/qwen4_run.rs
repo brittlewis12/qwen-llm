@@ -10,8 +10,8 @@ use crate::cli::{AcquiredRunInput, RunInput, RunInvocation};
 use anyhow::{Context, Result, bail, ensure};
 use qwen_llm::gguf::GgufFile;
 use qwen_llm::qwen4_chat::{
-    Effort, Event, Message, OpenBlock, ParserLimits, RenderOptions, ResponseParser, ResponseStart,
-    Role, Segment, Termination, Tools, render, render_text, resolve_effort,
+    Effort, Event, Message, OpenBlock, Parsed, ParserLimits, RenderOptions, ResponseParser,
+    ResponseStart, Role, Segment, Termination, Tools, render, render_text, resolve_effort,
 };
 use qwen_llm::tokenizer::Tokenizer;
 use serde_json::Value;
@@ -241,19 +241,26 @@ impl<'a> RunOutput<'a> {
         self.close_think(out)?;
         let parsed = finish.parsed;
         Ok(Summary {
-            termination: parsed.termination,
-            open_block: parsed.open_block,
             reasoning_bytes: parsed.reasoning.as_ref().map_or(0, String::len),
             content_bytes: parsed.content.as_ref().map_or(0, String::len),
             tool_calls: parsed.tool_calls.len(),
             malformed_calls: parsed.malformed_calls.len(),
             after_call_bytes: parsed.after_call_text.len(),
+            termination: parsed.termination,
+            open_block: parsed.open_block.clone(),
+            parsed,
         })
     }
 }
 
+/// Append one JSON line per generation (effort, prompt digest, the generated
+/// ids with their stop, and the native parse) to this file, for checking the
+/// native parser against the official id parser offline. Off when unset.
+pub(crate) const RECORD_ENV: &str = "QWEN_RUN_QWEN4_RECORD_JSONL";
+
 #[derive(Debug)]
 pub(crate) struct Summary {
+    pub(crate) parsed: Parsed,
     pub(crate) termination: Termination,
     pub(crate) open_block: Option<OpenBlock>,
     pub(crate) reasoning_bytes: usize,
@@ -264,6 +271,36 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
+    /// The native parse as the record file states it.
+    pub(crate) fn parse_json(&self) -> Value {
+        let parsed = &self.parsed;
+        serde_json::json!({
+            "reasoning": parsed.reasoning,
+            "content": parsed.content,
+            "tool_calls": parsed.tool_calls.iter().map(|call| serde_json::json!({
+                "name": call.name,
+                "arguments": call.arguments,
+                "declared": call.declared,
+                "duplicate_keys": call.duplicate_keys,
+            })).collect::<Vec<_>>(),
+            "malformed_calls": parsed.malformed_calls.iter().map(|bad| serde_json::json!({
+                "kind": format!("{:?}", bad.kind),
+                "detail": bad.detail,
+                "raw": bad.raw,
+            })).collect::<Vec<_>>(),
+            "after_call_text": parsed.after_call_text,
+            "termination": match parsed.termination {
+                Termination::Stop(id) => serde_json::json!({"stop": id}),
+                Termination::Exhausted => Value::String("exhausted".into()),
+            },
+            "open_block": match &parsed.open_block {
+                None => Value::Null,
+                Some(OpenBlock::Think) => Value::String("think".into()),
+                Some(OpenBlock::ToolCall { .. }) => Value::String("tool_call".into()),
+            },
+        })
+    }
+
     pub(crate) fn line(&self) -> String {
         let open = match &self.open_block {
             None => "none",

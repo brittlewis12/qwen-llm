@@ -278,6 +278,7 @@ fn full_piece_channel_waits_without_spurious_failure_or_extra_copy() {
             bytes: vec![1],
             new_piece_bytes: Some(1),
             last: false,
+            token: None,
         })
         .ok()
         .unwrap();
@@ -296,6 +297,7 @@ fn full_piece_channel_waits_without_spurious_failure_or_extra_copy() {
             bytes: pending,
             new_piece_bytes: Some(CHUNK_BYTES),
             last: true,
+            token: None,
         },
         || {
             waits += 1;
@@ -317,6 +319,7 @@ fn cancellation_wakes_full_channel_without_consuming_queued_output() {
             bytes: vec![1],
             new_piece_bytes: Some(1),
             last: false,
+            token: None,
         })
         .ok()
         .unwrap();
@@ -334,6 +337,7 @@ fn cancellation_wakes_full_channel_without_consuming_queued_output() {
                 bytes: vec![2],
                 new_piece_bytes: Some(1),
                 last: true,
+                token: None,
             },
             || control.cancel(),
         )
@@ -926,4 +930,53 @@ fn preparation_cap_preserves_queued_socket_and_releases_on_shutdown() {
             .load(std::sync::atomic::Ordering::Acquire),
         0
     );
+}
+
+/// Token ids cross the owner/worker bridge on the fragment that starts a
+/// piece, including the piece of a token whose bytes are empty.
+#[test]
+fn owner_sink_carries_token_ids_with_their_pieces() {
+    let (pieces, incoming) = sync_channel(8);
+    let (acknowledge, processed) = sync_channel(4);
+    for _ in 0..3 {
+        acknowledge.send(()).unwrap();
+    }
+    let mut sink = OwnerSink {
+        extra_cpu_reserve: 0,
+        pieces,
+        processed,
+        control: control(),
+    };
+    sink.token(7, b"ab").unwrap();
+    sink.token(9, b"").unwrap();
+    sink.piece(b"c").unwrap();
+    let received: Vec<_> = incoming.try_iter().collect();
+    assert_eq!(received.len(), 3);
+    assert_eq!(
+        (
+            received[0].token,
+            received[0].bytes.as_slice(),
+            received[0].new_piece_bytes
+        ),
+        (Some(7), &b"ab"[..], Some(2))
+    );
+    assert_eq!(
+        (
+            received[1].token,
+            received[1].bytes.as_slice(),
+            received[1].new_piece_bytes
+        ),
+        (Some(9), &b""[..], Some(0))
+    );
+    assert!(received[1].last);
+    assert_eq!(received[2].token, None);
+}
+
+/// A sink that only reads bytes (every family but Qwen4) is unchanged by ids.
+#[test]
+fn a_byte_sink_ignores_token_ids() {
+    let mut sink = Collect(Vec::new());
+    sink.token(5, b"xy").unwrap();
+    sink.token_fragment(Some(6), b"z", Some(1)).unwrap();
+    assert_eq!(sink.0, b"xyz");
 }

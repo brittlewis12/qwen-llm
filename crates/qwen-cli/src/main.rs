@@ -1288,8 +1288,8 @@ fn project_info(model: &Path, gguf: &GgufFile) -> Result<serde_json::Value> {
         model: model.display().to_string(),
         architecture: gguf.architecture(),
         family: family.map(ModelFamily::record_label),
-        release: family
-            .map(|family| release_identity::ReleaseIdentity::detect(family, gguf).label()),
+        release: (family == Some(ModelFamily::Qwen4Exp) && prompt_template::is_qwen4_release(gguf))
+            .then(|| release_identity::ReleaseIdentity::Qwen4.label()),
         drafter_run: project(Lane::CliSingleTurn),
         drafter_serve: project(Lane::Serve),
         prompt_lookup,

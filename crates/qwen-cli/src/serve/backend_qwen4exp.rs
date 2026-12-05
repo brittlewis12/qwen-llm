@@ -188,7 +188,34 @@ pub(super) fn start(
     let warm_up_ms = backend.warm_up()?;
     tracing::info!(target: "qwen_diag", "serve startup: family=qwen4exp load_ms={load_ms:.1} warm_up_ms={warm_up_ms:.1}");
     crate::shutdown::checkpoint()?;
-    if backend.batching.active > 1
+    if backend.qwen4.is_some() && backend.batching.active > 1 {
+        // Batched decode is refused for this file's dtypes, and the owner
+        // scheduler's pieces do not carry token ids yet: serve single-flight.
+        // Requests queue behind the one in flight (no failure, no mixed state).
+        let reason = match backend.loaded.create_runner(&backend.ctx) {
+            Ok(runner) => {
+                let reason = match qwen_llm::qwen4exp_runtime::Qwen4ExpDecodeBatch::new(
+                    &runner,
+                    backend.batching.active,
+                ) {
+                    Ok(_) => {
+                        "native batch is available but the owner scheduler is not enabled for Qwen4"
+                            .to_owned()
+                    }
+                    Err(error) => error.to_string(),
+                };
+                let workspace = runner.into_workspace();
+                backend
+                    .loaded
+                    .restore_workspace(workspace)
+                    .context("return Qwen4 batch-probe workspace")?;
+                reason
+            }
+            Err(error) => format!("probe runner unavailable: {error}"),
+        };
+        tracing::info!(target: "qwen_diag", "serve batch: family=qwen4exp max_active=1 native=false reason={reason:?}");
+        listening.serve(load_ms, &mut backend)
+    } else if backend.batching.active > 1
         && backend.dflash_head.is_none()
         && backend.ctx.device_facts().gpu_families.apple10
     {
@@ -363,11 +390,29 @@ impl FlashNextBackend {
             loaded.hc_up_mix_enabled(),
         );
         // Sized after load so auto budgets see the resident model.
-        let snapshot_cache_plan = super::SnapshotCachePlan::resolve(
-            snapshot_cache_mib,
-            snapshot_policy,
-            ctx.memory_signals(),
-        )?;
+        let mut signals = ctx.memory_signals();
+        // The GPU PLE banks (shared no-copy mappings of the table, about 10.7 GiB
+        // for the IQ4_NL table) register with Metal lazily, on the first GPU token
+        // loop, after this budget is chosen. Price that registration now so the
+        // automatic limit leaves room for it. Qwen4 only: Flash-Next keeps its
+        // limit as it was.
+        let ple_bank_price = if prepared.qwen4.is_some() {
+            loaded.gpu_ple_bank_bytes()
+        } else {
+            0
+        };
+        signals.current_allocated_bytes = signals
+            .current_allocated_bytes
+            .saturating_add(ple_bank_price);
+        if prepared.qwen4.is_some() {
+            tracing::info!(
+                target: "qwen_diag",
+                "serve memory: family=qwen4exp ple_bank_price_bytes={ple_bank_price} metal_allocated_before_price_bytes={}",
+                ctx.memory_signals().current_allocated_bytes
+            );
+        }
+        let snapshot_cache_plan =
+            super::SnapshotCachePlan::resolve(snapshot_cache_mib, snapshot_policy, signals)?;
         Ok(Self {
             release_sampling: prepared.release_sampling,
             ctx,

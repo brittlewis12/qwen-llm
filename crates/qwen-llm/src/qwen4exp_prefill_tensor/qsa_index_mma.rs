@@ -5,10 +5,27 @@ use crate::{
 };
 use objc2_metal::MTLDevice;
 crate::env_flag!(
-    /// Flash-Next QSA BF16 index projections on non-tensor, pre-Apple10 devices: full-F32 SIMD matrix operations at K2560/N128 or N512 and M512..2048, including partial tiles. BF16 weights are exactly widened to F32; F32 activations and accumulation retain the selector-state precision contract. No new buffers or operand narrowing. Set 0 for scalar-ordered BF16/F32 matmul. Apple10 devices keep their original path even with tensor operations disabled.
+    /// Family QSA BF16 index projections on non-tensor, pre-Apple10 devices: full-F32 SIMD matrix operations at K128-aligned input width/N128 or N512 and M512..2048, including partial tiles. BF16 weights are exactly widened to F32; F32 activations and accumulation retain the selector-state precision contract. No new buffers or operand narrowing. Set 0 for scalar-ordered BF16/F32 matmul. Apple10 devices keep their original path even with tensor operations disabled.
     default_on enabled,
     "QWEN_FN_M4_QSA_INDEX_MMA"
 );
+#[cfg(test)]
+thread_local! {
+    static DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn without_mma<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISABLED.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(DISABLED.with(|s| s.replace(true)));
+    work()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_encode(
     ctx: &MetalContext,
@@ -20,13 +37,18 @@ pub(crate) fn try_encode(
     n: usize,
     m: usize,
 ) -> Result<bool, MfError> {
+    #[cfg(test)]
+    if DISABLED.with(|s| s.get()) {
+        return Ok(false);
+    }
     if !enabled()
         || ctx.tensor_ops_status().is_available()
         || ctx
             .device
             .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
         || w.dtype != GgmlType::BF16
-        || k != 2560
+        || k == 0
+        || !k.is_multiple_of(128)
         || !matches!(n, 128 | 512)
         || !(512..=2048).contains(&m)
         || [w, x, y].iter().any(|t| !t.offset.is_multiple_of(16))
@@ -74,7 +96,6 @@ mod tests {
             crate::metal::wait_completed(&cmd).unwrap();
             return;
         }
-        let k = 2560usize;
         let mut state = 0x6d4e3a21u64;
         let mut next = || {
             state ^= state << 13;
@@ -82,13 +103,15 @@ mod tests {
             state ^= state << 17;
             (state % 20001) as f32 / 10000. - 1.
         };
-        for (n, m) in [
-            (128usize, 512usize),
-            (128, 513),
-            (512, 1024),
-            (512, 2045),
-            (128, 2048),
-        ] {
+        for (k, n, m) in [2560usize, 2048].into_iter().flat_map(|k| {
+            [
+                (k, 128usize, 512usize),
+                (k, 128, 513),
+                (k, 512, 1024),
+                (k, 512, 2045),
+                (k, 128, 2048),
+            ]
+        }) {
             let w: Vec<half::bf16> = (0..k * n)
                 .map(|_| half::bf16::from_f32(next() * 0.02))
                 .collect();
@@ -160,7 +183,7 @@ mod tests {
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);
             crate::metal::dispatch_census_begin();
-            for (bk, bn, bm) in [(k, n, 511), (k, n, 2049), (k, 129, m), (k - 128, n, m)] {
+            for (bk, bn, bm) in [(k, n, 511), (k, n, 2049), (k, 129, m), (k - 1, n, m)] {
                 assert!(!try_encode(&ctx, &enc, &wt, &xt, &new, bk, bn, bm).unwrap());
             }
             let alias = xt.view_subrange(0, vec![n as u64, m as u64]);

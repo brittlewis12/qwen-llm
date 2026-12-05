@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[path = "boundary.rs"]
 pub(crate) mod boundary;
@@ -84,16 +85,18 @@ struct Output {
     count: usize,
 }
 
+fn create_arm_artifact(path: &Path, arm: &str, suffix: &str) -> std::io::Result<std::fs::File> {
+    let mut file = path.as_os_str().to_os_string();
+    file.push(format!(".{arm}.{suffix}"));
+    std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(file)
+}
+
 impl Output {
     fn new(path: &Path, arm: &str, vocab: usize, captures: usize) -> TestResult<Self> {
-        let open = |suffix: &str| {
-            let mut file = path.as_os_str().to_os_string();
-            file.push(format!(".{arm}.{suffix}"));
-            std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(file)
-        };
+        let open = |suffix| create_arm_artifact(path, arm, suffix);
         let mut logits = BufWriter::new(open("bin")?);
         logits.write_all(b"GLMREF01")?;
         logits.write_all(&(vocab as u32).to_le_bytes())?;
@@ -171,10 +174,16 @@ impl Output {
         assert_eq!(self.count, input.ids.len() - 1);
         self.logits.flush()?;
         self.hc.flush()?;
+        let nll = self.nll / self.count as f64;
+        let mut nll_file = create_arm_artifact(&input.path, arm, "nll.json")?;
+        writeln!(
+            nll_file,
+            "{{\"count\": {}, \"mean\": {nll:.17}}}",
+            self.count
+        )?;
         eprintln!(
             "{arm} teacher_forced_mean_nll={:.10} count={}",
-            self.nll / self.count as f64,
-            self.count
+            nll, self.count
         );
         Ok(())
     }
@@ -307,7 +316,12 @@ fn census(label: &str, expected: &[(&str, usize)]) {
     }
 }
 
-fn replay_serial(model: &mut ReplayModel<'_>, input: &ReplayInput, arm: Arm) -> TestResult<()> {
+fn replay_serial(
+    model: &mut ReplayModel<'_>,
+    input: &ReplayInput,
+    arm: Arm,
+    bulk: Option<&Rc<boundary::Probe>>,
+) -> TestResult<()> {
     model.workspace.reset()?;
     let mut banks = Qwen4ExpCompositionTraceBanks::new(
         model.ctx,
@@ -323,7 +337,7 @@ fn replay_serial(model: &mut ReplayModel<'_>, input: &ReplayInput, arm: Arm) -> 
     )?;
     for range in &model.commands {
         for position in range.clone() {
-            let capture = input.steps.contains(&position);
+            let capture = bulk.is_none() && input.steps.contains(&position);
             let observed = position == range.start;
             if observed {
                 dispatch_census_begin();
@@ -354,16 +368,23 @@ fn replay_serial(model: &mut ReplayModel<'_>, input: &ReplayInput, arm: Arm) -> 
             };
             let dense = position < model.dense_end;
             let bfloat = arm == Arm::F16AndBfloat && range.len() >= 16;
-            let (row, records) = if arm == Arm::Serial {
-                forward()?
+            let execute = || {
+                if arm == Arm::Serial {
+                    forward()
+                } else {
+                    with_f16_staging(dense, || {
+                        if bfloat {
+                            with_ple_bfloat(&model.ple_round, forward)
+                        } else {
+                            forward()
+                        }
+                    })
+                }
+            };
+            let (row, records) = if let Some(probe) = bulk {
+                boundary::with_visit(probe, position..position + 1, false, execute)?
             } else {
-                with_f16_staging(dense, || {
-                    if bfloat {
-                        with_ple_bfloat(&model.ple_round, forward)
-                    } else {
-                        forward()
-                    }
-                })?
+                execute()?
             };
             out.row(input, position, &row)?;
             if capture {
@@ -405,6 +426,9 @@ fn replay_serial(model: &mut ReplayModel<'_>, input: &ReplayInput, arm: Arm) -> 
             }
         }
         eprintln!("{} committed through {}", arm.name(), range.end);
+    }
+    if let Some(probe) = bulk {
+        probe.write_layer_streams(input, arm.name(), &mut out)?;
     }
     out.finish(arm.name(), input)
 }
@@ -531,7 +555,7 @@ fn qwen4_prefill_rounding_calibration() -> TestResult<()> {
     eprintln!("precision-change class. Capture steps: {:?}", input.steps);
     with_model(&input, |mut model| {
         for arm in [Arm::Serial, Arm::F16, Arm::F16AndBfloat] {
-            replay_serial(&mut model, &input, arm)?;
+            replay_serial(&mut model, &input, arm, None)?;
         }
         Ok(())
     })
@@ -542,7 +566,7 @@ fn qwen4_prefill_rounding_calibration() -> TestResult<()> {
 fn qwen4_prefill_serial_quality() -> TestResult<()> {
     let input = ReplayInput::load()?;
     with_model(&input, |mut model| {
-        replay_serial(&mut model, &input, Arm::Serial)
+        replay_serial(&mut model, &input, Arm::Serial, None)
     })
 }
 
@@ -551,4 +575,57 @@ fn qwen4_prefill_serial_quality() -> TestResult<()> {
 fn qwen4_prefill_packed_judgment() -> TestResult<()> {
     let input = ReplayInput::load()?;
     with_model(&input, |model| replay_packed(model, &input))
+}
+
+#[test]
+#[ignore = "released Qwen4 per-corpus mixed-staging calibration before packed judgment"]
+fn qwen4_prefill_mixed_gate_control() -> TestResult<()> {
+    let input = ReplayInput::load()?;
+    with_model(&input, |mut model| {
+        for arm in [Arm::Serial, Arm::F16AndBfloat] {
+            let probe = boundary::Probe::for_layer_streams(&model, &input)?;
+            replay_serial(&mut model, &input, arm, Some(&probe))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "released Qwen4 packed logit, NLL and HC readouts for the amended gate"]
+fn qwen4_prefill_mixed_gate_packed() -> TestResult<()> {
+    let input = ReplayInput::load()?;
+    with_model(&input, |mut model| {
+        let geometry = model.workspace.geometry();
+        let capacity = model.commands.iter().map(Range::len).max().unwrap();
+        let mut bank = Qwen4ExpRowLogitsBank::allocate(
+            model.ctx,
+            Qwen4ExpRowLogitsPlan::new(geometry, capacity)?,
+        )?;
+        let mut out = Output::new(
+            &input.path,
+            "packed",
+            geometry.vocab_size(),
+            input.steps.len(),
+        )?;
+        let probe = boundary::Probe::for_layer_streams(&model, &input)?;
+        for range in model.commands.clone() {
+            dispatch_census_begin();
+            boundary::with_visit(&probe, range.clone(), true, || {
+                packed_command(&mut model, &input, range.clone(), Some(&mut bank))
+            })?;
+            census(
+                &format!("packed {range:?}"),
+                &[
+                    ("kernel_gdn_step_decay_packed_nsg4_f32", 30),
+                    ("kernel_moe_route_bucket_slots_f32", 40),
+                ],
+            );
+            let readout = bank.sink(range.clone())?.complete();
+            for (row, position) in range.enumerate() {
+                out.row(&input, position, readout.row(row).unwrap())?;
+            }
+        }
+        probe.write_layer_streams(&input, "packed", &mut out)?;
+        out.finish("packed", &input)
+    })
 }

@@ -10,7 +10,7 @@ use std::rc::Rc;
 const EOS: u32 = 248044;
 const HIDDEN: usize = 2048;
 const STREAMS: usize = 4;
-const STAGES: [(u32, Phase, usize, &str); 8] = [
+const STAGES: [(u32, Phase, usize, &str); 10] = [
     (0, Phase::AttentionInput, HIDDEN, "l0.input"),
     (0, Phase::MixerOutput, HIDDEN, "l0.mixer"),
     (1, Phase::AttentionInput, HIDDEN, "l1.input"),
@@ -19,6 +19,8 @@ const STAGES: [(u32, Phase, usize, &str); 8] = [
     (1, Phase::LayerOutput, HIDDEN * STREAMS, "l1.hc"),
     (2, Phase::LayerOutput, HIDDEN * STREAMS, "l2.hc"),
     (3, Phase::LayerOutput, HIDDEN * STREAMS, "l3.hc"),
+    (19, Phase::LayerOutput, HIDDEN * STREAMS, "l19.hc"),
+    (39, Phase::LayerOutput, HIDDEN * STREAMS, "l39.hc"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -41,7 +43,7 @@ pub(crate) struct GdnInterior {
     pub(crate) observed_last: MetalTensor,
 }
 
-struct Probe {
+pub(super) struct Probe {
     stages: Vec<StageBank>,
     eos: usize,
     gdn: Vec<(u32, GdnInterior)>,
@@ -61,7 +63,7 @@ thread_local! {
     static VISIT: RefCell<Option<Visit>> = const { RefCell::new(None) };
 }
 
-fn with_visit<R>(
+pub(super) fn with_visit<R>(
     probe: &Rc<Probe>,
     range: Range<usize>,
     packed: bool,
@@ -245,14 +247,14 @@ impl Probe {
             .collect::<Result<_, MetalError>>()?;
         let geometry = model.workspace.geometry();
         let g: GatedDeltaNetMetalGeometry = model.weights.zero_one.layer_zero.gdn.geometry;
-        let prefix = model
-            .commands
-            .iter()
-            .find(|range| range.contains(&eos))
-            .unwrap();
-        let prefix_rows = eos - prefix.start + 1;
         let mut gdn = Vec::new();
         if packed {
+            let prefix = model
+                .commands
+                .iter()
+                .find(|range| range.contains(&eos))
+                .unwrap();
+            let prefix_rows = eos - prefix.start + 1;
             let recurrent = allocate(prefix_rows * g.value_width())?;
             for layer in [0, 1].into_iter().chain(
                 geometry
@@ -282,6 +284,43 @@ impl Probe {
             ple_conv_seen: Cell::new(false),
             ple_history: RefCell::new(BTreeMap::new()),
         }))
+    }
+
+    pub(super) fn for_layer_streams(
+        model: &ReplayModel<'_>,
+        input: &ReplayInput,
+    ) -> TestResult<Rc<Self>> {
+        Self::new(model, input.ids.len(), input.ids.len(), false)
+    }
+
+    pub(super) fn write_layer_streams(
+        &self,
+        input: &ReplayInput,
+        arm: &str,
+        out: &mut Output,
+    ) -> TestResult<()> {
+        let count = input.ids.len();
+        assert!(self.stages.iter().all(|stage| stage.next.get() == count));
+        let hc_width = HIDDEN * STREAMS;
+        let values = |layer: u32| {
+            let index = STAGES
+                .iter()
+                .position(|&(l, phase, _, _)| l == layer && phase == Phase::LayerOutput)
+                .unwrap();
+            read(&self.stages[index].values)
+        };
+        let mut early = BufWriter::new(create_arm_artifact(&input.path, arm, "early.f32")?);
+        for layer in 0..4 {
+            early.write_all(bytemuck::cast_slice(values(layer)))?;
+        }
+        early.flush()?;
+        for &position in &input.steps {
+            for layer in HC_LAYERS {
+                let row = &values(layer)[position * hc_width..(position + 1) * hc_width];
+                out.hc.write_all(bytemuck::cast_slice(row))?;
+            }
+        }
+        Ok(())
     }
 }
 

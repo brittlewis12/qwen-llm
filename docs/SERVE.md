@@ -1532,6 +1532,10 @@ the owner to the HTTP side, so every member's parser sees ids. Otherwise serve
 is single-flight and concurrent clients queue behind the request in flight; a
 startup line records the reason (`serve batch: family=qwen4exp max_active=1
 native=false reason=...`).
+Measured on the M5 (loaded) at temperature 0, concurrent members' outputs equal
+their solo outputs, tool calls parse, and four clients reach 74.7 tok/s
+aggregate against 66.2 single-flight (see
+[the record](bench/2026-12-05-qwen4-serve-concurrency.md)).
 
 **Prefix reuse.** The server keeps the model's own ids; the encoder strips
 outer whitespace from reasoning and content when a client replays the turn. The

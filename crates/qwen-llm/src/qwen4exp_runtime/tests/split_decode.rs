@@ -519,17 +519,10 @@ fn qwen4_decode_gate_corpus(lever: &str) {
         runner.workspace.restore_checkpoint_for_tests(&empty);
         runner
             .workspace
-            .configure_guarded_topk(&ctx, lever != "topk" || candidate)
+            .configure_guarded_topk(&ctx, lever == "split" || candidate)
             .unwrap();
-        runner
-            .workspace
-            .configure_hc_up_mix(&ctx, lever == "hc" && candidate)
-            .unwrap();
-        let split = match lever {
-            "topk" => false,
-            "split" => candidate,
-            _ => true,
-        };
+        runner.workspace.configure_hc_up_mix(&ctx, false).unwrap();
+        let split = lever != "topk" && candidate;
         let ((), records) = with_probe(split, || {
             for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
                 let logits = runner.forward_token(token).unwrap();
@@ -561,7 +554,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                 }
             }
         });
-        if lever == "split" {
+        if lever != "topk" {
             assert!(!records.is_empty());
             assert!(records.iter().all(|row| row.split == candidate));
         }
@@ -593,4 +586,10 @@ fn qwen4_decode_gate_topk_corpus() {
 #[ignore = "real Qwen4 teacher-forced decode witness"]
 fn qwen4_decode_gate_split_corpus() {
     qwen4_decode_gate_corpus("split");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced decode witness"]
+fn qwen4_decode_gate_combined_corpus() {
+    qwen4_decode_gate_corpus("combined");
 }

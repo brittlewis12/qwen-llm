@@ -11,7 +11,6 @@ use crate::test_fixtures::Fixture;
 use objc2_metal::MTLCommandQueue;
 use std::cell::{Cell, RefCell};
 
-const TARGET: usize = 10;
 const MIXER_ROWS: usize = 32;
 const PACKED_ROWS: usize = 2048;
 /// Forced token IDs for the layer-one mixer swap witness.
@@ -25,6 +24,7 @@ const QWEN4_35B_UD_Q4_K_XL: Fixture = Fixture {
 struct Capture {
     qkv: MetalTensor,
     packed: bool,
+    target: usize,
     calls: Cell<usize>,
     input: MetalTensor,
     conv: MetalTensor,
@@ -37,12 +37,14 @@ impl Capture {
         ctx: &MetalContext,
         weights: GatedDeltaNetMetalWeights<'_>,
         packed: bool,
+        target: usize,
     ) -> Result<Self, MetalError> {
         let g = weights.geometry;
-        let delta_rows = if packed { TARGET } else { 1 };
+        let delta_rows = if packed { target } else { 1 };
         Ok(Self {
             qkv: weights.qkv.clone(),
             packed,
+            target,
             calls: Cell::new(0),
             input: MetalTensor::zeros_f32(ctx, vec![g.hidden_size() as u64, MIXER_ROWS as u64])?,
             conv: MetalTensor::zeros_f32(ctx, vec![g.conv_state_elements() as u64])?,
@@ -64,7 +66,7 @@ impl Capture {
     }
 
     fn delta_at_target(&self, g: GatedDeltaNetMetalGeometry) -> MetalTensor {
-        let offset = if self.packed { TARGET - 1 } else { 0 };
+        let offset = if self.packed { self.target - 1 } else { 0 };
         self.delta.view_subrange(
             (offset * g.delta_state_elements()) as u64,
             vec![g.delta_state_elements() as u64],
@@ -109,14 +111,14 @@ pub(super) fn serial_before(
         };
         let position = c.calls.get();
         c.calls.set(position + 1);
-        if (TARGET..TARGET + MIXER_ROWS).contains(&position) {
+        if (c.target..c.target + MIXER_ROWS).contains(&position) {
             let width = weights.geometry.hidden_size();
             let dst = c
                 .input
-                .view_subrange(((position - TARGET) * width) as u64, vec![width as u64]);
+                .view_subrange(((position - c.target) * width) as u64, vec![width as u64]);
             encode_copy_offset_f32(ctx, enc, input, 0, &dst, width)?;
         }
-        if position == TARGET {
+        if position == c.target {
             encode_copy_offset_f32(
                 ctx,
                 enc,
@@ -134,7 +136,7 @@ pub(super) fn serial_before(
                 c.delta.n_elements() as usize,
             )?;
         }
-        Ok(position == TARGET)
+        Ok(position == c.target)
     })
 }
 
@@ -168,14 +170,14 @@ pub(super) fn packed_checkpoint(
         let Some(c) = slot.as_ref().filter(|c| c.matches(weights, true)) else {
             return Ok(false);
         };
-        assert_eq!(tokens, PACKED_ROWS);
+        assert!(tokens >= c.target + MIXER_ROWS);
         assert_eq!(c.calls.replace(1), 0);
         let g = weights.geometry;
         encode_copy_offset_f32(
             ctx,
             enc,
             input,
-            TARGET * g.hidden_size(),
+            c.target * g.hidden_size(),
             &c.input,
             c.input.n_elements() as usize,
         )?;
@@ -185,7 +187,7 @@ pub(super) fn packed_checkpoint(
             ctx,
             enc,
             &scratch.qkv,
-            (TARGET - 3) * g.conv_width(),
+            (c.target - 3) * g.conv_width(),
             &c.conv,
             c.conv.n_elements() as usize,
         )?;
@@ -201,7 +203,7 @@ pub(super) fn packed_checkpoint(
             state,
             &prefix(&scratch.recurrent, g.value_width())?,
             &c.delta,
-            TARGET,
+            c.target,
             tokens,
             g.value_heads(),
             g.key_heads(),
@@ -221,9 +223,9 @@ pub(super) fn packed_after(
     CAPTURE.with(|slot| {
         let slot = slot.borrow();
         if let Some(c) = slot.as_ref().filter(|c| c.matches(weights, true)) {
-            assert_eq!(tokens, PACKED_ROWS);
+            assert!(tokens >= c.target + MIXER_ROWS);
             let width = weights.geometry.hidden_size();
-            encode_copy_offset_f32(ctx, enc, output, TARGET * width, &c.output, width)?;
+            encode_copy_offset_f32(ctx, enc, output, c.target * width, &c.output, width)?;
         }
         Ok(())
     })
@@ -245,7 +247,7 @@ fn f32_values(tensor: &MetalTensor) -> &[f32] {
     }
 }
 
-fn report_pair(label: &str, reference: &[f32], actual: &[f32]) -> f64 {
+fn report_pair(target: usize, label: &str, reference: &[f32], actual: &[f32]) -> f64 {
     assert_eq!(reference.len(), actual.len());
     let (mut norm, mut err, mut max) = (0.0_f64, 0.0_f64, 0.0_f64);
     for (&a, &b) in reference.iter().zip(actual) {
@@ -256,7 +258,7 @@ fn report_pair(label: &str, reference: &[f32], actual: &[f32]) -> f64 {
         max = max.max((a - b).abs());
     }
     let rms = (err / norm).sqrt();
-    eprintln!("layer-one position {TARGET} {label}: max_abs={max:.8e} relative_rms={rms:.8e}");
+    eprintln!("layer-one position {target} {label}: max_abs={max:.8e} relative_rms={rms:.8e}");
     rms
 }
 
@@ -271,7 +273,12 @@ fn qwen4_actual_layer_one_mixer_history_swap() -> Result<(), Box<dyn std::error:
         .take(PACKED_ROWS)
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(ids.len(), PACKED_ROWS);
+    let rows = ids.len();
+    let targets: &[usize] = if rows < PACKED_ROWS {
+        &[10, 87, 160]
+    } else {
+        &[10]
+    };
     let gguf = GgufFile::open(QWEN4_35B_UD_Q4_K_XL.required())?;
     let ctx = MetalContext::new()?;
     assert!(
@@ -282,13 +289,13 @@ fn qwen4_actual_layer_one_mixer_history_swap() -> Result<(), Box<dyn std::error:
     let session_plan = Qwen4ExpTextSessionPlan::for_config_with_packed_prefill_tokens(
         &ctx,
         plan.config(),
-        PACKED_ROWS,
+        rows,
         plan.memory_plan(),
-        PACKED_ROWS,
+        rows,
     )?;
     let realized = Qwen4ExpMetalWeights::realize(&ctx, &gguf, plan.admit(ctx.memory_signals())?)?;
     let weights = realized.weights();
-    let text_weights = Qwen4ExpTextSessionMetalWeights::bind(weights, PACKED_ROWS)?;
+    let text_weights = Qwen4ExpTextSessionMetalWeights::bind(weights, rows)?;
     let table = weights.ple_source().bind(&gguf)?;
     let layer = GatedDeltaNetMetalWeights::bind(weights, 1)?;
     let g = layer.geometry;
@@ -297,81 +304,156 @@ fn qwen4_actual_layer_one_mixer_history_swap() -> Result<(), Box<dyn std::error:
         session_plan.admit_after_residency(weights, ctx.memory_signals())?,
     )?;
     session.causal_executor = false;
-    let (serial, cpu) = with_capture(Capture::new(&ctx, layer, false)?, || {
-        for &id in &ids[..TARGET + MIXER_ROWS] {
-            forward_qwen4exp_text_token_sync(&ctx, id, table, &text_weights, &mut session)?;
+    for &target in targets {
+        session.reset()?;
+        let (serial, cpu) = with_capture(Capture::new(&ctx, layer, false, target)?, || {
+            for &id in &ids[..target + MIXER_ROWS] {
+                forward_qwen4exp_text_token_sync(&ctx, id, table, &text_weights, &mut session)?;
+            }
+            Ok::<(), crate::qwen4exp_runtime::Qwen4ExpRuntimeError>(())
+        });
+        serial?;
+        assert_eq!(cpu.calls.get(), target + MIXER_ROWS);
+        let mut packed =
+            || -> Result<Vec<f32>, crate::qwen4exp_text_session::Qwen4ExpTextSessionError> {
+                session.reset()?;
+                let command = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&command);
+                let _pending = crate::qwen4exp_packed_prefill::with_packed_dtype_probe(|| {
+                    encode_qwen4exp_text_packed(
+                        &ctx,
+                        &enc,
+                        &ids,
+                        0,
+                        table,
+                        &text_weights,
+                        &mut session,
+                    )
+                })?;
+                enc.end();
+                command.commit();
+                session.release_after()?;
+                Ok(session.logits()?.to_vec())
+            };
+        let baseline = packed()?;
+        crate::metal::dispatch_census_begin();
+        let (observed, batch) = with_capture(Capture::new(&ctx, layer, true, target)?, packed);
+        let observed = observed?;
+        let census = crate::metal::dispatch_census_take();
+        assert_eq!(batch.calls.get(), 1);
+        assert!(
+            baseline
+                .iter()
+                .zip(&observed)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let mut routes = std::collections::BTreeMap::new();
+        for row in census {
+            *routes.entry(row.kernel).or_insert(0usize) += 1;
         }
-        Ok::<(), crate::qwen4exp_runtime::Qwen4ExpRuntimeError>(())
-    });
-    serial?;
-    assert_eq!(cpu.calls.get(), TARGET + MIXER_ROWS);
-    let mut packed =
-        || -> Result<Vec<f32>, crate::qwen4exp_text_session::Qwen4ExpTextSessionError> {
-            session.reset()?;
-            let command = ctx.queue.commandBuffer().unwrap();
-            let enc = KernelEncoder::begin(&command);
-            let _pending = crate::qwen4exp_packed_prefill::with_packed_dtype_probe(|| {
-                encode_qwen4exp_text_packed(&ctx, &enc, &ids, 0, table, &text_weights, &mut session)
-            })?;
-            enc.end();
-            command.commit();
-            session.release_after()?;
-            Ok(session.logits()?.to_vec())
-        };
-    let baseline = packed()?;
-    crate::metal::dispatch_census_begin();
-    let (observed, batch) = with_capture(Capture::new(&ctx, layer, true)?, packed);
-    let observed = observed?;
-    let census = crate::metal::dispatch_census_take();
-    assert_eq!(batch.calls.get(), 1);
-    assert!(
-        baseline
-            .iter()
-            .zip(&observed)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-    );
-    let mut routes = std::collections::BTreeMap::new();
-    for row in census {
-        *routes.entry(row.kernel).or_insert(0usize) += 1;
+        eprintln!("packed dispatches {routes:?}");
+        report_pair(
+            target,
+            "original packed vs serial",
+            f32_values(&cpu.output),
+            f32_values(&batch.output),
+        );
+        report_pair(
+            target,
+            "original mixer input",
+            &f32_values(&cpu.input)[..g.hidden_size()],
+            &f32_values(&batch.input)[..g.hidden_size()],
+        );
+        report_pair(
+            target,
+            "original convolution history",
+            f32_values(&cpu.conv),
+            f32_values(&batch.conv),
+        );
+        report_pair(
+            target,
+            "original recurrent history",
+            f32_values(&cpu.delta_at_target(g)),
+            f32_values(&batch.delta_at_target(g)),
+        );
+        for (label, history, input) in [
+            ("history only", &batch, &cpu),
+            ("input only", &cpu, &batch),
+            ("both packed", &batch, &batch),
+            ("both serial", &cpu, &cpu),
+        ] {
+            let (serial, packed) = replay_pair(&ctx, layer, history, input)?;
+            let local = report_pair(target, label, &serial, &packed);
+            report_pair(
+                target,
+                &format!("{label} effect on serial"),
+                f32_values(&cpu.output),
+                &serial,
+            );
+            if label == "both packed" {
+                report_pair(
+                    target,
+                    "both packed, serial vs observed",
+                    f32_values(&batch.output),
+                    &serial,
+                );
+            }
+            if label == "both serial" {
+                assert_eq!(serial, f32_values(&cpu.output));
+            }
+            assert!(
+                local <= 5e-4,
+                "same-input/state GDN mismatch at row {target} ({label})"
+            );
+        }
     }
-    eprintln!("packed dispatches {routes:?}");
-    let mut serial_op = GatedDeltaNetMetalWorkspace::new(&ctx, g)?;
-    let mut packed_op = GatedDeltaNetMetalWorkspace::new(&ctx, g)?;
-    let scratch = GatedDeltaNetPackedScratch::new(&ctx, g, MIXER_ROWS)?;
+    Ok(())
+}
+
+fn replay_pair(
+    ctx: &MetalContext,
+    layer: GatedDeltaNetMetalWeights<'_>,
+    history: &Capture,
+    input: &Capture,
+) -> Result<(Vec<f32>, Vec<f32>), Qwen4ExpGdnError> {
+    let g = layer.geometry;
+    let mut serial_op = GatedDeltaNetMetalWorkspace::new(ctx, g)?;
+    let mut packed_op = GatedDeltaNetMetalWorkspace::new(ctx, g)?;
+    let scratch = GatedDeltaNetPackedScratch::new(ctx, g, MIXER_ROWS)?;
     let command = ctx.queue.commandBuffer().unwrap();
     let enc = KernelEncoder::begin(&command);
-    for (source, dst) in [(&batch, &serial_op), (&cpu, &packed_op)] {
+    for dst in [&serial_op, &packed_op] {
         encode_copy_offset_f32(
-            &ctx,
+            ctx,
             &enc,
-            &source.conv,
+            &history.conv,
             0,
             &dst.conv_state,
             g.conv_state_elements(),
         )?;
         encode_copy_offset_f32(
-            &ctx,
+            ctx,
             &enc,
-            &source.delta_at_target(g),
+            &history.delta_at_target(g),
             0,
             &dst.delta_state,
             g.delta_state_elements(),
         )?;
     }
-    let batch_x = batch.input.view_subrange(0, vec![g.hidden_size() as u64]);
+    let row = input.input.view_subrange(0, vec![g.hidden_size() as u64]);
     drop(encode_gated_delta_net(
-        &ctx,
+        ctx,
         &enc,
-        &batch_x,
+        &row,
         layer,
         &mut serial_op,
     )?);
     // The command retains both workspaces and packed scratch through completion.
     let batch_out = unsafe {
         encode_gated_delta_net_packed_into_workspace(
-            &ctx,
+            ctx,
             &enc,
-            &cpu.input,
+            &input.input,
             layer,
             &mut packed_op,
             &scratch,
@@ -382,40 +464,8 @@ fn qwen4_actual_layer_one_mixer_history_swap() -> Result<(), Box<dyn std::error:
     command.commit();
     serial_op.release_after()?;
     packed_op.release_after()?;
-    report_pair(
-        "original packed vs serial",
-        f32_values(&cpu.output),
-        f32_values(&batch.output),
-    );
-    report_pair(
-        "original mixer input",
-        &f32_values(&cpu.input)[..g.hidden_size()],
-        f32_values(&batch_x),
-    );
-    report_pair(
-        "original convolution history",
-        f32_values(&cpu.conv),
-        f32_values(&batch.conv),
-    );
-    report_pair(
-        "original recurrent history",
-        f32_values(&cpu.delta_at_target(g)),
-        f32_values(&batch.delta_at_target(g)),
-    );
-    let on_packed = report_pair(
-        "serial mixer on packed input and history",
-        f32_values(&batch.output),
-        f32_values(&serial_op.output),
-    );
-    let on_serial = report_pair(
-        "packed mixer on serial input and history",
-        f32_values(&cpu.output),
-        &f32_values(&batch_out)[..g.hidden_size()],
-    );
-    // The prior identical-input Qwen4 test measured about 3e-4 relative RMS.
-    assert!(
-        on_packed <= 1e-3 && on_serial <= 1e-3,
-        "swap left a mixer-local discrepancy"
-    );
-    Ok(())
+    Ok((
+        f32_values(&serial_op.output).to_vec(),
+        f32_values(&batch_out)[..g.hidden_size()].to_vec(),
+    ))
 }

@@ -1537,7 +1537,7 @@ native=false reason=...`).
 **Prefix reuse.** The server keeps the model's own ids; the encoder strips
 outer whitespace from reasoning and content when a client replays the turn. The
 model writes tight output almost always (no outer whitespace in 207 sampled
-generations, including 40 at temperature 1.6), and then the replayed history is
+generations, 47 of them at temperature 1.6), and then the replayed history is
 token-for-token the consumed history: a follow-up reuses the whole previous
 turn (273 input tokens, 251 matched; 401, 374). When turn 1 did write outer
 whitespace (two sampled cases, a leading space in content), the live state is

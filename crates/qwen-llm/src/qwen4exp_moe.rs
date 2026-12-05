@@ -70,16 +70,16 @@ pub(crate) const ROUTED_DOWN_DTYPES: &[GgmlType] = &[
     GgmlType::Q5_K,
     GgmlType::Q6_K,
 ];
-const SCALAR_K_GATE_UP_DTYPES: &[GgmlType] = &[GgmlType::Q4_K, GgmlType::Q5_K];
-const SCALAR_K_DOWN_DTYPES: &[GgmlType] = &[GgmlType::Q5_K, GgmlType::Q6_K];
+const K_QUANT_GATE_UP_DTYPES: &[GgmlType] = &[GgmlType::Q4_K, GgmlType::Q5_K];
+const K_QUANT_DOWN_DTYPES: &[GgmlType] = &[GgmlType::Q5_K, GgmlType::Q6_K];
 
-pub(crate) fn validate_non_scalar_experts(
+pub(crate) fn require_incumbent_routed_dtypes(
     weights: Qwen4ExpMoeMetalWeights<'_>,
     path: &str,
 ) -> Result<(), Qwen4ExpMoeError> {
     let gate = weights.routed_gate.dtype;
     let down = weights.routed_down.dtype;
-    if SCALAR_K_GATE_UP_DTYPES.contains(&gate) || SCALAR_K_DOWN_DTYPES.contains(&down) {
+    if K_QUANT_GATE_UP_DTYPES.contains(&gate) || K_QUANT_DOWN_DTYPES.contains(&down) {
         return invalid(format!(
             "{path} does not support routed K-quant experts (gate/up {gate:?}, down {down:?}); use scalar decode"
         ));
@@ -142,7 +142,7 @@ fn packed_tensor_selected(
     if !enabled
         || !packed_tensor_scope(geometry, tokens, gate_up)
         || if gate_up {
-            !ROUTED_GATE_UP_DTYPES.contains(&dtype) || SCALAR_K_GATE_UP_DTYPES.contains(&dtype)
+            !ROUTED_GATE_UP_DTYPES.contains(&dtype) || K_QUANT_GATE_UP_DTYPES.contains(&dtype)
         } else {
             !matches!(dtype, GgmlType::IQ4_NL | GgmlType::Q2_0)
         }
@@ -1889,7 +1889,7 @@ fn encode_singleton_gate_up(
             g.expert_count,
             g.experts_per_token,
         )?,
-        dtype if SCALAR_K_GATE_UP_DTYPES.contains(&dtype) => {
+        dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
             crate::metal::encode_all_slots_gate_up_swiglu_native(
                 ctx,
                 enc,
@@ -1962,7 +1962,7 @@ fn encode_singleton_down(
             g.expert_count,
             g.experts_per_token,
         )?,
-        dtype if SCALAR_K_DOWN_DTYPES.contains(&dtype) => {
+        dtype if K_QUANT_DOWN_DTYPES.contains(&dtype) => {
             crate::metal::encode_all_slots_down_native(
                 ctx,
                 enc,
@@ -2289,23 +2289,28 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
                     None,
                 )?;
             }
-            GgmlType::IQ2_S | GgmlType::IQ3_S => encode_moe_swiglu_f32_grouped_slots_generic_range(
-                ctx,
-                enc,
-                self.weights.routed_gate,
-                self.weights.routed_up,
-                self.input,
-                &self.views.route_counts,
-                &self.views.route_slots,
-                &self.views.routed_inner,
-                g.hidden_size,
-                g.routed_intermediate_size,
-                g.expert_count,
-                g.experts_per_token,
-                self.tokens,
-                0,
-                i32::MAX as u32,
-            )?,
+            dtype
+                if matches!(dtype, GgmlType::IQ2_S | GgmlType::IQ3_S)
+                    || K_QUANT_GATE_UP_DTYPES.contains(&dtype) =>
+            {
+                encode_moe_swiglu_f32_grouped_slots_generic_range(
+                    ctx,
+                    enc,
+                    self.weights.routed_gate,
+                    self.weights.routed_up,
+                    self.input,
+                    &self.views.route_counts,
+                    &self.views.route_slots,
+                    &self.views.routed_inner,
+                    g.hidden_size,
+                    g.routed_intermediate_size,
+                    g.expert_count,
+                    g.experts_per_token,
+                    self.tokens,
+                    0,
+                    i32::MAX as u32,
+                )?
+            }
             GgmlType::IQ3_XXS => encode_moe_swiglu_iq3_xxs_f32_grouped_slots_n16(
                 ctx,
                 enc,
@@ -2486,19 +2491,21 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
                     self.tokens,
                 )?;
             }
-            GgmlType::Q2_0 => encode_moe_down_f32_grouped_slots_generic(
-                ctx,
-                enc,
-                self.weights.routed_down,
-                &self.views.routed_inner,
-                &self.views.route_counts,
-                &self.views.route_slots,
-                &self.views.routed_expert_output,
-                g.routed_intermediate_size,
-                g.hidden_size,
-                g.expert_count,
-                self.tokens,
-            )?,
+            dtype if dtype == GgmlType::Q2_0 || K_QUANT_DOWN_DTYPES.contains(&dtype) => {
+                encode_moe_down_f32_grouped_slots_generic(
+                    ctx,
+                    enc,
+                    self.weights.routed_down,
+                    &self.views.routed_inner,
+                    &self.views.route_counts,
+                    &self.views.route_slots,
+                    &self.views.routed_expert_output,
+                    g.routed_intermediate_size,
+                    g.hidden_size,
+                    g.expert_count,
+                    self.tokens,
+                )?
+            }
             GgmlType::IQ4_NL => {
                 if packed_iq4_down_m128_n16_qualified(
                     ctx,
@@ -3319,7 +3326,9 @@ pub(crate) fn validate_packed_contract(
     scratch: &Qwen4ExpMoePackedMotorScratch,
     tokens: usize,
 ) -> Result<(), Qwen4ExpMoeError> {
-    validate_non_scalar_experts(weights, "packed prefill")?;
+    if !crate::qwen4exp_packed_prefill::packed_dtype_probe_enabled() {
+        require_incumbent_routed_dtypes(weights, "packed prefill")?;
+    }
     if tokens == 0 || tokens > scratch.capacity {
         return invalid(format!(
             "packed MoE token count {tokens} is outside capacity {}",
@@ -3537,7 +3546,7 @@ pub(crate) fn preflight(
             }
             GgmlType::IQ3_XXS => ("kernel_moe_swiglu_iq3_xxs_f32".into(), 64),
             GgmlType::IQ4_XS => ("kernel_moe_swiglu_iq4_xs_f32".into(), 128),
-            dtype if SCALAR_K_GATE_UP_DTYPES.contains(&dtype) => {
+            dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
                 (native_routed_kernel(dtype)?.into(), 128)
             }
             dtype => return invalid(format!("unsupported routed gate/up dtype {dtype:?}")),
@@ -3582,7 +3591,7 @@ pub(crate) fn preflight(
             128,
             32 * 2 * size_of::<f32>(),
         )?,
-        dtype if SCALAR_K_DOWN_DTYPES.contains(&dtype) => {
+        dtype if K_QUANT_DOWN_DTYPES.contains(&dtype) => {
             require_pipeline_capacity(ctx, &native_routed_kernel(dtype)?, 128, 0)?;
             ctx.pipeline("kernel_moe_weighted_sum_f32")?;
         }
@@ -3637,11 +3646,19 @@ pub(crate) fn preflight_packed(
     ] {
         preflight_packed_projection(ctx, dtype)?;
     }
-    let routed_gate_kernel = match weights.routed_gate.dtype {
-        GgmlType::IQ2_S => "kernel_moe_swiglu_iq2_s_f32_grouped_slots_generic",
-        GgmlType::IQ3_S => "kernel_moe_swiglu_iq3_s_f32_grouped_slots_generic",
-        GgmlType::IQ3_XXS => "kernel_moe_swiglu_iq3_xxs_f32_grouped_slots_n16",
-        GgmlType::IQ4_XS => "kernel_moe_swiglu_iq4_xs_f32_grouped_slots_n16",
+    use crate::metal::{MoeGroupedGenericRole, moe_grouped_generic_pipeline_name};
+    let routed_gate_kernel: std::borrow::Cow<'_, str> = match weights.routed_gate.dtype {
+        GgmlType::IQ2_S => "kernel_moe_swiglu_iq2_s_f32_grouped_slots_generic".into(),
+        GgmlType::IQ3_S => "kernel_moe_swiglu_iq3_s_f32_grouped_slots_generic".into(),
+        dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
+            moe_grouped_generic_pipeline_name(MoeGroupedGenericRole::Swiglu, dtype)
+                .ok_or_else(|| {
+                    Qwen4ExpMoeError::Invalid(format!("no grouped gate/up kernel for {dtype:?}"))
+                })?
+                .into()
+        }
+        GgmlType::IQ3_XXS => "kernel_moe_swiglu_iq3_xxs_f32_grouped_slots_n16".into(),
+        GgmlType::IQ4_XS => "kernel_moe_swiglu_iq4_xs_f32_grouped_slots_n16".into(),
         dtype => return invalid(format!("unsupported packed routed gate/up dtype {dtype:?}")),
     };
     require_pipeline_capacity(
@@ -3654,7 +3671,7 @@ pub(crate) fn preflight_packed(
     if parallel_bucket_qualified(ctx, weights.geometry, tokens) {
         require_pipeline_capacity(ctx, "kernel_moe_route_bucket_slots_parallel_f32", 256, 0)?;
     }
-    require_pipeline_capacity(ctx, routed_gate_kernel, 128, 16_384)?;
+    require_pipeline_capacity(ctx, &routed_gate_kernel, 128, 16_384)?;
     match weights.routed_down.dtype {
         GgmlType::Q2_0 => require_pipeline_capacity(
             ctx,
@@ -3662,6 +3679,13 @@ pub(crate) fn preflight_packed(
             128,
             8192,
         )?,
+        dtype if K_QUANT_DOWN_DTYPES.contains(&dtype) => {
+            let kernel = moe_grouped_generic_pipeline_name(MoeGroupedGenericRole::Down, dtype)
+                .ok_or_else(|| {
+                    Qwen4ExpMoeError::Invalid(format!("no grouped down kernel for {dtype:?}"))
+                })?;
+            require_pipeline_capacity(ctx, &kernel, 128, 8192)?;
+        }
         GgmlType::IQ4_NL => {
             if packed_iq4_down_m128_n16_qualified(
                 ctx,

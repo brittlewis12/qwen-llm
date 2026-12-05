@@ -395,7 +395,7 @@ impl<'a> Qwen4ExpTextSessionMetalWeights<'a> {
             .into_iter()
             .chain(self.post_ple.iter().map(|block| block.moe))
         {
-            crate::qwen4exp_moe::validate_non_scalar_experts(moe, path)?;
+            crate::qwen4exp_moe::require_incumbent_routed_dtypes(moe, path)?;
         }
         Ok(())
     }
@@ -2251,7 +2251,8 @@ fn validate_and_preflight_packed(
 
     let views = packed.views(&workspace.geometry, tokens)?;
     let embedding_dtype = weights.zero_one.layer_zero.token_embedding.dtype;
-    if embedding_dtype == GgmlType::IQ4_NL {
+    let dtype_probe = crate::qwen4exp_packed_prefill::packed_dtype_probe_enabled();
+    if embedding_dtype == GgmlType::IQ4_NL && !dtype_probe {
         return invalid(
             "packed prefill does not support IQ4_NL token embeddings; use scalar decode",
         );
@@ -2261,7 +2262,11 @@ fn validate_and_preflight_packed(
         weights.zero_one.layer_zero.token_embedding,
         workspace.geometry.hidden_size(),
         workspace.geometry.vocab_size(),
-        &[GgmlType::Q8_0, GgmlType::IQ4_XS],
+        if dtype_probe {
+            &[GgmlType::Q8_0, GgmlType::IQ4_XS, GgmlType::IQ4_NL]
+        } else {
+            &[GgmlType::Q8_0, GgmlType::IQ4_XS]
+        },
     )?;
     require_tensor(
         "packed token IDs",

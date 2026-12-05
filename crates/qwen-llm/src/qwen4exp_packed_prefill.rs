@@ -558,7 +558,8 @@ fn validate_contract(
     )?;
     let residual_mixed = workspace.residual.mixed_view(tokens)?;
 
-    if weights.layer_zero.token_embedding.dtype == GgmlType::IQ4_NL {
+    if weights.layer_zero.token_embedding.dtype == GgmlType::IQ4_NL && !packed_dtype_probe_enabled()
+    {
         return invalid(
             "packed prefill does not support IQ4_NL token embeddings; use scalar decode",
         );
@@ -1260,4 +1261,27 @@ fn require_disjoint(tensors: &[(&str, &MetalTensor)]) -> Result<(), Qwen4ExpPack
 
 fn invalid<T>(detail: impl Into<String>) -> Result<T, Qwen4ExpPackedPrefillError> {
     Err(Qwen4ExpPackedPrefillError::Invalid(detail.into()))
+}
+pub(crate) fn packed_dtype_probe_enabled() -> bool {
+    #[cfg(test)]
+    return PACKED_DTYPE_PROBE.with(|enabled| enabled.get());
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static PACKED_DTYPE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_packed_dtype_probe<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PACKED_DTYPE_PROBE.with(|enabled| enabled.set(self.0));
+        }
+    }
+    let _restore = Restore(PACKED_DTYPE_PROBE.with(|enabled| enabled.replace(true)));
+    work()
 }

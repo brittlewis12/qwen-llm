@@ -29,6 +29,8 @@ mod controls;
 
 #[cfg(test)]
 pub(crate) mod frontier_capture;
+#[cfg(test)]
+mod layer_one_swap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Qwen4ExpGdnError {
@@ -600,6 +602,8 @@ pub fn encode_gated_delta_net<'a>(
 ) -> Result<GatedDeltaNetMetalRead<'a>, Qwen4ExpGdnError> {
     validate_decode(ctx, enc, input, weights, workspace)?;
     reserve_command(workspace, enc)?;
+    #[cfg(test)]
+    let swap = layer_one_swap::serial_before(ctx, enc, weights, input, workspace)?;
 
     let geometry = workspace.geometry;
     encode_mat_vec_dispatch(
@@ -630,6 +634,8 @@ pub fn encode_gated_delta_net<'a>(
         geometry.value_width(),
         geometry.hidden_size,
     )?;
+    #[cfg(test)]
+    layer_one_swap::serial_after(ctx, enc, swap, &workspace.output)?;
 
     Ok(GatedDeltaNetMetalRead { workspace })
 }
@@ -1115,6 +1121,15 @@ unsafe fn encode_gated_delta_net_packed_inner(
         #[cfg(test)]
         {
             frontier_capture::checkpoint(ctx, enc, frontier.as_ref(), delta_state, scratch, tokens)?
+                || layer_one_swap::packed_checkpoint(
+                    ctx,
+                    enc,
+                    weights,
+                    input,
+                    delta_state,
+                    scratch,
+                    tokens,
+                )?
         }
         #[cfg(not(test))]
         {
@@ -1174,6 +1189,8 @@ unsafe fn encode_gated_delta_net_packed_inner(
     end_optional(&mut profile, enc, marker)?;
     #[cfg(test)]
     frontier_capture::after(ctx, enc, frontier.as_ref(), input, scratch)?;
+    #[cfg(test)]
+    layer_one_swap::packed_after(ctx, enc, weights, &output, tokens)?;
     Ok(output)
 }
 

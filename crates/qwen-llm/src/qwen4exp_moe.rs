@@ -346,7 +346,7 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
-    /// Extend Flash-Next's stable parallel expert bucketing to non-tensor, pre-Apple10 devices at H2560/E512/top10 and the existing qualified 512..2048-row prefill widths. Same counts, ascending route-slot order, buffers and dispatch count. Set 0 for the M4 serial incumbent. QWEN_FN_PREFILL_PARALLEL_BUCKET=0 still disables both device routes; Apple10 devices retain their original qualification even with tensor operations disabled.
+    /// Extend Flash-Next's stable parallel expert bucketing to non-tensor, pre-Apple10 devices for routing cohorts with at least 2048 expert/slot pairs (E256/top8 and E512/top10 included) and the existing qualified 512..2048-row prefill widths. Same counts, ascending route-slot order, buffers and dispatch count. Set 0 for the M4 serial incumbent. QWEN_FN_PREFILL_PARALLEL_BUCKET=0 still disables both device routes; Apple10 devices retain their original qualification even with tensor operations disabled.
     default_on m4_parallel_bucket_enabled,
     "QWEN_FN_M4_PARALLEL_BUCKET"
 );
@@ -356,13 +356,20 @@ fn parallel_bucket_qualified(
     g: Qwen4ExpMoeMetalGeometry,
     tokens: usize,
 ) -> bool {
+    // The SIMD bucket operates only on expert IDs/route slots, not hidden
+    // activations. Keep the incumbent tensor-tier scope unchanged and price
+    // the non-tensor route by the size of its serial scan.
+    let tensor = ctx.tensor_ops_status().is_available();
+    let tensor_shape = (g.hidden_size, g.expert_count, g.experts_per_token) == (2560, 512, 10);
+    let simd_shape = g.expert_count.saturating_mul(g.experts_per_token) >= 2048;
     parallel_bucket_enabled()
-        && (ctx.tensor_ops_status().is_available()
-            || (m4_parallel_bucket_enabled()
+        && ((tensor && tensor_shape)
+            || (!tensor
+                && m4_parallel_bucket_enabled()
                 && !ctx
                     .device
-                    .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)))
-        && (g.hidden_size, g.expert_count, g.experts_per_token) == (2560, 512, 10)
+                    .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+                && simd_shape))
         && crate::qwen4exp_prefill_tensor::rows_qualified(tokens)
         && (tokens >= 512 || ctx.tensor_ops_status().is_available())
         && pipeline_supports(ctx, "kernel_moe_route_bucket_slots_parallel_f32", 256, 0)

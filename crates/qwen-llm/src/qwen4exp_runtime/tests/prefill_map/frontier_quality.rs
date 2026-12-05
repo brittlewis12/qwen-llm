@@ -637,6 +637,7 @@ fn qwen4_frontier_quality() {
                     let mut totals = [0.0_f64; 2];
                     let mut hits = [0_usize; 2];
                     let mut counts = [0_usize; 2];
+                    let mut losses = [Vec::new(), Vec::new()];
                     let mut serial_greedy = Vec::new();
                     for packed in [false, true] {
                         let arm = usize::from(packed);
@@ -649,6 +650,7 @@ fn qwen4_frontier_quality() {
                             if let Some(&target) = ids.get(position + 1) {
                                 let (loss, top) = nll(row, target as usize)?;
                                 totals[arm] += loss;
+                                losses[arm].push(loss);
                                 hits[arm] += usize::from(top == target as usize);
                                 counts[arm] += 1;
                             }
@@ -704,7 +706,7 @@ fn qwen4_frontier_quality() {
                             out,
                             json!({"event":"arm_complete","packed":packed,
                         "mean_nll":totals[arm]/counts[arm] as f64, "hits":hits[arm],
-                        "scored_tokens":counts[arm],"state":state(r)}),
+                        "scored_tokens":counts[arm],"nll":losses[arm],"state":state(r)}),
                         );
                         // Reference continuation used for an ordinary packed-prefill
                         // sanity check on the same token history, even after a first

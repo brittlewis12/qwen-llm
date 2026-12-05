@@ -815,26 +815,44 @@ pub(crate) unsafe fn encode_qwen4exp_ple_packed_motor(
     )?;
     let output = scratch.output(tokens)?;
 
-    encode_mat_mat_dispatch_without_fewrow(
-        ctx,
-        enc,
-        weights.key,
-        embedding,
-        &key,
-        g.hidden_size,
-        g.hyper_width(),
-        tokens,
-    )?;
-    encode_mat_mat_dispatch_without_fewrow(
-        ctx,
-        enc,
-        weights.value,
-        embedding,
-        &value,
-        g.hidden_size,
-        g.hidden_size,
-        tokens,
-    )?;
+    for (weight, destination, width) in [
+        (weights.key, &key, g.hyper_width()),
+        (weights.value, &value, g.hidden_size),
+    ] {
+        // Qwen4's IQ4_NL PLE embeddings are particularly sensitive to
+        // rounding the activation to BF16 in wide packed projections. Keep
+        // the dequantized F32 activation; Flash-Next and short rows retain
+        // their ordinary dispatcher and arithmetic.
+        if tokens >= 16
+            && g.hidden_size == 2048
+            && g.branch_count == 4
+            && g.head_count == 16
+            && g.head_dim == 128
+            && weight.dtype == GgmlType::BF16
+        {
+            crate::metal::encode_mat_mat_bf16_f32(
+                ctx,
+                enc,
+                weight,
+                embedding,
+                destination,
+                g.hidden_size,
+                width,
+                tokens,
+            )?;
+        } else {
+            encode_mat_mat_dispatch_without_fewrow(
+                ctx,
+                enc,
+                weight,
+                embedding,
+                destination,
+                g.hidden_size,
+                width,
+                tokens,
+            )?;
+        }
+    }
     encode_grouped_rms_norm_packed(ctx, enc, &key, weights.key_norm, &key_norm, g, tokens)?;
     encode_grouped_rms_norm_packed(
         ctx,
@@ -3169,8 +3187,25 @@ mod tests {
     #[test]
     #[ignore = "set QWEN4EXP_Q3_K_XL_PLE_GGUF to the pinned first release shard"]
     fn released_packed_ple_matches_serial_through_history_and_continuation() {
-        let path = crate::test_fixtures::QWEN4EXP_Q3_K_XL.required();
-        let gguf = GgufFile::open(path).expect("open released UD-Q3_K_XL GGUF");
+        released_packed_ple_fixture(crate::test_fixtures::QWEN4EXP_Q3_K_XL, GgmlType::Q8_0);
+    }
+
+    #[test]
+    #[ignore = "model witness: qwen4-35b-a3b-ud-q4_k_xl"]
+    fn qwen4_packed_ple_preserves_f32_activations() {
+        let fixture = crate::test_fixtures::Fixture {
+            id: "qwen4-35b-a3b-ud-q4_k_xl",
+            env: &[],
+            filename: "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        };
+        released_packed_ple_fixture(fixture, GgmlType::BF16);
+    }
+
+    fn released_packed_ple_fixture(
+        fixture: crate::test_fixtures::Fixture,
+        projection_dtype: GgmlType,
+    ) {
+        let gguf = GgufFile::open(fixture.required()).expect("open released GGUF");
         let config = Qwen4ExpConfig::from_gguf(&gguf).unwrap();
         let ple = config.ple.as_ref().unwrap();
         let geometry = Qwen4ExpPleMetalGeometry::from_config(&config, 1).unwrap();
@@ -3188,7 +3223,18 @@ mod tests {
         let key_norm = gguf_weight(&ctx, &gguf, "blk.1.ple_norm_key.weight");
         let query_norm = gguf_weight(&ctx, &gguf, "blk.1.ple_norm_query.weight");
         let conv_norm = gguf_weight(&ctx, &gguf, "blk.1.ple_norm_conv.weight");
-        let conv = gguf_weight(&ctx, &gguf, "blk.1.ple_conv1d.weight");
+        // Like native residency, materialize the small auxiliary convolution
+        // as F32 (the Qwen4 file stores F16 coefficients).
+        let conv_name = "blk.1.ple_conv1d.weight";
+        let conv = if gguf.find(conv_name).unwrap().dtype == GgmlType::F32 {
+            gguf_weight(&ctx, &gguf, conv_name)
+        } else {
+            f32_weight(
+                &ctx,
+                &gguf_dequant(&gguf, conv_name),
+                vec![geometry.kernel_size() as u64, geometry.hyper_width() as u64],
+            )
+        };
         let weights = Qwen4ExpPleMetalWeights {
             geometry,
             key: &key,
@@ -3198,11 +3244,17 @@ mod tests {
             conv_norm: &conv_norm,
             conv: &conv,
         };
-        assert_eq!(weights.key.dtype, GgmlType::Q8_0);
-        assert_eq!(weights.value.dtype, GgmlType::Q8_0);
+        assert_eq!(weights.key.dtype, projection_dtype);
+        assert_eq!(weights.value.dtype, projection_dtype);
 
         let token_ids = (0..34)
-            .map(|position| ((position * 977 + 35) % 150_000) as u32)
+            .map(|position| {
+                if projection_dtype == GgmlType::BF16 && position == 17 {
+                    248044 // Qwen4 PLE reset inside a wide packed chunk.
+                } else {
+                    ((position * 977 + 35) % 150_000) as u32
+                }
+            })
             .collect::<Vec<_>>();
         let mut history = PleHistory::default();
         let mut rows = Vec::with_capacity(token_ids.len());
@@ -3306,11 +3358,15 @@ mod tests {
             }
             .unwrap();
             let census = crate::metal::dispatch_census_take();
-            let projection_kernel = match packed_tokens {
-                8 => "kernel_mat_mat_q8_0_mma8v_r1c1k128_f32",
-                16 => "kernel_mat_mat_q8_0_f32_n16",
-                33 => "kernel_mat_mat_q8_0_f32",
-                _ => unreachable!(),
+            let projection_kernel = if projection_dtype == GgmlType::BF16 {
+                "kernel_mat_mat_bf16_f32"
+            } else {
+                match packed_tokens {
+                    8 => "kernel_mat_mat_q8_0_mma8v_r1c1k128_f32",
+                    16 => "kernel_mat_mat_q8_0_f32_n16",
+                    33 => "kernel_mat_mat_q8_0_f32",
+                    _ => unreachable!(),
+                }
             };
             assert_eq!(
                 census
@@ -3467,15 +3523,19 @@ mod tests {
             }
             .unwrap();
             let census = crate::metal::dispatch_census_take();
-            let continuation_kernel = if crate::metal::mat_vec_q8_0_lcpp_enabled() {
-                "kernel_mat_vec_q8_0_f32_lcpp"
+            let continuation_kernels: &[&str] = if projection_dtype == GgmlType::BF16 {
+                // Both BF16 matvec schedules have F32 activations; the
+                // split-K rollback remains authoritative on the singleton.
+                &["kernel_mat_vec_bf16_f32", "kernel_mat_vec_bf16_f32_tg"]
+            } else if crate::metal::mat_vec_q8_0_lcpp_enabled() {
+                &["kernel_mat_vec_q8_0_f32_lcpp"]
             } else {
-                "kernel_mat_vec_q8_0_f32"
+                &["kernel_mat_vec_q8_0_f32"]
             };
             assert_eq!(
                 census
                     .iter()
-                    .filter(|dispatch| dispatch.kernel == continuation_kernel)
+                    .filter(|dispatch| continuation_kernels.contains(&dispatch.kernel.as_str()))
                     .count(),
                 2,
                 "released packed PLE N={packed_tokens} continuation route: {census:#?}"

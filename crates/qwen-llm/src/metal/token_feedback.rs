@@ -1176,3 +1176,340 @@ mod fast_sampler_tests {
         }
     }
 }
+
+/// Regression coverage for the blocked categorical scan (`block_sums`,
+/// `block_prefix`, `sample_blocks`): wide candidate sets must always produce a
+/// token, and the token must be the F64 inverse-CDF draw up to F32 rounding at
+/// bucket edges.
+#[cfg(test)]
+mod block_scan_tests {
+    use super::*;
+
+    /// Path of a raw little-endian F32 logits row of 248,320 values, replayed by the ignored captured-row sampler witness.
+    const FAILING_ROW_ENV: &str = "QWEN_SAMPLER_FAILING_ROW";
+
+    /// Largest tolerated distance, as a fraction of the F64 total weight,
+    /// between the uniform's target and the bucket of the token the GPU chose.
+    /// With compensated F32 sums the GPU's cumulative edges sit within about
+    /// 2e-7 of the exact ones on every row measured (fast-math `exp` weights,
+    /// F32 accumulation); the band leaves 5x margin. The uncompensated kernel
+    /// drifted by up to 2.5e-5 on the same rows, so the band also catches a
+    /// regression that merely avoids the no-token result.
+    const EDGE_BAND: f64 = 1e-6;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn normal(&mut self) -> f64 {
+            (-2.0 * self.next().max(1e-12).ln()).sqrt()
+                * (std::f64::consts::TAU * self.next()).cos()
+        }
+    }
+
+    /// `lm`: a small confident head over a wide Gaussian bulk. `bulk`: a pure
+    /// wide bulk (very high entropy).
+    fn synthetic_row(vocab: usize, shape: &str) -> Vec<f32> {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        (0..vocab)
+            .map(|i| {
+                let normal = rng.normal();
+                (match shape {
+                    "bulk" => normal * 2.5,
+                    _ if i < 64 => 22.0 + 6.0 * rng.next(),
+                    _ => normal * 2.5,
+                }) as f32
+            })
+            .collect()
+    }
+
+    /// F64 reference of the sampler's inverse-CDF draw over the ordered
+    /// candidates (value descending, id ascending).
+    struct Reference {
+        /// token id at each ordered position
+        order: Vec<u32>,
+        /// position of each token id in `order`
+        position: Vec<u32>,
+        /// inclusive cumulative weights over the retained candidates
+        cumulative: Vec<f64>,
+    }
+
+    impl Reference {
+        fn new(logits: &[f32], temperature: f32, top_p: f32) -> Self {
+            let mut order: Vec<u32> = (0..logits.len() as u32).collect();
+            order.sort_by(|&a, &b| {
+                logits[b as usize]
+                    .total_cmp(&logits[a as usize])
+                    .then(a.cmp(&b))
+            });
+            let maximum = f64::from(logits[order[0] as usize]);
+            let mut cumulative = Vec::with_capacity(order.len());
+            let mut sum = 0.0f64;
+            for &id in &order {
+                sum += ((f64::from(logits[id as usize]) - maximum) / f64::from(temperature)).exp();
+                cumulative.push(sum);
+            }
+            if top_p < 1.0 {
+                let target = f64::from(top_p) * sum;
+                let limit = cumulative.partition_point(|&c| c < target) + 1;
+                cumulative.truncate(limit.min(cumulative.len()));
+            }
+            let mut position = vec![0u32; logits.len()];
+            for (p, &id) in order.iter().enumerate() {
+                position[id as usize] = p as u32;
+            }
+            Self {
+                order,
+                position,
+                cumulative,
+            }
+        }
+        fn total(&self) -> f64 {
+            *self.cumulative.last().unwrap()
+        }
+        fn draw(&self, uniform: f32) -> u32 {
+            let target = f64::from(uniform) * self.total();
+            let i = self.cumulative.partition_point(|&c| c <= target);
+            self.order[i.min(self.cumulative.len() - 1)]
+        }
+        /// Distance from the uniform's target to the bucket of `token`, as a
+        /// fraction of the total weight (0 when it lies inside the bucket).
+        fn edge_distance(&self, uniform: f32, token: u32) -> f64 {
+            let target = f64::from(uniform) * self.total();
+            let p = self.position[token as usize] as usize;
+            assert!(p < self.cumulative.len(), "token outside the retained set");
+            let low = if p == 0 { 0.0 } else { self.cumulative[p - 1] };
+            let high = self.cumulative[p];
+            ((low - target).max(target - high).max(0.0)) / self.total()
+        }
+        /// Uniforms straddling every 512-wide block boundary, where the
+        /// uncompensated scan used to fall through.
+        fn edge_uniforms(&self, stride: usize) -> Vec<f32> {
+            let mut out = Vec::new();
+            let total = self.total();
+            let mut end = 512usize;
+            while end <= self.cumulative.len() {
+                let center = self.cumulative[end - 1] / total;
+                for step in -8i32..=8 {
+                    let u = center + f64::from(step) * 5e-7;
+                    let u = u as f32;
+                    if (0.0..1.0).contains(&u) {
+                        out.push(u);
+                    }
+                }
+                end += 512 * stride;
+            }
+            out
+        }
+    }
+
+    fn run_draws(
+        ctx: &MetalContext,
+        gpu: &GpuTokenSampler,
+        logits: &MetalTensor,
+        uniforms: &[f32],
+    ) -> Vec<i32> {
+        let mut tokens = Vec::with_capacity(uniforms.len());
+        for chunk in uniforms.chunks(256) {
+            let outputs = MetalTensor::zeros_i32(ctx, vec![chunk.len() as u64]).unwrap();
+            let command = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&command);
+            for (i, &uniform) in chunk.iter().enumerate() {
+                let slot = outputs.view_subrange(i as u64, vec![1]);
+                gpu.encode(ctx, &enc, logits, &slot, uniform).unwrap();
+            }
+            enc.end();
+            command.commit();
+            wait_completed(&command).unwrap();
+            let base = unsafe { outputs.buffer.contents().as_ptr().cast::<i32>() };
+            tokens.extend((0..chunk.len()).map(|i| unsafe { *base.add(i) }));
+        }
+        tokens
+    }
+
+    /// Returns (draws, max edge distance, mismatches versus the exact bucket).
+    fn check_row(
+        ctx: &MetalContext,
+        label: &str,
+        logits: &[f32],
+        config: SamplingConfig,
+        dense: usize,
+        edge_stride: usize,
+    ) -> (usize, f64, usize) {
+        let reference = Reference::new(logits, config.temperature, config.top_p);
+        assert!(reference.cumulative.len() > 512, "{label}: need n > 512");
+        let mut uniforms: Vec<f32> = (0..dense)
+            .map(|k| ((k as f64 + 0.5) / dense as f64) as f32)
+            .collect();
+        uniforms.extend(reference.edge_uniforms(edge_stride));
+        uniforms.extend([0.0, f32::from_bits(0x3f7fffff)]);
+        let x = MetalTensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(logits),
+            vec![logits.len() as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let gpu = GpuTokenSampler::new(ctx, logits.len(), config).unwrap();
+        let tokens = run_draws(ctx, &gpu, &x, &uniforms);
+        let no_token: Vec<_> = uniforms
+            .iter()
+            .zip(&tokens)
+            .filter(|(_, t)| **t == i32::MIN)
+            .map(|(u, _)| *u)
+            .collect();
+        assert!(
+            no_token.is_empty(),
+            "{label}: {} of {} draws returned no token, e.g. uniforms {:?}",
+            no_token.len(),
+            uniforms.len(),
+            &no_token[..no_token.len().min(5)]
+        );
+        let mut distances = Vec::with_capacity(tokens.len());
+        let mut mismatches = 0usize;
+        for (&u, &t) in uniforms.iter().zip(&tokens) {
+            assert!(
+                t >= 0 && (t as usize) < logits.len(),
+                "{label}: token {t} out of range"
+            );
+            distances.push(reference.edge_distance(u, t as u32));
+            mismatches += usize::from(t as u32 != reference.draw(u));
+        }
+        let zeros = vec![0.0f64; distances.len()];
+        let worst = crate::compare::assert_max_abs_diff_f64(label, &distances, &zeros);
+        assert!(
+            worst <= EDGE_BAND,
+            "{label}: GPU bucket is {worst:e} of the total weight from the exact draw (band {EDGE_BAND:e})"
+        );
+        (uniforms.len(), worst, mismatches)
+    }
+
+    #[test]
+    fn wide_candidate_sets_always_yield_the_exact_bucket_up_to_edge_band() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        for vocab in [129_280usize, 151_552, 248_320] {
+            for (shape, temperature, top_p) in [
+                ("lm", 1.5f32, 1.0f32),
+                ("bulk", 2.0, 1.0),
+                ("bulk", 2.0, 0.97),
+            ] {
+                let logits = synthetic_row(vocab, shape);
+                let config = SamplingConfig {
+                    temperature,
+                    top_k: 0,
+                    top_p,
+                    min_p: 0.0,
+                    seed: 1,
+                };
+                let label = format!("vocab={vocab} shape={shape} T={temperature} top_p={top_p}");
+                let (draws, worst, mismatches) = check_row(&ctx, &label, &logits, config, 1024, 4);
+                eprintln!(
+                    "{label}: draws={draws} worst_edge={worst:e} bucket_mismatches={mismatches}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_candidate_sets_with_large_top_k_yield_a_token() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        let logits = synthetic_row(151_552, "lm");
+        for top_k in [513usize, 4096, 60_000] {
+            let config = SamplingConfig {
+                temperature: 1.5,
+                top_k,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 1,
+            };
+            let label = format!("top_k={top_k}");
+            // The reference restricts to the top_k candidates.
+            let mut restricted = Reference::new(&logits, 1.5, 1.0);
+            restricted.cumulative.truncate(top_k);
+            let uniforms: Vec<f32> = (0..1024)
+                .map(|k| ((k as f64 + 0.5) / 1024.0) as f32)
+                .chain(restricted.edge_uniforms(4))
+                .collect();
+            let x = MetalTensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&logits),
+                vec![logits.len() as u64],
+                GgmlType::F32,
+            )
+            .unwrap();
+            let gpu = GpuTokenSampler::new(&ctx, logits.len(), config).unwrap();
+            let tokens = run_draws(&ctx, &gpu, &x, &uniforms);
+            let distances: Vec<f64> = uniforms
+                .iter()
+                .zip(&tokens)
+                .map(|(&u, &t)| {
+                    assert_ne!(t, i32::MIN, "{label}: no token for uniform {u}");
+                    restricted.edge_distance(u, t as u32)
+                })
+                .collect();
+            let zeros = vec![0.0f64; distances.len()];
+            let worst = crate::compare::assert_max_abs_diff_f64(&label, &distances, &zeros);
+            assert!(worst <= EDGE_BAND, "{label}: edge distance {worst:e}");
+        }
+    }
+
+    /// The real row that exposed the fall-through (a 248,320-wide row of
+    /// logits captured from a live generation, sampled at T=1.6, top_k=0). Set
+    /// the row's path in `QWEN_SAMPLER_FAILING_ROW`; with the old kernel the
+    /// draws recorded in the bug report returned no token.
+    #[test]
+    #[ignore = "needs the captured row file named by QWEN_SAMPLER_FAILING_ROW"]
+    fn captured_failing_row_yields_the_exact_bucket() {
+        let path = std::env::var(FAILING_ROW_ENV).expect("QWEN_SAMPLER_FAILING_ROW");
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let logits: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(logits.len(), 248_320);
+        let config = SamplingConfig {
+            temperature: 1.6,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 1,
+        };
+        let (draws, worst, mismatches) = check_row(&ctx, "captured row", &logits, config, 6000, 1);
+        eprintln!(
+            "captured row: draws={draws} worst_edge={worst:e} bucket_mismatches={mismatches}"
+        );
+        // The draws that returned no token in the original report.
+        let x = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&logits),
+            vec![logits.len() as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let gpu = GpuTokenSampler::new(&ctx, logits.len(), config).unwrap();
+        let bad = [
+            0.52491665f32,
+            0.90891665,
+            0.94525,
+            0.95391667,
+            0.97291666,
+            0.98525,
+            0.99025,
+            0.99441665,
+            0.9949167,
+        ];
+        let tokens = run_draws(&ctx, &gpu, &x, &bad);
+        assert!(tokens.iter().all(|&t| t != i32::MIN), "{tokens:?}");
+    }
+}

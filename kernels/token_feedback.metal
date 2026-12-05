@@ -223,6 +223,10 @@ kernel void kernel_token_block_sums(
     device const float *weights [[buffer(1)]],
     device float *block_sums [[buffer(2)]],
     uint block [[thread_position_in_grid]]) {
+    // The metallib builds with -ffast-math, which folds (t-sum)-y to zero and
+    // silently removes the compensation; keep it exact, as in sample_sorted.
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
     if(block>=a.blocks)return;
     uint start=block*a.block,end=min(start+a.block,a.n);
     float sum=0.f,correction=0.f;
@@ -235,6 +239,8 @@ kernel void kernel_token_block_prefix(
     device float *block_prefix [[buffer(2)]],
     device float *total [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]]) {
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
     if(tid!=0)return;
     float sum=0.f,correction=0.f;
     for(uint b=0;b<a.blocks;++b){block_prefix[b]=sum;float y=block_sums[b]-correction,t=sum+y;correction=(t-sum)-y;sum=t;}
@@ -251,6 +257,8 @@ kernel void kernel_token_sample_blocks(
     device const float *total [[buffer(5)]],
     device int *token [[buffer(6)]],
     uint tid [[thread_position_in_grid]]) {
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
     if(tid!=0)return;
     float maximum=sorted[0].value;
     uint maximum_bits=as_type<uint>(maximum);
@@ -263,17 +271,25 @@ kernel void kernel_token_sample_blocks(
         float target=a.top_p*tot;
         uint lo=0,hi=a.blocks;
         while(lo+1<hi){uint mid=(lo+hi)/2;if(block_prefix[mid]<=target)lo=mid;else hi=mid;}
-        uint start=lo*a.block,end=min(start+a.block,a.n);
+        // The block prefix and the in-block running total can differ by a few
+        // ulp, so a target near a block edge may only be reached in a later
+        // block: scan on to the end of the candidates rather than the block.
+        uint start=lo*a.block;
         float cum=block_prefix[lo],correction=0.f;uint i=start;
-        for(;i<end;++i){float y=weights[i]-correction,t=cum+y;correction=(t-cum)-y;cum=t;if(cum>=target)break;}
+        for(;i<a.n;++i){float y=weights[i]-correction,t=cum+y;correction=(t-cum)-y;cum=t;if(cum>=target)break;}
         limit=min(i+1,a.n);retained=cum;
     }
     float target=a.uniform*retained;
     uint lo=0,hi=a.blocks;
     while(lo+1<hi){uint mid=(lo+hi)/2;if(block_prefix[mid]<=target)lo=mid;else hi=mid;}
-    uint start=lo*a.block,end=min(start+a.block,a.n);
+    uint start=lo*a.block;
+    // Same as above: never stop at the block end. Every candidate below `limit`
+    // is visited at most once and the last one is accepted, so a finite row
+    // always yields a token. A start at or past `limit` (block prefix and
+    // retained total disagreeing in the last ulp) selects the last candidate.
+    if(start>=limit){token[0]=int(sorted[limit-1].id);return;}
     float cum=block_prefix[lo],correction=0.f;
-    for(uint i=start;i<end;++i){float y=weights[i]-correction,t=cum+y;correction=(t-cum)-y;cum=t;if(target<cum || i+1==limit){token[0]=int(sorted[i].id);return;}}
+    for(uint i=start;i<limit;++i){float y=weights[i]-correction,t=cum+y;correction=(t-cum)-y;cum=t;if(target<cum || i+1==limit){token[0]=int(sorted[i].id);return;}}
     token[0]=INT_MIN;
 }
 

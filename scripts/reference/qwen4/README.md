@@ -1,15 +1,25 @@
-# Qwen4 (`qwen4exp`) Same-Artifact Oracle
+# Qwen4 (`qwen4exp`) Reference Tools
 
-`qwen4_oracle` runs llama.cpp serially (`n_batch = n_ubatch = 1`, positions from
-0) on exact token IDs against the same GGUF the native engine executes. It
-writes full-vocabulary logits (`GLMREF01`) for every position and, optionally,
-named graph tensors plus PLE row indices (`GLMCAP01`), sharing the core harness
-(`scripts/reference/llama_oracle.hpp`) with `scripts/reference/glm53`.
+Reference tooling for checking Qwen4 (`qwen4exp`) runs against llama.cpp and
+Hugging Face `transformers`.
 
-## Build
+Long-context pointwise agreement with llama.cpp is not expected: router
+near-ties flip on last-ULP noise and cascade across layers, so compare quality
+via teacher-forced NLL.
 
-The harness builds llama.cpp from a clean checkout pinned to `191f9b78f` and
-refuses any other revision:
+## llama.cpp Oracle Front End
+
+`main.cpp` and `CMakeLists.txt` build `qwen4_oracle` on top of the shared
+harness in `../llama_oracle.hpp`. It executes exact token IDs against the same
+GGUF (default serial `n_batch = n_ubatch = 1`, F16 KV cache, flash attention
+off, token cap 16,384) and writes full-vocabulary logits (`GLMREF01`), optional
+named tensor captures (`GLMCAP01`), and `OUTPUT.manifest.json` (including exact
+float64 `teacher_forced_nll` over all `N - 1` next-token transitions). Format
+details match `scripts/reference/glm53/README.md`.
+
+### Build
+
+Requires a clean llama.cpp checkout pinned to `191f9b78f`:
 
 ```sh
 cmake -S scripts/reference/qwen4 -B target/qwen4-oracle \
@@ -18,136 +28,60 @@ nice -n 10 cmake --build target/qwen4-oracle --target qwen4_oracle -j 4
 target/qwen4-oracle/bin/qwen4_oracle --identity
 ```
 
-Context settings: `n_batch = n_ubatch = 1`, F16 KV cache, flash attention off,
-library defaults for fused ops, vocabulary read from the model, token cap
-16,384. `--backend metal` is the default; `--backend cpu` runs strictly on CPU
-(`n_gpu_layers = 0`, no GPU device, `offload_kqv = false`, `op_offload = false`).
+### Run
 
-## Run
+`--backend metal` is the default; `--backend cpu` runs strictly on CPU.
+`--capture-default` records `l_last` (layers `0, 1, 3, 19, 39`), `ple_rows`,
+`ple_embd`, `ple_gate-1`, `ple_gated_value-1`, `ple_conv_out-1`,
+`indexer_top_k` and `indexer_sel` on every QSA layer (`3, 7, ..., 39`), and
+`result_norm`. `--capture-decisions` records `ffn_moe_logits`, `ffn_moe_topk`,
+`ffn_moe_weights` (layers `0..39`), `indexer_score`, and `indexer_top_k` at
+every step. `--steps`, `--logit-steps`, and `--batch-size N` filter capture
+positions or run batched prefill while keeping per-step record shapes.
 
 ```sh
 target/qwen4-oracle/bin/qwen4_oracle --capture-default \
   --tokens-file forced-ids.txt "$MODEL" out/metal_cap.bin
 
-target/qwen4-oracle/bin/qwen4_oracle \
-  --tokens-file forced-ids.txt "$MODEL" out/metal_logits.bin
-
 target/qwen4-oracle/bin/qwen4_oracle --backend cpu --capture-default \
   --tokens-file forced-ids.txt "$MODEL" out/cpu_cap.bin
-
-# Filtered positions for v3 frontier with fixed n_ctx = 8192 and all-step decision captures
-# (inclusive ranges supported for both --steps and --logit-steps;
-# covers 0-3, 8-10, <|endoftext|> 248044@59 + two successors, 2045-2060, 4090-4100, and last 4308;
-# --capture-decisions captures MoE and QSA decision tensors at EVERY step 0..N-1 regardless of --steps):
-target/qwen4-oracle/bin/qwen4_oracle --n-ctx 8192 --capture-default --capture-decisions \
-  --steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
-  --logit-steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
-  --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal_n8192.bin
-
-# Batched prefill anchor (n_batch = n_ubatch = N, e.g. 512 or 2048; default stays serial n_batch = 1):
-target/qwen4-oracle/bin/qwen4_oracle --batch-size 512 --capture-default \
-  --steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
-  --logit-steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
-  --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal_b512.bin
 ```
 
-Every run records exact float64 `teacher_forced_nll` (`count` and `mean` over
-all `N - 1` next-token transitions) in `OUTPUT.manifest.json`. In batched mode
-(`--batch-size N`), per-step `GLMCAP01` captures are sliced along the token
-axis so they keep the exact same per-step record shapes as serial runs.
+## Capture & Logit Reporter
 
-## Default capture set (`--capture-default`)
-
-For a 40-layer Qwen4-35B-A3B (`qwen4exp`) model (`n_embd = 2048`, `hc = 4`,
-`ple_n_heads = 16`, QSA on every 4th layer `3, 7, ..., 39`), `--capture-default`
-records and strictly validates every `(step, layer, name, dtype, shape)` entry:
-
-| Capture name | Layer | Type | Shape (`ne`) | Notes |
-|---|---|---|---|---|
-| `l_last` | `0, 1, 3, 19, 39` | F32 (0) | `[2048, 4, 1, 1]` | Post-FFN residual, 4 HC streams |
-| `ple_rows` | `-1` (`0xffffffff`) | I32 (26) | `[16, 1, 1, 1]` | Graph input `llm_graph_input_qwen4exp_ple::rows` (16 head row IDs in head order) |
-| `ple_embd` | `-1` (`0xffffffff`) | F32 (0) | `[2048, 1, 1, 1]` | Flattened gathered PLE embeddings (`16 x 128`) |
-| `ple_gate` | `1` | F32 (0) | `[1, 4, 1, 1]` | Per-stream PLE sigmoid gate |
-| `ple_gated_value` | `1` | F32 (0) | `[2048, 4, 1, 1]` | Gated PLE value broadcast across HC streams |
-| `ple_conv_out` | `1` | F32 (0) | `[2048, 4, 1, 1]` | SiLU-activated depthwise dilated conv output |
-| `indexer_top_k` | `3, 7, ..., 39` (QSA) | I32 (26) | `[n_top_pool, 1, 1, 1]` | Unordered top-k block indices |
-| `indexer_sel` | `3, 7, ..., 39` (QSA) | F32 (0) | `[n_kv, 1, 1, 1]` | QSA attention selection mask (`0.0` selected, `-inf` masked) |
-| `result_norm` | `-1` (`0xffffffff`) | F32 (0) | `[2048, 1, 1, 1]` | Final HC head mixer output before `output.weight` |
-
-`ple_rows` is extracted directly from the runtime `GGML_OP_GET_ROWS` index input
-of `ple_embd` so the native side can compare against the exact 16 row IDs
-llama.cpp hashed and gathered. Any missing `(position, layer, name, shape)`
-record fails the run.
-
-## All-step decision capture set (`--capture-decisions`)
-
-For decision-injected serial judging (`p1-bounds.json` schema v3, fixed
-`--n-ctx 8192`), `--capture-decisions` records and validates the following
-tensors at **every step `0..N-1`** and **every layer** (ignoring `--steps`):
-
-| Capture name | Layer | Type | Shape (`ne`) | Notes |
-|---|---|---|---|---|
-| `ffn_moe_logits` | `0..39` (40 layers) | F32 (0) | `[256, 1, 1, 1]` | Pre-softmax MoE router logits |
-| `ffn_moe_topk` | `0..39` (40 layers) | I32 (26) | `[8, 1, 1, 1]` | Selected expert IDs in llama.cpp selection order |
-| `ffn_moe_weights` | `0..39` (40 layers) | F32 (0) | `[1, 8, 1, 1]` | Reference pre-norm softmax weights (informational) |
-| `indexer_score` | `3, 7, ..., 39` (QSA) | F32 (0) | `[n_pool, 1, 1, 1]` | Visible pools finite; padded entries `-inf` |
-| `indexer_top_k` | `3, 7, ..., 39` (QSA) | I32 (26) | `[n_top_pool, 1, 1, 1]` | Selected QSA pool indices |
-
-Native pre-override decision captures are exported for every step `0..N-1` in
-`CAND.bin.decisions.captures` (auto-discovered or passed via `--cand-decisions`)
-using `native_moe_logits-<il>`, `native_moe_topk-<il>`,
-`native_indexer_score-<il>`, and `native_indexer_top_k-<il>`.
-
-## Canonical QSA record forms for native exports
-
-In serial single-sequence decode at zero-based position `step` with
-`compress_ratio = 4` and `k_blocks = 512`, `visible_pools = (step + 1) // 4`,
-`visible_cells = step + 1`, and the incomplete tail is
-`[visible_pools * 4, ..., step]` (0 to 3 cells, disjoint from all complete
-pools). `compare_captures.py` canonicalizes QSA records to the visible range so
-native exports may use their natural unpadded shapes:
-
-- `indexer_top_k-<il>`: `I32`, 1-D `[N, 1, 1, 1]`, **no duplicate indices**,
-  all entries `>= 0`. Canonicalized to the visible subset
-  `{b | 0 <= b < visible_pools}`, which must have exact cardinality
-  `min(visible_pools, 512)`. Native may export natural unpadded
-  `N = min(visible_pools, 512)`.
-- `indexer_sel-<il>`: either `F32`/`F16` 1-D `[M, 1, 1, 1]` with `M >= step + 1`
-  (values strictly `0.0` selected or `-inf` masked, with all padded entries
-  `[step + 1:]` equal to `-inf`), or `I32` 1-D `[K, 1, 1, 1]` of unique
-  selected cell indices in `[0, step]`. Canonicalized to the selected cell set
-  in `[0, step]`, which must equal the exact union of the 4 cells per selected
-  visible pool plus every incomplete-tail cell `[visible_pools * 4 .. step]`.
-- `indexer_score-<il>`: `F32`/`F16`, 1-D `[P, 1, 1, 1]` with
-  `P >= visible_pools`. Only finite floats or `-inf` are permitted (`NaN` and
-  `+inf` fail). Visible entries `[:visible_pools]` must be finite; any padded
-  entries `[visible_pools:]` must be `-inf`. Canonicalized to `arr[:visible_pools]`
-  in F64. May be captured inline in `.captures` or in a separate score file
-  passed via `--ref-scores` / `--cand-scores`.
-
-## Formats, P1 gate, and planted-bug verification
-
-`GLMREF01` (logits), `GLMCAP01` (captures), and `OUTPUT.manifest.json` follow
-the exact little-endian formats documented in `scripts/reference/glm53/README.md`.
+- `compare_captures.py` (`test_compare_captures.py`): compares a pair of
+  `GLMREF01` / `GLMCAP01` runs and emits a markdown summary plus optional JSON
+  (`--json`). Reports KL, top-1 agreement and regret, relative RMS,
+  teacher-forced mean NLL (from sibling `.manifest.json` or consecutive logit
+  rows), per-HC-stream `l_last` diffs, canonicalized QSA selections/scores
+  (`indexer_top_k`, `indexer_sel`, `indexer_score`), and unordered MoE top-k
+  (`ffn_moe_topk`) with router near-tie score context when `ffn_moe_logits` or
+  `indexer_score` are present. Exits nonzero (`2`) only on unreadable or
+  structurally mismatched inputs, never on value or selection differences.
 
 ```sh
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
-uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \
-  --gate scripts/reference/qwen4/p1-bounds.json --corpus v4_heldout \
-  --cand-decisions CAND.bin.decisions.captures \
-  --floor-manifest v4_floor_manifest.json
-uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json \
-  --floor-manifest v3_floor_manifest.json
+uv run scripts/reference/qwen4/compare_captures.py --logits-only REF.bin CAND.bin --json out.json
+uv run --no-project --with numpy --with pytest pytest scripts/reference/qwen4/test_compare_captures.py
 ```
 
-In schema v4 floored mode (`--floor-manifest`, `--load-floor`, or explicit
-`--native-baseline` / `--native-perturbed` / `--ref-fused` /
-`--f32-pool-control`), each continuous point uses
-`max(frozen_bound, 3 * max_ensemble_dev)` (with the F32-pooling control applied
-to `indexer_score` only), and any point whose floor exceeds `10 * frozen_bound`
-is flagged `UNMEASURABLE` (never passing).
+## HF Semantics, Decode-Check & Corpus Tools
 
-Gate exit codes: `0` = `PASS`, `1` = `FAIL`, `2` = structural error,
-`3` = `INCOMPLETE` (`--logits-only --gate` or legacy v2 `null` delta),
-`4` = `UNMEASURABLE` (one or more points exceeded the 10x floor cap with no
-measurable `FAIL`).
+- `check_ple_hash.py`: verifies GGUF `qwen4exp.ple.*` metadata and oracle
+  `ple_rows` captures against HF `Qwen4MoeTextNGramEmbedding` (without
+  allocating the 41 GB embedding table).
+- `check_tensor_map.py`: dequantizes GGUF shards with `gguf-py` and verifies
+  tensor shapes and transforms against HF BF16 safetensors (local or HTTP range
+  requests).
+- `run_hf_forward.py`: runs HF `Qwen4MoeForCausalLM` on CPU BF16 using
+  meta+mmap loading and writes oracle-compatible `GLMREF01`, `GLMCAP01`, and
+  `.manifest.json` outputs.
+- `analyze_hf_vs_llama.py`: reuses `compare_captures.py` to compare an HF BF16
+  run against a llama.cpp GGUF run, adding a per-layer `l_last` progression
+  table, NLL diff, and post-frontier QSA near-tie summary.
+- `generate_decode_check_ref.py`: streams GGUF routed expert weights and
+  sampled `token_embd` rows via `gguf-py` to produce F64-accumulated probe
+  matvec references for decode-check tests.
+- `build_forced_ids.py`: builds deterministic forced-token-id corpora and
+  provenance sidecars using the hash-pinned official Qwen4 tokenizer and chat
+  encoder.

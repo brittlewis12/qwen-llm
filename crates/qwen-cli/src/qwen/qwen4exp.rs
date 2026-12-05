@@ -799,7 +799,7 @@ pub(crate) fn run_qwen4exp_single_turn(
         loaded.hc_up_mix_enabled()
     );
     eprintln!(
-        "qwen4exp: guarded_topk={} eligible=N512/K10 rollback={QWEN4EXP_GUARDED_TOPK_ENV}=0",
+        "qwen4exp: guarded_topk={} eligible=power-of-two-N32..512/K1..16 rollback={QWEN4EXP_GUARDED_TOPK_ENV}=0",
         loaded.guarded_topk_enabled()
     );
     let admission = loaded.admission();

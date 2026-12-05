@@ -167,7 +167,8 @@ pub(crate) fn v41_prefill_mode(
 /// `QWEN4EXP_HC_UP_MIX must be 0 or 1`. Read per `qwen run` request, per
 /// `qwen serve` backend construction, and per `qwen-bench` setup.
 pub(crate) const QWEN4EXP_HC_UP_MIX_ENV: &str = "QWEN4EXP_HC_UP_MIX";
-/// Enables guarded top-k for Flash-Next N512/K10 singleton selection.
+/// Enables guarded top-k for singleton selection at power-of-two expert
+/// counts 32..512 and top-k 1..16.
 /// Defaults on; accepts `0` (off) or `1` (on); any other value, including
 /// non-UTF-8, errors with
 /// `QWEN4EXP_GUARDED_TOPK must be 0 or 1`. Read per `qwen run` request, per

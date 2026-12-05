@@ -259,6 +259,30 @@ semantics").
   takes its bound from a perturbation experiment (serial with F16 rounding
   injected at the path's staging points), gated at three times that
   experiment's maximum.
+- Fast-path gate, amended 2026-12-04 after packed prefill's first judgment
+  (recorded verdict: packed passed limits derived from a v3-only control on
+  v3 and failed them on v2, with KL max 6.47 against 0.178). This model
+  amplifies small perturbations: llama.cpp's own batched prefill differs from
+  its serial run by KL up to 7.16 on v2 while mean NLL moves by 0.012 nats,
+  so no logit-level bound on a sensitive corpus can tell amplification from
+  a bug. The perturbation control runs per judged corpus, with injection
+  points, seeds, metrics and the 3x multiplier unchanged. A precision-change
+  path then passes only if all of these hold:
+  - layer-local swap equivalence: for every mixer type (GDN, QSA, MoE, PLE),
+    at every chunk-boundary position and the EOS position, the same inputs
+    and state give at most 5e-4 relative RMS (twice the measured per-layer
+    F16 staging level), with histories and inputs swapped separately;
+  - early layers: HC streams at layers 0-3 within three times the F16
+    control at the same layers and positions, the worst over both corpora;
+  - quality: |mean teacher-forced NLL change| at most three times the
+    control's on each corpus and at most 0.02 nats;
+  - packed planted bugs, each failing one of the two checks above by at
+    least ten times: convolution state off by one at a chunk boundary,
+    recurrent state not carried across a chunk, stale PLE history across a
+    chunk, a KV write offset off by one at a chunk boundary, and an EOS
+    reset that falls mid-chunk.
+  Logit KL, logit relative RMS and top-1 are reported for fast paths and
+  gate only on corpora where every planted bug exceeds them by ten times.
 - QSA selection: both engines export indexer scores. With tau the 512th
   reference score, selected block sets may differ only in blocks within
   delta of tau, delta being four times the calibrated score error (nonzero:

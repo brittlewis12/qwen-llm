@@ -6,6 +6,37 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-05 - Qwen4 M5 Batched Decode Gates: QSA Attention, MoE Top-K And GDN Prep PASS
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M5 Ultra, separate `fn_native_batch_check`
+  processes under Metal lease (load 16-34, thermal nominal). Three batched
+  gates missed Qwen4 while kernels already supported (or batch-only kernel
+  needed geometry params):
+  1. **QSA attention** (`759db6c46`, `qwen4exp_qsa/decode_batch/attention.rs`):
+     dropped `query_heads==24` lock and parameterized `head_groups`/`query_heads`/`kv_heads`
+     for `supports_split_decode()`. 8K census QSA attention **160 disp 3.105→40 disp 0.962 ms**;
+     bitwise vs `QWEN_FN_BATCH_QSA_ATTENTION=0` (`DecodeBatch` Qwen4Sixteen parity
+     `max_abs<=6.40e-10, rms<=4.03e-7`).
+  2. **MoE guarded top-k** (`fe85535a7`, `qwen4exp_moe/decode_batch.rs`):
+     batch `guarded_topk::encode_members_with_status` (`N=256, K=8`) without
+     requiring fused shared projections. 8K census top-k **160 disp 1.254→8+38 disp 0.394 ms**;
+     bitwise vs `QWEN_FN_MOE_BATCH_TOPK=0`.
+  3. **GDN controls+prep** (`2b97b562e`, `qwen4exp_gdn/controls.rs` + batch-only
+     `kernels/qwen4exp_gdn_batch.metal`): generalized `(2560,48,128)` / `width=10240`
+     to `(hidden, key_heads, value_heads, HD128)` for Qwen4 `(2048,16,32,128)` (`width=8192`).
+     8K census B=4 **4247→3743 disp, 35.25→30.77 ms**; bitwise vs `QWEN_FN_GDN_BATCH_MEMBERS=0`
+     and singleton unit parity (`1e3d33eb8`).
+- **Combined same-binary ABBA** (all 3 off vs on, bitwise across B=1..4; worst
+  vs singleton `|dNLL|<=2.91e-6`, `KL<=4.28e-8`, `batch-loop-check` 32/48/64 exact):
+  short (253) B=4 **35.43→31.88 ms** (**112.9→125.5 tok/s**, agg **1.588→1.772x**);
+  8K (8192) B=4 **35.87→30.85 ms** (**111.5→129.7 tok/s**, agg **1.660→1.843x**,
+  B=2 **1.344→1.502x**, B=3 **1.554→1.782x**).
+- **Remaining structural cost at B=4** (`3,743` dispatches, `30.77 ms` iso):
+  Q8_0 HC (`~12.5 ms`, >40% of B=4; batch HC is BF16-only), Q8_0 shared expert
+  + F32 router (`~4.2 ms`), routed experts (`~4.0 ms`). No shared/singleton kernels
+  touched; Flash-Next routes unchanged.
+  [Every sample, load, census and rollback](bench/2026-12-05-qwen4-batched-decode.md).
+
 ## 2026-12-05 - Qwen4 Selected QSA Q16: Value And Logits Experiments Rejected
 
 - Qwen4-35B-A3B UD-Q4_K_XL, base `646fa8cfc`, separate pp4096/8192

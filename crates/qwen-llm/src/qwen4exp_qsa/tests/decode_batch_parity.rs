@@ -146,12 +146,10 @@ fn run_serial_step(
     assert!(command.error().is_none());
 }
 
+/// Report-only maximum absolute difference; NaN for unequal lengths or any
+/// non-finite value, so it can never understate an error.
 fn max_abs(actual: &[f32], expected: &[f32]) -> f64 {
-    actual
-        .iter()
-        .zip(expected)
-        .map(|(&a, &e)| (a as f64 - e as f64).abs())
-        .fold(0.0, f64::max)
+    crate::compare::report_max_abs_diff_f64(actual, expected)
 }
 
 fn relative_rms(actual: &[f32], expected: &[f32]) -> f64 {
@@ -175,7 +173,11 @@ fn parity_error(actual: &[f32], expected: &[f32]) -> Result<(f64, f64), &'static
     {
         return Err("output contains a NaN or infinity");
     }
-    Ok((max_abs(actual, expected), relative_rms(actual, expected)))
+    let max_abs = max_abs(actual, expected);
+    if !max_abs.is_finite() {
+        return Err("difference is not finite");
+    }
+    Ok((max_abs, relative_rms(actual, expected)))
 }
 
 struct Case {

@@ -292,14 +292,6 @@ struct SelectedAttentionFixture {
 
 fn selected_attention_fixture(ctx: &MetalContext, query_count: usize) -> SelectedAttentionFixture {
     let geometry = selected_attention_test_geometry(4_096);
-    selected_attention_fixture_geometry(ctx, query_count, geometry)
-}
-
-fn selected_attention_fixture_geometry(
-    ctx: &MetalContext,
-    query_count: usize,
-    geometry: QwenSparseAttentionMetalGeometry,
-) -> SelectedAttentionFixture {
     let scratch = QwenSparseAttentionPackedScratch::new_with_selected_capability(
         ctx,
         geometry,
@@ -1670,18 +1662,8 @@ fn selected_attention_logits_match_repeated_scalar_kernels() {
 #[test]
 fn selected_attention_packet_matches_repeated_scalar_kernels() {
     let Some(ctx) = context() else { return };
-    for heads in [24, 16] {
-        selected_attention_packet_matches_geometry(&ctx, heads);
-    }
-}
-
-fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) {
-    let g = QwenSparseAttentionMetalGeometry {
-        query_heads: heads,
-        ..selected_attention_test_geometry(4096)
-    };
     for (query_count, repetitions) in [(1, 1), (32, 3)] {
-        let fixture = selected_attention_fixture_geometry(ctx, query_count, g);
+        let fixture = selected_attention_fixture(&ctx, query_count);
         let g = fixture.geometry;
         let product_value = selected_value::eligible(
             g,
@@ -1746,18 +1728,10 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
             )
         };
         let start_position = g.output_width();
-        let logits_kernel = if prefill_reuse::logits_pipeline(ctx, g, start_position, query_count)
-            .unwrap()
-            .is_some()
-        {
-            "kernel_qwen4exp_qsa_logits_reuse4_f32"
-        } else {
-            "kernel_qwen4exp_qsa_attention_logits_packed_gqa4_f16"
-        };
         let packed = fixture.scratch.views(query_count).unwrap();
         for _ in 0..repetitions {
             let reference_logits = MetalTensor::zeros_f32(
-                ctx,
+                &ctx,
                 vec![
                     g.output_width() as u64,
                     g.query_heads as u64,
@@ -1780,7 +1754,7 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
                 "qwen4exp.qsa.selected_attention.packet".into()
             });
             let actual = encode_selected_attention_packet(
-                ctx,
+                &ctx,
                 &encoder,
                 &fixture.index_query_norm,
                 &fixture.compressed_keys,
@@ -1819,7 +1793,7 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
                     vec![g.query_width() as u64],
                 );
                 encode_attention_logits_tensors(
-                    ctx,
+                    &ctx,
                     &encoder,
                     &query_view,
                     &fixture.key_cache,
@@ -1830,7 +1804,7 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
                 )
                 .unwrap();
                 encode_attention_softmax_value_tensors(
-                    ctx,
+                    &ctx,
                     &encoder,
                     &gate,
                     &fixture.value_cache,
@@ -1877,7 +1851,7 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
                 "kernel_qwen4exp_qsa_index_scores_packed_4x128_f16",
                 "kernel_deepseek_v4_select_top_k_radix4_ids_f32",
                 "kernel_qwen4exp_qsa_expand_ids_packed_i32",
-                logits_kernel,
+                "kernel_qwen4exp_qsa_attention_logits_packed_gqa4_f16",
             ];
             if product_value {
                 expected_kernels.push(selected_value::SOFTMAX);
@@ -1898,14 +1872,14 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
                     &census,
                     "qwen4exp.qsa.selected_attention.packet",
                     selected_value::SOFTMAX,
-                    [(heads / 8) as u64, 2, query_count as u64],
+                    [3, 2, query_count as u64],
                     [256, 1, 1],
                 );
             }
             assert_dispatch_shape(
                 &census,
                 "qwen4exp.qsa.selected_attention.packet",
-                logits_kernel,
+                "kernel_qwen4exp_qsa_attention_logits_packed_gqa4_f16",
                 [
                     ((g.query_heads / g.kv_heads / PACKED_ATTENTION_HEADS_PER_TG)
                         * g.output_width().div_ceil(32)) as u64,

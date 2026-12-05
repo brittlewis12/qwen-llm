@@ -3,11 +3,14 @@
 # dependencies = ["numpy", "pytest"]
 # ///
 """Unit tests for compare_captures.py covering exact, float, HC-stream,
-canonical QSA selection/score handling, duplicate rejection, inline scores,
-streaming quantiles, filtered logit step sets, and strict failure modes."""
+canonical QSA selection/score handling, MoE top-k canonicalization and
+near-tie context, duplicate rejection, inline scores, NLL reporting,
+streaming quantiles, filtered logit step sets, CLI exit codes, and strict
+structural failure modes."""
 
 from __future__ import annotations
 
+import json
 import struct
 import sys
 from pathlib import Path
@@ -315,3 +318,133 @@ def test_streaming_quantiles_histogram_accuracy() -> None:
         exact = float(np.percentile(samples, pct))
         assert abs(q[key] - exact) / max(exact, 1e-12) < 0.01
     assert np.isclose(q["max"], float(np.max(samples)))
+
+
+def test_logits_nll_from_rows_and_manifest(tmp_path: Path) -> None:
+    ref_rows = np.array(
+        [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    cand_rows = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    ref_p = tmp_path / "ref.bin"
+    cand_p = tmp_path / "cand.bin"
+    write_logits_file(ref_p, [0, 0, 1], ref_rows)
+    write_logits_file(cand_p, [0, 0, 1], cand_rows)
+
+    res = cc.compare_logits(ref_p, cand_p)
+    assert res["nll"] is not None
+    assert res["nll"]["source"] == "logits"
+    assert res["nll"]["ref_count"] == 2
+    assert res["nll"]["cand_mean"] > res["nll"]["ref_mean"]
+    assert np.isclose(res["nll"]["diff"], res["nll"]["cand_mean"] - res["nll"]["ref_mean"])
+
+    # Sibling manifest teacher_forced_nll takes precedence (covers full corpus for filtered runs)
+    Path(f"{ref_p}.manifest.json").write_text(
+        json.dumps({"teacher_forced_nll": {"count": 100, "mean": 1.8345}}), encoding="utf-8"
+    )
+    Path(f"{cand_p}.manifest.json").write_text(
+        json.dumps({"teacher_forced_nll": {"count": 100, "mean": 1.8338}}), encoding="utf-8"
+    )
+    res_m = cc.compare_logits(ref_p, cand_p)
+    assert res_m["nll"]["source"] == "manifest"
+    assert res_m["nll"]["ref_count"] == 100
+    assert np.isclose(res_m["nll"]["ref_mean"], 1.8345)
+    assert np.isclose(res_m["nll"]["cand_mean"], 1.8338)
+    assert np.isclose(res_m["nll"]["diff"], -0.0007)
+
+
+def test_moe_topk_canonicalization_and_router_near_tie(tmp_path: Path) -> None:
+    ref_c = tmp_path / "ref.captures"
+    cand_c = tmp_path / "cand.captures"
+
+    # Layer 0: identical expert set in different order -> exact match
+    # Layer 1: swapped expert (1 vs 2) with tiny router gap vs score diff -> near-tie
+    ref_logits_l1 = np.array([10.0, 5.0, 4.9999, 1.0], dtype=np.float32)
+    cand_logits_l1 = np.array([10.0, 4.99994, 4.99996, 1.0], dtype=np.float32)
+
+    write_captures_file(
+        ref_c,
+        [
+            (5, 0, 0, "ffn_moe_topk", 26, (2, 1, 1, 1), np.array([0, 3], dtype=np.int32)),
+            (5, 1, 0, "ffn_moe_topk", 26, (2, 1, 1, 1), np.array([0, 1], dtype=np.int32)),
+            (5, 1, 0, "ffn_moe_logits", 0, (4, 1, 1, 1), ref_logits_l1),
+        ],
+    )
+    write_captures_file(
+        cand_c,
+        [
+            (5, 0, 0, "ffn_moe_topk", 26, (2, 1, 1, 1), np.array([3, 0], dtype=np.int32)),
+            (5, 1, 0, "ffn_moe_topk", 26, (2, 1, 1, 1), np.array([2, 0], dtype=np.int32)),
+            (5, 1, 0, "ffn_moe_logits", 0, (4, 1, 1, 1), cand_logits_l1),
+        ],
+    )
+
+    res = cc.compare_capture_files(ref_c, cand_c, n_experts=4)
+    assert res["exact_record_failures"] == 1
+    assert len(res["selection_disagreements"]) == 1
+    sd = res["selection_disagreements"][0]
+    assert sd["name"] == "ffn_moe_topk"
+    assert sd["layer"] == 1
+    sc = sd["ref_score_context"]
+    assert sc["n_experts"] == 4
+    assert np.isclose(sc["max_swap_score_gap"], 1e-4, atol=1e-6)
+    assert sc["near_tie"] is True
+
+    # Duplicate expert ID in candidate is recorded as validation_error
+    dup_c = tmp_path / "dup.captures"
+    write_captures_file(
+        dup_c,
+        [
+            (5, 0, 0, "ffn_moe_topk", 26, (2, 1, 1, 1), np.array([0, 0], dtype=np.int32)),
+            (5, 1, 0, "ffn_moe_topk", 26, (2, 1, 1, 1), np.array([0, 1], dtype=np.int32)),
+            (5, 1, 0, "ffn_moe_logits", 0, (4, 1, 1, 1), ref_logits_l1),
+        ],
+    )
+    res_dup = cc.compare_capture_files(ref_c, dup_c, n_experts=4)
+    assert res_dup["exact_record_failures"] == 1
+    assert "duplicate" in res_dup["selection_disagreements"][0]["validation_error"]
+
+
+def test_cli_exit_codes_and_json_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ref_p = tmp_path / "ref.bin"
+    cand_p = tmp_path / "cand.bin"
+    ref_c = Path(f"{ref_p}.captures")
+    cand_c = Path(f"{cand_p}.captures")
+    out_json = tmp_path / "report.json"
+
+    # Intentionally disagree on top-1 and ple_rows: reporter must still exit 0
+    write_logits_file(ref_p, [0, 1], np.array([[5.0, 1.0, 0.0], [1.0, 5.0, 0.0]], dtype=np.float32))
+    write_logits_file(cand_p, [0, 1], np.array([[1.0, 5.0, 0.0], [1.0, 5.0, 0.0]], dtype=np.float32))
+    write_captures_file(ref_c, [(0, -1, 0, "ple_rows", 26, (2, 1, 1, 1), np.array([1, 2], dtype=np.int32))])
+    write_captures_file(cand_c, [(0, -1, 0, "ple_rows", 26, (2, 1, 1, 1), np.array([2, 1], dtype=np.int32))])
+
+    rc = cc.main([str(ref_p), str(cand_p), "--json", str(out_json)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Teacher-forced mean NLL" in out
+    assert "ple_rows" in out
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["logits"]["top1"]["agree"] == 1
+    assert doc["captures"]["exact_record_failures"] == 1
+    assert "gate" not in doc
+
+    # Unreadable/missing input exits nonzero (2)
+    rc_missing = cc.main([str(tmp_path / "nope.bin"), str(cand_p), "--logits-only"])
+    assert rc_missing == cc.EXIT_ERROR
+
+    # Structural mismatch (vocab mismatch) exits nonzero (2)
+    bad_vocab = tmp_path / "bad_vocab.bin"
+    write_logits_file(bad_vocab, [0, 1], np.ones((2, 5), dtype=np.float32))
+    rc_mismatch = cc.main([str(ref_p), str(bad_vocab), "--logits-only"])
+    assert rc_mismatch == cc.EXIT_ERROR

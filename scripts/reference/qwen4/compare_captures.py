@@ -485,8 +485,8 @@ def _canonical_topk(
     vis = {v for v in vals if 0 <= v < n_vis}
     if len(vis) != expected_k:
         msg = (
-            f"{role} {_format_key(rec.key)}: expected {expected_k} unique visible pools "
-            f"in [0, {n_vis}), got {len(vis)}"
+            f"{role} {_format_key(rec.key)}: selection cardinality mismatch in {rec.name} "
+            f"(got {len(vis)} visible pools, expected {expected_k} in [0, {n_vis}))"
         )
         if strict_raise:
             raise ComparisonError(msg)
@@ -583,16 +583,25 @@ def _canonical_moe_topk(
     n_experts: int = 256,
     strict_raise: bool = True,
 ) -> tuple[set[int], str | None]:
-    """Validate ffn_moe_topk / native_moe_topk -> unique set of k expert IDs in [0, n_experts)."""
+    """Validate ffn_moe_topk / native_moe_topk -> unique set of k expert IDs in [0, n_experts).
+
+    Wrong dtype or non-1-D shape (not a selection vector) always raises ComparisonError.
+    For candidates (strict_raise=False), wrong selection cardinality (1-D length != k),
+    duplicates, or out-of-range IDs are returned as decision violations instead of
+    structural errors.
+    """
     if rec.ggml_type != 26:
         raise ComparisonError(f"{role} {_format_key(rec.key)}: expected I32 for {rec.name}")
-    if rec.ne != (k, 1, 1, 1):
+    if rec.ne[1:] != (1, 1, 1):
         raise ComparisonError(
-            f"{role} {_format_key(rec.key)}: {rec.name} expected shape ({k}, 1, 1, 1), got {rec.ne}"
+            f"{role} {_format_key(rec.key)}: {rec.name} must be 1-D selection, got {rec.ne}"
         )
     vals = [int(x) for x in rec.data.tolist()]
-    if len(set(vals)) != k:
-        msg = f"{role} {_format_key(rec.key)}: duplicate expert IDs in {rec.name}: {vals}"
+    if len(set(vals)) != len(vals):
+        msg = (
+            f"{role} {_format_key(rec.key)}: duplicate expert IDs in {rec.name} "
+            f"(unique={len(set(vals))} != size={len(vals)})"
+        )
         if strict_raise:
             raise ComparisonError(msg)
         return set(), msg
@@ -602,6 +611,14 @@ def _canonical_moe_topk(
         if strict_raise:
             raise ComparisonError(msg)
         return set(), msg
+    if len(vals) != k:
+        msg = (
+            f"{role} {_format_key(rec.key)}: selection cardinality mismatch in {rec.name} "
+            f"(got {len(vals)}, expected {k})"
+        )
+        if strict_raise:
+            raise ComparisonError(msg)
+        return set(vals), msg
     return set(vals), None
 
 
@@ -2243,13 +2260,25 @@ def _evaluate_decision_family(
             frontier_pairs += 1
 
         if cand_err is not None:
+            cand_size = int(c_trec.ne[0]) if family == "moe" else len(c_set)
+            inv_info = {
+                "step": step,
+                "layer": layer,
+                "record": f"{cand_topk_name}-{layer}",
+                "ref_size": len(r_set),
+                "cand_size": cand_size,
+                "dist_to_tau": None,
+                "delta": 0.0,
+                "ratio": None,
+                "exact_violation": True,
+                "cardinality_mismatch": cand_size != len(r_set),
+                "allowed": False,
+                "detail": cand_err,
+            }
             if cand_topk_invalid is None:
-                cand_topk_invalid = {
-                    "step": step,
-                    "layer": layer,
-                    "record": f"{cand_topk_name}-{layer}",
-                    "detail": cand_err,
-                }
+                cand_topk_invalid = inv_info
+            if len(flip_samples) < 32:
+                flip_samples.append(inv_info)
             violating_flip_pairs += 1
             flip_pairs += 1
             continue
@@ -2323,15 +2352,23 @@ def _evaluate_decision_family(
             detail=f"worst across {scored_pairs} (step,layer) pairs (max_abs={_fmt_float(worst_max_abs)})",
         )
 
-    # Local decision check criterion
-    if cand_topk_invalid is not None and worst_violation is None:
+    # Local decision check criterion: infinite-ratio invalid/cardinality violations take
+    # precedence over finite swap violations (inf > finite).
+    effective_worst_violation = worst_violation
+    if cand_topk_invalid is not None and (
+        worst_violation is None or not worst_violation["exact_violation"]
+    ):
+        effective_worst_violation = cand_topk_invalid
         dec_crit = _make_criterion(
             dec_crit_name,
             "FAIL",
             violating_flip_pairs,
             0,
             cand_topk_invalid,
-            detail=cand_topk_invalid["detail"],
+            detail=(
+                f"{violating_flip_pairs} violating / {flip_pairs} total flip(s) across {total_pairs} pairs; "
+                f"first invalid selection: {cand_topk_invalid['detail']}"
+            ),
             exact_violation=True,
         )
     elif worst_violation is not None:
@@ -2394,7 +2431,7 @@ def _evaluate_decision_family(
         "min_flip_margin": min_flip_margin,
         "max_flip_margin": max_flip_margin,
         "worst_allowed_flip": worst_allowed,
-        "worst_violating_flip": worst_violation,
+        "worst_violating_flip": effective_worst_violation,
         "flip_samples": flip_samples,
     }
     return score_crit, dec_crit, summary
@@ -3070,11 +3107,19 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
                 m_str = "n/a"
             wf = d.get("worst_violating_flip") or d.get("worst_allowed_flip")
             if wf:
-                r_str = "inf" if wf.get("exact_violation") else f"{wf['ratio']:.3g}x"
-                wf_str = (
-                    f"step={wf['step']} L{wf['layer']} "
-                    f"{_fmt_float(wf['dist_to_tau'])} / {_fmt_float(wf['delta'])} ({r_str})"
-                )
+                if wf.get("cardinality_mismatch"):
+                    wf_str = (
+                        f"step={wf['step']} L{wf['layer']} "
+                        f"cardinality {wf['cand_size']} != {wf['ref_size']} (inf)"
+                    )
+                elif wf.get("dist_to_tau") is None:
+                    wf_str = f"step={wf['step']} L{wf['layer']} invalid selection (inf)"
+                else:
+                    r_str = "inf" if wf.get("exact_violation") else f"{wf['ratio']:.3g}x"
+                    wf_str = (
+                        f"step={wf['step']} L{wf['layer']} "
+                        f"{_fmt_float(wf['dist_to_tau'])} / {_fmt_float(wf['delta'])} ({r_str})"
+                    )
             else:
                 wf_str = "none"
             lines.append(

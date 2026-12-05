@@ -732,6 +732,177 @@ def test_schema_v3_all_10_planted_bugs_including_selection_only(tmp_path: Path) 
     assert "expected one of" in wrong_crit_sum["cases"][0]["reason"]
 
 
+def test_decision_cardinality_mismatch_vs_structural_errors(tmp_path: Path) -> None:
+    """Wrong selection cardinality (MoE or QSA) is an infinite-ratio decision violation;
+    wrong dtype, non-1-D shapes, and malformed references stay structural errors."""
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
+    bounds = meta["bounds"]
+
+    # 1. MoE cardinality mismatch (7 ids instead of 8 at step=4 layer=1) + finite swap at step=3 layer=0:
+    #    cardinality mismatch (inf) must take precedence over the finite swap and pass verifier as topk_off_by_one!
+    def moe_7_ids(decs):
+        by_key = {(s, l, n): arr for (s, l, o, n, t, ne, arr) in decs}
+        sc3 = by_key[(3, 0, "native_moe_logits")].copy()
+        ranked3 = sorted(range(256), key=lambda i: (-float(sc3[i]), i))
+        swap_tk3 = np.array(ranked3[:7] + [ranked3[8]], dtype=np.int32)
+        out = []
+        for s, l, o, n, t, ne, arr in decs:
+            if s == 3 and l == 0 and n == "native_moe_logits":
+                arr = (sc3 + 5e-4).astype(np.float32)  # small delta -> finite swap violation (~62x)
+            elif s == 3 and l == 0 and n == "native_moe_topk":
+                arr = swap_tk3
+            elif s == 4 and l == 1 and n == "native_moe_topk":
+                arr = arr[:7].copy()
+                ne = (7, 1, 1, 1)
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    moe_7_p, _ = _write_v3_candidate(tmp_path, "moe_7_ids", meta, dec_fn=moe_7_ids)
+    rep_7 = cc.run_comparison(ref_logits, moe_7_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+    assert rep_7["gate"]["status"] == "FAIL"
+    moe_c = next(c for c in rep_7["gate"]["criteria"] if c["name"] == "moe_decision_check")
+    assert moe_c["status"] == "FAIL"
+    assert moe_c["exact_violation"] is True
+    assert moe_c["ratio"] is None
+    assert moe_c["worst_offender"]["step"] == 4
+    assert moe_c["worst_offender"]["layer"] == 1
+    assert moe_c["worst_offender"]["record"] == "native_moe_topk-1"
+    assert moe_c["worst_offender"]["ref_size"] == 8
+    assert moe_c["worst_offender"]["cand_size"] == 7
+    assert rep_7["decisions"]["moe"]["worst_violating_flip"]["cardinality_mismatch"] is True
+    # Ensure report JSON is strictly RFC-8259 valid (no bare Infinity/NaN)
+    json.dumps(rep_7, allow_nan=False)
+    # Verifier counts cardinality mismatch as verified detection on topk_off_by_one
+    v_sum = vpb.verify_cases(
+        ref_logits=ref_logits,
+        bounds=bounds,
+        cases=[vpb.VerifierCase("topk_off_by_one", "FAIL", moe_7_p)],
+        corpus_name="synth_v3",
+        ids_file=ids_file,
+    )
+    assert v_sum["all_verified"], vpb.format_verifier_report(v_sum)
+    assert v_sum["cases"][0]["strongest_criterion"] == "moe_decision_check"
+    assert v_sum["cases"][0]["strongest_ratio_is_inf"] is True
+
+    # 2. MoE cardinality > k (9 ids instead of 8 at step=6 layer=0) -> decision violation (inf)
+    def moe_9_ids(decs):
+        by_key = {(s, l, n): arr for (s, l, o, n, t, ne, arr) in decs}
+        sc6 = by_key[(6, 0, "native_moe_logits")]
+        ranked6 = sorted(range(256), key=lambda i: (-float(sc6[i]), i))
+        out = []
+        for s, l, o, n, t, ne, arr in decs:
+            if s == 6 and l == 0 and n == "native_moe_topk":
+                arr = np.array(ranked6[:9], dtype=np.int32)
+                ne = (9, 1, 1, 1)
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    moe_9_p, _ = _write_v3_candidate(tmp_path, "moe_9_ids", meta, dec_fn=moe_9_ids)
+    rep_9 = cc.run_comparison(ref_logits, moe_9_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+    moe_c9 = next(c for c in rep_9["gate"]["criteria"] if c["name"] == "moe_decision_check")
+    assert moe_c9["status"] == "FAIL"
+    assert moe_c9["exact_violation"] is True
+    assert moe_c9["worst_offender"]["step"] == 6
+    assert moe_c9["worst_offender"]["layer"] == 0
+    assert moe_c9["worst_offender"]["cand_size"] == 9
+
+    # 3. QSA cardinality mismatch (3 visible pools instead of 4 at frontier step=9 layer=3, and 5 instead of 4)
+    for bad_len, tag in ((3, "qsa_3_ids"), (5, "qsa_5_ids")):
+        qsa_bad_p, _ = _write_v3_candidate(
+            tmp_path,
+            tag,
+            meta,
+            dec_fn=lambda decs, bl=bad_len: [
+                (s, l, o, n, t, (bl, 1, 1, 1), np.arange(bl, dtype=np.int32))
+                if (s == 9 and l == 3 and n == "native_indexer_top_k")
+                else (s, l, o, n, t, ne, arr)
+                for (s, l, o, n, t, ne, arr) in decs
+            ],
+        )
+        rep_q = cc.run_comparison(ref_logits, qsa_bad_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+        assert rep_q["gate"]["status"] == "FAIL"
+        qsa_c = next(c for c in rep_q["gate"]["criteria"] if c["name"] == "qsa_decision_check")
+        assert qsa_c["status"] == "FAIL"
+        assert qsa_c["exact_violation"] is True
+        assert qsa_c["ratio"] is None
+        assert qsa_c["worst_offender"]["step"] == 9
+        assert qsa_c["worst_offender"]["layer"] == 3
+        assert qsa_c["worst_offender"]["record"] == "native_indexer_top_k-3"
+        assert qsa_c["worst_offender"]["ref_size"] == 4
+        assert qsa_c["worst_offender"]["cand_size"] == bad_len
+        json.dumps(rep_q, allow_nan=False)
+
+    # 4. Genuinely malformed records MUST STAY structural errors (ComparisonError / NOT_VERIFIED):
+    #    (a) Wrong dtype (F32 instead of I32) on native_moe_topk and native_indexer_top_k
+    for rec_name, tag in (("native_moe_topk", "moe_bad_dtype"), ("native_indexer_top_k", "qsa_bad_dtype")):
+        bad_dt_p, _ = _write_v3_candidate(
+            tmp_path,
+            tag,
+            meta,
+            dec_fn=lambda decs, rn=rec_name: [
+                (s, l, o, n, 0, ne, arr.astype(np.float32)) if (s == 5 and n == rn) else (s, l, o, n, t, ne, arr)
+                for (s, l, o, n, t, ne, arr) in decs
+            ],
+        )
+        with pytest.raises(cc.ComparisonError, match="expected I32"):
+            cc.run_comparison(ref_logits, bad_dt_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+        bad_sum = vpb.verify_cases(
+            ref_logits=ref_logits,
+            bounds=bounds,
+            cases=[vpb.VerifierCase("topk_off_by_one", "FAIL", bad_dt_p)],
+            corpus_name="synth_v3",
+            ids_file=ids_file,
+        )
+        assert not bad_sum["all_verified"]
+        assert bad_sum["cases"][0]["status"] == "NOT_VERIFIED"
+
+    #    (b) Non-1-D shape (not a selection vector) on native_moe_topk (4,2,1,1) and native_indexer_top_k (2,2,1,1)
+    for rec_name, bad_ne, tag in (
+        ("native_moe_topk", (4, 2, 1, 1), "moe_2d_shape"),
+        ("native_indexer_top_k", (2, 2, 1, 1), "qsa_2d_shape"),
+    ):
+        bad_sh_p, _ = _write_v3_candidate(
+            tmp_path,
+            tag,
+            meta,
+            dec_fn=lambda decs, rn=rec_name, bne=bad_ne: [
+                (s, l, o, n, t, bne, arr) if (s == 9 and n == rn) else (s, l, o, n, t, ne, arr)
+                for (s, l, o, n, t, ne, arr) in decs
+            ],
+        )
+        with pytest.raises(cc.ComparisonError, match="must be 1-D"):
+            cc.run_comparison(ref_logits, bad_sh_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+        bad_sum = vpb.verify_cases(
+            ref_logits=ref_logits,
+            bounds=bounds,
+            cases=[vpb.VerifierCase("topk_off_by_one", "FAIL", bad_sh_p)],
+            corpus_name="synth_v3",
+            ids_file=ids_file,
+        )
+        assert not bad_sum["all_verified"]
+        assert bad_sum["cases"][0]["status"] == "NOT_VERIFIED"
+
+    #    (c) Reference itself having wrong cardinality MUST STILL raise ComparisonError
+    bad_ref_caps = tmp_path / "bad_ref_7.captures"
+    tcc.write_captures_file(
+        bad_ref_caps,
+        [
+            (s, l, o, n, t, (7, 1, 1, 1), arr[:7]) if (s == 0 and l == 0 and n == "ffn_moe_topk") else (s, l, o, n, t, ne, arr)
+            for (s, l, o, n, t, ne, arr) in meta["ref_cap_records"]
+        ],
+    )
+    clean_p, _ = _write_v3_candidate(tmp_path, "clean_for_bad_ref", meta)
+    with pytest.raises(cc.ComparisonError, match="selection cardinality mismatch"):
+        cc.run_comparison(
+            ref_logits,
+            clean_p,
+            ref_captures=bad_ref_caps,
+            bounds=bounds,
+            corpus_name="synth_v3",
+            ids_file=ids_file,
+        )
+
+
 def test_logits_only_gate_reports_incomplete(tmp_path: Path) -> None:
     ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
     bounds_p = tmp_path / "bounds.json"

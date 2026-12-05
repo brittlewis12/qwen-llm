@@ -24,6 +24,11 @@ qwen_llm::env_flag!(
 );
 use std::{collections::VecDeque, time::Instant};
 
+/// Whether `QWEN_SERVE_FN_NATIVE_BATCH` leaves native batched decode on.
+pub(super) fn native_batch_requested() -> bool {
+    native_enabled()
+}
+
 type Runner<'a> = Qwen4ExpTextRunner<'a, 'a, 'static>;
 
 /// Maximum concurrent requests; 1 retains the original single-live-state owner.
@@ -132,6 +137,9 @@ pub(super) struct Owner<'a> {
     control_reserve: u64,
     head_reserve: u64,
     native: Option<Qwen4ExpDecodeBatch>,
+    /// Qwen4: its tokenizer share for the request profile. Prompts arrive as
+    /// exact ids (`PreparedResponse::tokens`) and output is framed by id.
+    qwen4: Option<std::sync::Arc<Tokenizer>>,
 }
 impl<'a> Owner<'a> {
     pub fn new(base: &'a mut FlashNextBackend) -> anyhow::Result<Self> {
@@ -205,6 +213,10 @@ impl<'a> Owner<'a> {
         tracing::info!(target:"qwen_diag", "serve batch: family=qwen4exp max_active={} live_states={} native={} prefills=normal",base.batching.active,base.batching.live,native.is_some());
         Ok(Self {
             native,
+            qwen4: base
+                .qwen4
+                .as_ref()
+                .map(|q| std::sync::Arc::clone(&q.tokenizer)),
             ctx: &base.ctx,
             tokenizer: &base.tokenizer,
             factory,
@@ -300,6 +312,7 @@ impl<'a> Owner<'a> {
         &mut self,
         request: &ServeRequest,
         prompt: &str,
+        prepared_ids: Option<&[u32]>,
         sink: &mut dyn GenerationSink,
     ) -> Result<Run<'a>, BackendFailure> {
         sink.tick().map_err(BackendFailure::Aborted)?;
@@ -310,8 +323,16 @@ impl<'a> Owner<'a> {
         ))
         .map_err(|e| ServeError::invalid_request(None, format!("sampling: {e}")))?;
         let t = Instant::now();
-        let tokens =
-            decode_loop::encode_checked(self.tokenizer, prompt, false, self.vocab, FAMILY)?;
+        let tokens = match (&self.qwen4, prepared_ids) {
+            // The ids the segment renderer produced; never the text again.
+            (Some(_), Some(ids)) => ids.to_vec(),
+            (Some(_), None) => {
+                return Err(ServeError::server_error("Qwen4 request has no prompt ids").into());
+            }
+            (None, _) => {
+                decode_loop::encode_checked(self.tokenizer, prompt, false, self.vocab, FAMILY)?
+            }
+        };
         let tokenize_ms = t.elapsed().as_secs_f64() * 1e3;
         let required =
             decode_loop::required_forwards(FAMILY, tokens.len(), maximum, self.forward_limit)?;
@@ -967,7 +988,7 @@ impl<'a> Runtime for Owner<'a> {
         sink: &mut dyn GenerationSink,
     ) -> Result<Begun<Self::Run>, BackendFailure> {
         let result = self
-            .begin_run(p.request(), &p.prompt, sink)
+            .begin_run(p.request(), &p.prompt, p.tokens.as_deref(), sink)
             .map(|r| Begun::Run(Box::new(r)));
         self.track_failure(result)
     }
@@ -1074,7 +1095,7 @@ impl<'a> Runtime for Owner<'a> {
                                 self.tokenizer.try_decode_piece_bytes_exact(token).map_err(
                                     |e| ServeError::server_error(format!("decode {FAMILY}: {e}")),
                                 )?;
-                            sink.piece(bytes)
+                            sink.token(token, bytes)
                                 .and_then(|()| sink.tick())
                                 .map_err(BackendFailure::Aborted)?;
                             let ready = sink.flush_ready().map_err(BackendFailure::Aborted)?;
@@ -1229,7 +1250,7 @@ impl<'a> Runtime for Owner<'a> {
                             ServeError::server_error(format!("decode {FAMILY}: {e}"))
                         })?;
                         sinks[member]
-                            .piece(bytes)
+                            .token(token, bytes)
                             .and_then(|()| sinks[member].tick())
                             .map_err(BackendFailure::Aborted)?;
                         let ready = sinks[member]
@@ -1384,6 +1405,13 @@ impl GenerationBackend for Owner<'_> {
         self.control_reserve = n;
     }
     fn request_profile(&self) -> super::super::request_profile::RequestProfile {
+        if let Some(tokenizer) = &self.qwen4 {
+            return super::super::request_profile::RequestProfile::Qwen4 {
+                sampling: self.sampling,
+                limits: self.limits(),
+                tokenizer: std::sync::Arc::clone(tokenizer),
+            };
+        }
         super::super::request_profile::RequestProfile::FlashNext {
             sampling: self.sampling,
             style: self.style,
@@ -1429,17 +1457,41 @@ impl GenerationBackend for Owner<'_> {
         self.abort_all();
         self.residency.shutdown();
     }
+    fn generate_prepared(
+        &mut self,
+        prepared: std::sync::Arc<PreparedResponse>,
+        sink: &mut dyn GenerationSink,
+    ) -> Result<GenerationOutcome, BackendFailure> {
+        self.generate_single(
+            prepared.request(),
+            &prepared.prompt,
+            prepared.tokens.as_deref(),
+            sink,
+        )
+    }
     fn generate(
         &mut self,
         request: &ServeRequest,
         prompt: &str,
         sink: &mut dyn GenerationSink,
     ) -> Result<GenerationOutcome, BackendFailure> {
+        self.generate_single(request, prompt, None, sink)
+    }
+}
+
+impl Owner<'_> {
+    fn generate_single(
+        &mut self,
+        request: &ServeRequest,
+        prompt: &str,
+        prepared_ids: Option<&[u32]>,
+        sink: &mut dyn GenerationSink,
+    ) -> Result<GenerationOutcome, BackendFailure> {
         // The serial path owns the feeding thread for the whole request: hold
         // user-initiated across prefill and every single-token forward.
         let _qos = qwen_llm::metal::GpuThreadQos::enter();
         self.residency.before_request();
-        let mut run = self.begin_run(request, prompt, sink)?;
+        let mut run = self.begin_run(request, prompt, prepared_ids, sink)?;
         while !self.prefill_run(&mut run, usize::MAX, sink)? {}
         let mut cursor = self.cursor(&mut run)?;
         loop {

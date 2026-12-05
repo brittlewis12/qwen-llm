@@ -235,7 +235,7 @@ impl DecodeCursor {
             .with_context(|| format!("decode {family} token {token}"))
             .map_err(|error| self.server(error))?;
         super::lifecycle_timing::current().sampled_piece(token as u32, &bytes);
-        sink.piece(&bytes)
+        sink.token(token, &bytes)
             .and_then(|()| sink.tick())
             .map_err(BackendFailure::Aborted)?;
         self.first_token_callback_ms

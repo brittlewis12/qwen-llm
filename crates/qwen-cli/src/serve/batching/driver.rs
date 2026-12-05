@@ -141,6 +141,11 @@ impl GenerationSink for Publish<'_> {
         self.sink.queue(bytes);
         Ok(())
     }
+    fn token(&mut self, id: i32, bytes: &[u8]) -> io::Result<()> {
+        self.sink.check()?;
+        self.sink.queue_token(id, bytes);
+        Ok(())
+    }
     fn tick(&mut self) -> io::Result<()> {
         self.sink.check()
     }

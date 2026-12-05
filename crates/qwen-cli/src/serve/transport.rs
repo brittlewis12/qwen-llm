@@ -215,19 +215,10 @@ impl super::batching::BatchSink for OwnerBatchSink {
         self.control.checkpoint()
     }
     fn queue(&mut self, bytes: &[u8]) {
-        self.control
-            .timing
-            .mark(super::lifecycle_timing::Stage::FirstRawPiece);
-        let chunks = bytes.chunks(CHUNK_BYTES);
-        let count = chunks.len();
-        for (index, chunk) in chunks.enumerate() {
-            self.queued.push_back(Piece {
-                bytes: chunk.to_vec(),
-                new_piece_bytes: (index == 0).then_some(bytes.len()),
-                last: index + 1 == count,
-                token: None,
-            });
-        }
+        self.queue_piece(None, bytes);
+    }
+    fn queue_token(&mut self, id: i32, bytes: &[u8]) {
+        self.queue_piece(Some(id), bytes);
     }
     fn flush(&mut self) -> io::Result<bool> {
         while let Some(piece) = self.queued.pop_front() {
@@ -251,6 +242,34 @@ impl super::batching::BatchSink for OwnerBatchSink {
         // Closing the piece stream follows publishing the terminal, as in
         // the serial owner: the subscriber drains pieces before inspecting it.
         drop(self);
+    }
+}
+
+impl OwnerBatchSink {
+    fn queue_piece(&mut self, token: Option<i32>, bytes: &[u8]) {
+        self.control
+            .timing
+            .mark(super::lifecycle_timing::Stage::FirstRawPiece);
+        let chunks = bytes.chunks(CHUNK_BYTES);
+        let count = chunks.len();
+        for (index, chunk) in chunks.enumerate() {
+            self.queued.push_back(Piece {
+                bytes: chunk.to_vec(),
+                new_piece_bytes: (index == 0).then_some(bytes.len()),
+                last: index + 1 == count,
+                // The id rides on the fragment that starts the piece.
+                token: if index == 0 { token } else { None },
+            });
+        }
+        // A token whose piece is empty still travels: its id frames output.
+        if count == 0 && token.is_some() {
+            self.queued.push_back(Piece {
+                bytes: Vec::new(),
+                new_piece_bytes: Some(0),
+                last: true,
+                token,
+            });
+        }
     }
 }
 

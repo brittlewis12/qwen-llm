@@ -1,18 +1,32 @@
 //! Selective layer scheduling over the native packed row plan.
 use anyhow::Context as _;
 
-/// Nominal GPU milliseconds per Flash-Next layer slice with ready peers (default 200). Zero restores the original native commands and decode-percentage policy.
+/// Nominal GPU milliseconds per layer slice with ready peers (default 200; Flash-Next and Qwen4). Zero restores the original native commands and decode-percentage policy.
 const MS: &str = "QWEN_SERVE_FN_LAYER_SLICE_MS";
-/// Slice only Flash-Next appends whose predicted original prefill wall exceeds this many milliseconds (default 500).
+/// Slice only appends whose predicted original prefill wall exceeds this many milliseconds (default 500; Flash-Next and Qwen4).
 const MIN_MS: &str = "QWEN_SERVE_FN_LAYER_SLICE_MIN_MS";
 const DEFAULT_MS: usize = 200;
 const DEFAULT_MIN_MS: usize = 500;
-pub(super) const LAYERS: usize = 48;
+/// The model the cost constants below were measured on (Flash-Next, 48 trunk
+/// layers, M5): a packed command cost about 225 ms of weight streaming plus
+/// 0.42 ms per row. They are priced per layer, so the prediction scales with
+/// the layer count (Qwen4: 40). That is a first-order scaling, not a Qwen4
+/// measurement: Qwen4's per-layer cost differs (narrower hidden, 256 experts of
+/// width 512 against 512 of 640), so its floor and slope need their own M5
+/// measurement. The prediction only chooses how many slices to cut and which
+/// appends to slice; the outputs are identical either way.
+const MEASURED_LAYERS: usize = 48;
+const FIXED_MS: f64 = 225.0;
+const PER_ROW_MS: f64 = 0.42;
+/// Fewer layers than this cannot form a fused first pair and eight cuts.
+const MIN_LAYERS: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(super) struct Policy {
     pub ms: usize,
     minimum: usize,
+    /// The model's trunk layer count, set by [`Policy::for_layers`].
+    layers: usize,
 }
 fn parse(key: &str, value: Option<&str>, default: usize) -> anyhow::Result<usize> {
     let n = value
@@ -22,9 +36,13 @@ fn parse(key: &str, value: Option<&str>, default: usize) -> anyhow::Result<usize
     Ok(n)
 }
 impl Policy {
+    /// Bind the policy to the model's layer count. Slicing needs the fused
+    /// first two layers plus room for the 1/2/4/8 partitions; a model with
+    /// fewer layers keeps the original native commands.
     pub fn for_layers(self, layers: usize) -> Self {
         Self {
-            ms: if layers == LAYERS { self.ms } else { 0 },
+            ms: if layers >= MIN_LAYERS { self.ms } else { 0 },
+            layers,
             ..self
         }
     }
@@ -36,31 +54,37 @@ impl Policy {
                 std::env::var(MIN_MS).ok().as_deref(),
                 DEFAULT_MIN_MS,
             )?,
+            layers: MEASURED_LAYERS,
         })
     }
     pub fn selects(&self, commands: &std::collections::VecDeque<std::ops::Range<usize>>) -> bool {
         self.ms > 0
-            && commands.iter().map(|c| predicted_ms(c.len())).sum::<f64>() > self.minimum as f64
+            && commands
+                .iter()
+                .map(|c| self.predicted_ms(c.len()))
+                .sum::<f64>()
+                > self.minimum as f64
     }
     pub fn end(&self, rows: usize, next: usize, peers: bool) -> usize {
+        let layers = self.layers;
         if !peers {
-            return LAYERS;
+            return layers;
         }
         // Preserve each original row command and the fused first two layers.
         // Quantize to the 1/2/4/8 partitions covered by the native regression.
-        let slices = ((predicted_ms(rows) / self.ms.max(1) as f64).ceil() as usize)
+        let slices = ((self.predicted_ms(rows) / self.ms.max(1) as f64).ceil() as usize)
             .clamp(1, 8)
             .next_power_of_two();
-        (next + LAYERS / slices).min(LAYERS)
+        (next + layers / slices).min(layers)
     }
-}
-fn predicted_ms(rows: usize) -> f64 {
-    // Scalar commands already yield at a token. They cannot benefit from a
-    // layer cut and must not pay a packed weight-streaming floor in admission.
-    if rows < 2 {
-        0.0
-    } else {
-        225.0 + 0.42 * rows as f64
+    fn predicted_ms(&self, rows: usize) -> f64 {
+        // Scalar commands already yield at a token. They cannot benefit from a
+        // layer cut and must not pay a packed weight-streaming floor in admission.
+        if rows < 2 {
+            0.0
+        } else {
+            (FIXED_MS + PER_ROW_MS * rows as f64) * self.layers as f64 / MEASURED_LAYERS as f64
+        }
     }
 }
 
@@ -94,6 +118,23 @@ impl Drop for Work {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_prediction_is_exact_for_the_measured_model_and_scales_by_layer() {
+        let flash = Policy {
+            ms: 200,
+            minimum: 500,
+            layers: 48,
+        }
+        .for_layers(48);
+        let qwen4 = flash.for_layers(40);
+        assert_eq!(flash.predicted_ms(1), 0.0);
+        assert_eq!(flash.predicted_ms(2048), 225.0 + 0.42 * 2048.0);
+        assert_eq!(
+            qwen4.predicted_ms(2048),
+            (225.0 + 0.42 * 2048.0) * 40.0 / 48.0
+        );
+    }
+
     use super::*;
     #[test]
     fn rollback_and_selective_policy_preserve_small_appends() {
@@ -106,13 +147,18 @@ mod tests {
         let off = Policy {
             ms: 0,
             minimum: 500,
+            layers: 48,
         };
         let on = Policy {
             ms: 200,
             minimum: 500,
+            layers: 48,
         };
         assert_eq!(on.for_layers(48).ms, 200);
-        for layers in [2, 12, 47, 49, 96] {
+        // Qwen4's 40 layers slice too; a model too shallow to cut keeps the
+        // original native commands.
+        assert_eq!(on.for_layers(40).ms, 200);
+        for layers in [2, 12, 15] {
             assert_eq!(on.for_layers(layers).ms, 0);
         }
         for rows in [1, 32, 342] {
@@ -130,21 +176,30 @@ mod tests {
     #[test]
     fn cold_and_warm_slices_preserve_the_row_plan_and_fused_ple_boundary() {
         for target in [1, 100, 200, 10000] {
-            let p = Policy {
-                ms: target,
-                minimum: 500,
-            };
-            for rows in [2, 32, 342, 1383, 2048] {
-                let mut next = 0;
-                let mut cuts = Vec::new();
-                while next < LAYERS {
-                    let end = p.end(rows, next, true);
-                    assert!(end > next && end >= 2 && end <= LAYERS);
-                    cuts.push(end);
-                    next = end;
+            for layers in [48, 40, 16, 64] {
+                let p = Policy {
+                    ms: target,
+                    minimum: 500,
+                    layers: 48,
                 }
-                assert!([1, 2, 4, 8].contains(&cuts.len()));
-                assert_eq!(p.end(rows, 6, false), LAYERS);
+                .for_layers(layers);
+                for rows in [2, 32, 342, 1383, 2048] {
+                    let mut next = 0;
+                    let mut cuts = Vec::new();
+                    while next < layers {
+                        let end = p.end(rows, next, true);
+                        assert!(end > next && end >= 2 && end <= layers);
+                        cuts.push(end);
+                        next = end;
+                    }
+                    // The last cut always lands on the last layer.
+                    assert_eq!(*cuts.last().unwrap(), layers);
+                    assert!(
+                        [1, 2, 4, 8].contains(&cuts.len()),
+                        "{layers} layers {cuts:?}"
+                    );
+                    assert_eq!(p.end(rows, 6, false), layers);
+                }
             }
         }
     }
@@ -153,6 +208,7 @@ mod tests {
         let p = Policy {
             ms: 200,
             minimum: 500,
+            layers: 48,
         };
         let mut work = Work {
             armed: true,
@@ -164,7 +220,7 @@ mod tests {
         work.note(150.0);
         // A peer round consumes wall time, but does not call note or commit
         // the appender. Cancellation disposes this work and its private state.
-        assert!(work.next < LAYERS && work.partial());
+        assert!(work.next < 48 && work.partial());
         assert_eq!(work.elapsed_ms, 150.0);
         work.finished = true;
         assert!(!work.partial());

@@ -186,42 +186,80 @@ pub(super) fn start(
     let warm_up_ms = backend.warm_up()?;
     tracing::info!(target: "qwen_diag", "serve startup: family=qwen4exp load_ms={load_ms:.1} warm_up_ms={warm_up_ms:.1}");
     crate::shutdown::checkpoint()?;
-    if backend.qwen4.is_some() && backend.batching.active > 1 {
-        // Batched decode is refused for this file's dtypes, and the owner
-        // scheduler's pieces do not carry token ids yet: serve single-flight.
+    let scheduling = (backend.qwen4.is_some() && backend.batching.active > 1).then(|| {
+        qwen4_scheduling(
+            backend.ctx.device_facts().gpu_families.apple10,
+            concurrent::native_batch_requested(),
+            || probe_native_batch(&mut backend),
+        )
+    });
+    if let Some(Qwen4Scheduling::SingleFlight(reason)) = &scheduling {
         // Requests queue behind the one in flight (no failure, no mixed state).
-        let reason = match backend.loaded.create_runner(&backend.ctx) {
-            Ok(runner) => {
-                let reason = match qwen_llm::qwen4exp_runtime::Qwen4ExpDecodeBatch::new(
-                    &runner,
-                    backend.batching.active,
-                ) {
-                    Ok(_) => {
-                        "native batch is available but the owner scheduler is not enabled for Qwen4"
-                            .to_owned()
-                    }
-                    Err(error) => error.to_string(),
-                };
-                let workspace = runner.into_workspace();
-                backend
-                    .loaded
-                    .restore_workspace(workspace)
-                    .context("return Qwen4 batch-probe workspace")?;
-                reason
-            }
-            Err(error) => format!("probe runner unavailable: {error}"),
-        };
         tracing::info!(target: "qwen_diag", "serve batch: family=qwen4exp max_active=1 native=false reason={reason:?}");
         listening.serve(load_ms, &mut backend)
     } else if backend.batching.active > 1
         && backend.dflash_head.is_none()
-        && backend.ctx.device_facts().gpu_families.apple10
+        && (matches!(scheduling, Some(Qwen4Scheduling::Owner))
+            || (backend.qwen4.is_none() && backend.ctx.device_facts().gpu_families.apple10))
     {
         let mut owner = concurrent::Owner::new(&mut backend)?;
         listening.serve(load_ms, &mut owner)
     } else {
         listening.serve(load_ms, &mut backend)
     }
+}
+
+/// How Qwen4 serves concurrent requests.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Qwen4Scheduling {
+    /// The owner scheduler: interleaved members, native batched decode when the
+    /// engine admits it (ordinary member forwards otherwise).
+    Owner,
+    /// One request at a time; later requests queue behind it.
+    SingleFlight(String),
+}
+
+/// The owner scheduler runs on Apple10 GPUs only. Where native batching is
+/// enabled the engine must admit it for this file's dtypes (`native_probe`);
+/// when it refuses, serve stays single-flight with the engine's reason rather
+/// than running an owner with no batching. With `QWEN_SERVE_FN_NATIVE_BATCH=0`
+/// the owner runs ordinary member forwards and needs no probe.
+fn qwen4_scheduling(
+    apple10: bool,
+    native_enabled: bool,
+    native_probe: impl FnOnce() -> Result<(), String>,
+) -> Qwen4Scheduling {
+    if !apple10 {
+        return Qwen4Scheduling::SingleFlight(
+            "the owner scheduler runs on Apple10 GPUs only".into(),
+        );
+    }
+    if !native_enabled {
+        return Qwen4Scheduling::Owner;
+    }
+    match native_probe() {
+        Ok(()) => Qwen4Scheduling::Owner,
+        Err(reason) => Qwen4Scheduling::SingleFlight(reason),
+    }
+}
+
+/// Ask the engine whether native batched decode is available, without keeping
+/// the probe's scratch: the workspace goes back to the loaded model.
+fn probe_native_batch(backend: &mut FlashNextBackend) -> Result<(), String> {
+    let runner = backend
+        .loaded
+        .create_runner(&backend.ctx)
+        .map_err(|error| format!("probe runner unavailable: {error}"))?;
+    let outcome =
+        qwen_llm::qwen4exp_runtime::Qwen4ExpDecodeBatch::new(&runner, backend.batching.active)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    let workspace = runner.into_workspace();
+    backend
+        .loaded
+        .restore_workspace(workspace)
+        .map_err(|error| format!("return Qwen4 batch-probe workspace: {error}"))?;
+    outcome
 }
 
 pub(crate) struct FlashNextBackend {

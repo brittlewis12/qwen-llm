@@ -478,3 +478,29 @@ fn gpu_qwen4exp_transcript_restore_matches_cold_run() {
     execute(&mut cold, &cold_request, &cold_prompt, &mut cold_sink).unwrap();
     assert_eq!(restored.bytes, cold_sink.bytes);
 }
+
+#[test]
+fn qwen4_joins_the_owner_scheduler_only_where_the_engine_admits_batching() {
+    use super::{Qwen4Scheduling, qwen4_scheduling};
+    // Not an Apple10 GPU: single-flight, and the engine is not even asked.
+    let scheduling = qwen4_scheduling(false, true, || panic!("no probe off Apple10"));
+    assert!(matches!(&scheduling, Qwen4Scheduling::SingleFlight(r) if r.contains("Apple10")));
+    // Native batching admitted: the owner.
+    assert_eq!(
+        qwen4_scheduling(true, true, || Ok(())),
+        Qwen4Scheduling::Owner
+    );
+    // The engine refuses these dtypes: clean single-flight with its reason.
+    assert_eq!(
+        qwen4_scheduling(true, true, || Err(
+            "batched decode does not support X".into()
+        )),
+        Qwen4Scheduling::SingleFlight("batched decode does not support X".into())
+    );
+    // Native batching switched off: the owner runs ordinary member forwards and
+    // never probes.
+    assert_eq!(
+        qwen4_scheduling(true, false, || panic!("no probe when native is off")),
+        Qwen4Scheduling::Owner
+    );
+}

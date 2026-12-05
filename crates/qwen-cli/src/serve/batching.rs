@@ -25,6 +25,12 @@ pub(crate) trait BatchSink {
     fn check(&self) -> io::Result<()>;
     /// Queue one generated piece for delivery by [`Self::flush`].
     fn queue(&mut self, bytes: &[u8]);
+    /// [`Self::queue`] for one generated token's piece with its id, which a
+    /// family that frames output by id (Qwen4) needs on the HTTP side. The
+    /// default drops the id.
+    fn queue_token(&mut self, _id: i32, bytes: &[u8]) {
+        self.queue(bytes);
+    }
     /// Deliver queued bytes without waiting. `Ok(true)` when nothing remains
     /// queued; `Ok(false)` when the client has not drained earlier output.
     fn flush(&mut self) -> io::Result<bool>;

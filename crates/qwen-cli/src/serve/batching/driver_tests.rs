@@ -1050,3 +1050,75 @@ fn sliced_prefill_peer_geometry_refusal_falls_back_once_without_touching_appende
     finish(&mut d, &mut e);
     terminal_ok(&app.0);
 }
+
+/// Ids reach the sink through the scheduler's publisher; a sink that reads only
+/// bytes (every family but Qwen4) is unchanged by them, and cancellation still
+/// stops a token before it is queued.
+#[test]
+fn publisher_forwards_token_ids_to_the_batch_sink() {
+    #[derive(Default)]
+    struct Recording {
+        queued: Vec<(Option<i32>, Vec<u8>)>,
+        gone: bool,
+    }
+    struct Ids(Rc<RefCell<Recording>>);
+    impl BatchSink for Ids {
+        fn cancellation_flag(&self) -> Arc<AtomicBool> {
+            Arc::new(AtomicBool::new(false))
+        }
+        fn transport_reserve_bytes(&self) -> u64 {
+            0
+        }
+        fn check(&self) -> io::Result<()> {
+            if self.0.borrow().gone {
+                Err(io::Error::new(io::ErrorKind::ConnectionAborted, "gone"))
+            } else {
+                Ok(())
+            }
+        }
+        fn queue(&mut self, b: &[u8]) {
+            self.0.borrow_mut().queued.push((None, b.to_vec()));
+        }
+        fn queue_token(&mut self, id: i32, b: &[u8]) {
+            self.0.borrow_mut().queued.push((Some(id), b.to_vec()));
+        }
+        fn flush(&mut self) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn complete(self: Box<Self>, _: Result<GenerationOutcome, BackendFailure>) {}
+    }
+    let seen = Rc::new(RefCell::new(Recording::default()));
+    let mut sink = Ids(Rc::clone(&seen));
+    let mut publish = Publish {
+        sink: &mut sink,
+        reserve: 0,
+    };
+    publish.token(5, b"ab").unwrap();
+    publish.piece(b"c").unwrap();
+    seen.borrow_mut().gone = true;
+    assert!(publish.token(6, b"d").is_err());
+    assert_eq!(
+        seen.borrow().queued,
+        vec![(Some(5), b"ab".to_vec()), (None, b"c".to_vec())]
+    );
+    // A sink that never overrides `queue_token` still gets the bytes.
+    let plain = Rc::new(RefCell::new(Seen {
+        queued: Vec::new(),
+        bytes: Vec::new(),
+        terminal: None,
+        credit: false,
+        completed: 0,
+    }));
+    let mut sink = Sink {
+        seen: Rc::clone(&plain),
+        cancel: Arc::new(AtomicBool::new(false)),
+        reserve: 0,
+    };
+    Publish {
+        sink: &mut sink,
+        reserve: 0,
+    }
+    .token(1, b"z")
+    .unwrap();
+    assert_eq!(plain.borrow().queued, b"z");
+}

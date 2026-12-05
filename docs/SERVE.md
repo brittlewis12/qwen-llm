@@ -828,8 +828,12 @@ nonpreemptible. No fixed 512-row reblocking is introduced.
 an append whose predicted original prefill wall exceeds
 `QWEN_SERVE_FN_LAYER_SLICE_MIN_MS` (default 500) is split at layer boundaries
 with the original row partition, and one ready-peer decode round runs between
-slices. Smaller appends, scalar frontier tails and layouts other than the
-probed 48-layer model keep the native command and decode-credit path.
+slices. Smaller appends, scalar frontier tails and models too shallow to cut
+(under 16 layers) keep the native command and decode-credit path. The
+slice boundaries follow the model's layer count (Flash-Next 48, Qwen4 40); the
+predicted wall is the Flash-Next measurement priced per layer and scaled by
+the layer count, which for Qwen4 is a first-order scaling pending its own M5
+measurement (slicing only changes scheduling, never outputs).
 `QWEN_SERVE_FN_LAYER_SLICE_MS=0` is the exact rollback to the incumbent
 commands and decode-percentage policy; `QWEN_SERVE_FN_LAYER_SLICE_MIN_MS=0`
 slices every eligible appended request. Cancellation between slices discards
@@ -1514,17 +1518,18 @@ channel's tail is held and dropped at a boundary (a call, the end of reasoning,
 the end of output), and a whitespace-only channel never opens an item. The
 tool span is bounded by the request's `OutputByteCeiling`.
 
-**Prefill, memory and concurrency.** Packed prefill, batched decode and the
-causal executor are refused by the engine for this file's dtypes (IQ4_NL token
-embeddings), so a Qwen4 session is loaded without a packed workspace and
-prefills serially (about 35 tokens/s on an M4 Max): long prompts are slow but
-exact. The GPU PLE banks are shared no-copy mappings of the table (about
-10.7 GiB for IQ4_NL) registered on the first GPU token loop; serve prices that
-registration into the signals its automatic snapshot byte limit reads
-(`serve memory: ... ple_bank_price_bytes=`). Serve is single-flight for Qwen4:
-the owner scheduler's pieces do not carry ids and native batching is refused,
-so concurrent clients queue behind the request in flight. A startup line
-records the engine's reason (`serve batch: family=qwen4exp max_active=1
+**Prefill, memory and concurrency.** Prefill and decode paths follow the
+engine's admission for the file's dtypes. The GPU PLE banks are shared no-copy
+mappings of the table (about 10.7 GiB for IQ4_NL) registered on the first GPU
+token loop; serve prices that registration into the signals its automatic
+snapshot byte limit reads (`serve memory: ... ple_bank_price_bytes=`). On an
+Apple10 GPU with `QWEN_SERVE_FN_MAX_ACTIVE` above one, Qwen4 joins the owner
+scheduler (see Flash-Next continuous batching) once the engine admits native
+batched decode for its dtypes (`QWEN_SERVE_FN_NATIVE_BATCH=0` runs ordinary
+member forwards and needs no admission); token ids travel with each piece from
+the owner to the HTTP side, so every member's parser sees ids. Otherwise serve
+is single-flight and concurrent clients queue behind the request in flight; a
+startup line records the reason (`serve batch: family=qwen4exp max_active=1
 native=false reason=...`).
 
 **Prefix reuse.** The server keeps the model's own ids; the encoder strips

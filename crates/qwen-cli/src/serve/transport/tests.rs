@@ -980,3 +980,42 @@ fn a_byte_sink_ignores_token_ids() {
     sink.token_fragment(Some(6), b"z", Some(1)).unwrap();
     assert_eq!(sink.0, b"xyz");
 }
+
+/// The owner scheduler's sink carries ids like the serial owner's: on the
+/// fragment that starts a piece, and for a token whose piece is empty too.
+#[test]
+fn owner_batch_sink_carries_token_ids_with_their_pieces() {
+    use super::super::batching::BatchSink;
+    let (pieces, incoming) = sync_channel(8);
+    let (terminal, _outcome) = sync_channel(1);
+    let activity = OwnerActivity::default();
+    let guard = activity.admission().try_admit().unwrap();
+    let mut sink = OwnerBatchSink {
+        pieces,
+        queued: std::collections::VecDeque::new(),
+        terminal,
+        control: control(),
+        _activity: Arc::new(guard),
+        extra_cpu_reserve: 0,
+    };
+    // A piece longer than one chunk: the id rides on the first fragment only.
+    let long = vec![b'x'; CHUNK_BYTES + 5];
+    sink.queue_token(7, &long);
+    sink.queue_token(9, b"");
+    sink.queue(b"c");
+    assert!(sink.flush().unwrap());
+    let received: Vec<_> = incoming.try_iter().collect();
+    let shape: Vec<_> = received
+        .iter()
+        .map(|p| (p.token, p.bytes.len(), p.new_piece_bytes, p.last))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (Some(7), CHUNK_BYTES, Some(CHUNK_BYTES + 5), false),
+            (None, 5, None, true),
+            (Some(9), 0, Some(0), true),
+            (None, 1, Some(1), true),
+        ]
+    );
+}

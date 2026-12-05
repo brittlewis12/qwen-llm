@@ -162,5 +162,9 @@ name = "fn_layer_slice_probe"
 required-features = ["perf-ablations"]
 
 [[example]]
+name = "qwen4_layer_slice_price"
+required-features = ["perf-ablations"]
+
+[[example]]
 name = "v41_prefill_yield_witness"
 required-features = ["perf-ablations"]

@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "boundary.rs"]
 pub(crate) mod boundary;
+#[path = "seam.rs"]
+pub(crate) mod seam;
 
 const MODEL: Fixture = Fixture {
     id: "qwen4-35b-a3b-ud-q4_k_xl",

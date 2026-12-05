@@ -22,7 +22,7 @@ const STAGES: [(u32, Phase, usize, &str); 8] = [
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum State {
+pub(super) enum State {
     GdnConv(u32),
     GdnDelta(u32),
     PleConv,
@@ -309,7 +309,7 @@ fn read(tensor: &MetalTensor) -> &[f32] {
     }
 }
 
-fn state(workspace: &Qwen4ExpTextSessionMetalWorkspace) -> Values {
+pub(super) fn state(workspace: &Qwen4ExpTextSessionMetalWorkspace) -> Values {
     let tensors = workspace.persistent_state_tensors();
     let mut states = BTreeMap::from([
         (State::GdnConv(0), read(&tensors[0]).to_vec()),
@@ -434,7 +434,7 @@ fn observe(
     Ok(Observation { probe, states })
 }
 
-fn rrms(reference: &[f32], actual: &[f32]) -> f64 {
+pub(super) fn rrms(reference: &[f32], actual: &[f32]) -> f64 {
     assert_eq!(reference.len(), actual.len());
     let (base, error) =
         reference

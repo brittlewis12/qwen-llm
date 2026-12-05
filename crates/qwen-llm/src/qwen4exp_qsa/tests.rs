@@ -292,6 +292,14 @@ struct SelectedAttentionFixture {
 
 fn selected_attention_fixture(ctx: &MetalContext, query_count: usize) -> SelectedAttentionFixture {
     let geometry = selected_attention_test_geometry(4_096);
+    selected_attention_fixture_geometry(ctx, query_count, geometry)
+}
+
+fn selected_attention_fixture_geometry(
+    ctx: &MetalContext,
+    query_count: usize,
+    geometry: QwenSparseAttentionMetalGeometry,
+) -> SelectedAttentionFixture {
     let scratch = QwenSparseAttentionPackedScratch::new_with_selected_capability(
         ctx,
         geometry,
@@ -1662,8 +1670,18 @@ fn selected_attention_logits_match_repeated_scalar_kernels() {
 #[test]
 fn selected_attention_packet_matches_repeated_scalar_kernels() {
     let Some(ctx) = context() else { return };
+    for heads in [24, 16] {
+        selected_attention_packet_matches_geometry(&ctx, heads);
+    }
+}
+
+fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) {
+    let g = QwenSparseAttentionMetalGeometry {
+        query_heads: heads,
+        ..selected_attention_test_geometry(4096)
+    };
     for (query_count, repetitions) in [(1, 1), (32, 3)] {
-        let fixture = selected_attention_fixture(&ctx, query_count);
+        let fixture = selected_attention_fixture_geometry(ctx, query_count, g);
         let g = fixture.geometry;
         let product_value = selected_value::eligible(
             g,
@@ -1704,7 +1722,11 @@ fn selected_attention_packet_matches_repeated_scalar_kernels() {
                 } else if split_value {
                     selected_value::SPLIT_VALUE
                 } else {
-                    selected_value::VALUE
+                    if heads == 16 {
+                        selected_value::VALUE_GQA8
+                    } else {
+                        selected_value::VALUE
+                    }
                 },
                 [
                     if split_value { 8 } else { 1 },
@@ -1731,7 +1753,7 @@ fn selected_attention_packet_matches_repeated_scalar_kernels() {
         let packed = fixture.scratch.views(query_count).unwrap();
         for _ in 0..repetitions {
             let reference_logits = MetalTensor::zeros_f32(
-                &ctx,
+                ctx,
                 vec![
                     g.output_width() as u64,
                     g.query_heads as u64,
@@ -1754,7 +1776,7 @@ fn selected_attention_packet_matches_repeated_scalar_kernels() {
                 "qwen4exp.qsa.selected_attention.packet".into()
             });
             let actual = encode_selected_attention_packet(
-                &ctx,
+                ctx,
                 &encoder,
                 &fixture.index_query_norm,
                 &fixture.compressed_keys,
@@ -1793,7 +1815,7 @@ fn selected_attention_packet_matches_repeated_scalar_kernels() {
                     vec![g.query_width() as u64],
                 );
                 encode_attention_logits_tensors(
-                    &ctx,
+                    ctx,
                     &encoder,
                     &query_view,
                     &fixture.key_cache,
@@ -1804,7 +1826,7 @@ fn selected_attention_packet_matches_repeated_scalar_kernels() {
                 )
                 .unwrap();
                 encode_attention_softmax_value_tensors(
-                    &ctx,
+                    ctx,
                     &encoder,
                     &gate,
                     &fixture.value_cache,
@@ -1872,7 +1894,7 @@ fn selected_attention_packet_matches_repeated_scalar_kernels() {
                     &census,
                     "qwen4exp.qsa.selected_attention.packet",
                     selected_value::SOFTMAX,
-                    [3, 2, query_count as u64],
+                    [(heads / 8) as u64, 2, query_count as u64],
                     [256, 1, 1],
                 );
             }
@@ -4387,5 +4409,94 @@ fn qwen4_small_selected_q8_projection_is_bitwise_independent_matvec() {
             bytemuck::cast_slice::<f32, u8>(&b),
             "rows={rows}"
         );
+    }
+}
+#[test]
+fn qwen4_selected_value_chronological_matches_incumbent_with_faults() {
+    let Some(ctx) = context() else { return };
+    const N: usize = 32;
+    let g = QwenSparseAttentionMetalGeometry {
+        query_heads: 16,
+        ..selected_attention_test_geometry(4096)
+    };
+    let fixture = selected_attention_fixture_geometry(&ctx, N, g);
+    let packed = fixture.scratch.views(N).unwrap();
+    let selected = fixture.scratch.selected.as_ref().unwrap();
+    let band = selected.views(g, N, N, N).unwrap();
+    let mut ids = vec![0; g.output_width() * N];
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = (i % g.output_width()) as i32;
+    }
+    ids[9] = -1;
+    ids[13] = g.capacity as i32;
+    ids[17] = 2055; // future for the first query
+    ids[3 * g.output_width()..4 * g.output_width()].fill(-1);
+    let mut counts = vec![512; N];
+    counts[1] = 511;
+    let mut status = vec![0; N];
+    status[2] = 1;
+    write_i32_tensor(&band.token_ids, &ids);
+    write_i32_tensor(&band.selected_count, &counts);
+    write_i32_tensor(&band.selector_status, &status);
+    let prepared = selected_value::Pipelines::prepare_for_heads(&ctx, 16, false)
+        .unwrap()
+        .expect("GQA8 pipelines");
+    let mut reference: Option<(Vec<f32>, Vec<u8>)> = None;
+    for candidate in [false, true] {
+        write_f32_tensor(
+            &band.attention_logits,
+            &vec![123.5; g.output_width() * g.query_heads * N],
+        );
+        write_f32_tensor(&packed.attention, &vec![-456.25; g.query_width() * N]);
+        let command = ctx.queue.commandBuffer().unwrap();
+        let encoder = KernelEncoder::begin(&command);
+        encode_attention_logits_packed(
+            &ctx,
+            &encoder,
+            &packed.query,
+            &fixture.key_cache,
+            &band.token_ids,
+            &band.selected_count,
+            &band.selector_status,
+            &band.attention_logits,
+            g,
+            2051,
+            N,
+        )
+        .unwrap();
+        encode_attention_softmax_value_packed_route(
+            &ctx,
+            &encoder,
+            &packed.query_gate_projection,
+            &fixture.value_cache,
+            &band.token_ids,
+            &band.selected_count,
+            &band.selector_status,
+            &band.attention_logits,
+            &packed.attention,
+            g,
+            2051,
+            N,
+            candidate.then_some((&prepared, &selected.attention_denominators)),
+            true,
+        )
+        .unwrap();
+        encoder.end();
+        command.commit();
+        crate::metal::wait_completed(&command).expect("command completed");
+        let actual = (
+            read_f32(&band.attention_logits),
+            read_tensor_bytes(&packed.attention),
+        );
+        if let Some(expected) = &reference {
+            // NaN softmax mass payloads can differ for all-masked rows; outputs
+            // still follow the incumbent's zero-denominator convention.
+            for (&a, &b) in actual.0.iter().zip(&expected.0) {
+                assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+            }
+            assert_eq!(actual.1, expected.1);
+        } else {
+            reference = Some(actual);
+        }
     }
 }

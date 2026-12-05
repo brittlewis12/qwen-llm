@@ -6,6 +6,7 @@ use crate::metal::Pipeline;
 
 pub(super) const SOFTMAX: &str = "kernel_qwen4exp_qsa_selected_softmax_gqa4_f32";
 pub(super) const VALUE: &str = "kernel_qwen4exp_qsa_selected_value_gqa12_f32";
+pub(super) const VALUE_GQA8: &str = "kernel_qwen4exp_qsa_selected_value_gqa8_f32";
 pub(super) const SPLIT_VALUE: &str = "kernel_qwen4exp_qsa_selected_value_split8_f32";
 const STATS_TGM: usize = 4 * ATTENTION_SCRATCH_FLOATS * size_of::<f32>();
 
@@ -21,6 +22,15 @@ crate::env_flag!(
     "QWEN_FN_QSA_SHALLOW_VALUE_VECTOR"
 );
 
+crate::env_flag!(
+    /// Enable chronological GQA8 value reuse for full selected Qwen4 prefill
+    /// bands (16 query heads, 2 KV at D256). Set 0 for incumbent packed GQA4.
+    /// Decode reuse and Flash-Next routes are unchanged.
+    default_on qwen4_value_enabled,
+    "QWEN_FN_QSA_PREFILL_GQA8"
+);
+
+/// Incumbent decode/logit-reuse qualification. Do not widen with prefill.
 pub(super) fn geometry_qualified(g: QwenSparseAttentionMetalGeometry) -> bool {
     (
         g.query_heads,
@@ -31,6 +41,20 @@ pub(super) fn geometry_qualified(g: QwenSparseAttentionMetalGeometry) -> bool {
     ) == (24, 2, 256, 2048, 4)
 }
 
+fn gqa8_geometry(g: QwenSparseAttentionMetalGeometry) -> bool {
+    (
+        g.query_heads,
+        g.kv_heads,
+        g.head_dim,
+        g.token_budget,
+        g.ratio,
+    ) == (16, 2, 256, 2048, 4)
+}
+
+pub(super) fn prefill_geometry_qualified(g: QwenSparseAttentionMetalGeometry) -> bool {
+    geometry_qualified(g) || (gqa8_geometry(g) && qwen4_value_enabled())
+}
+
 pub(super) fn eligible(
     g: QwenSparseAttentionMetalGeometry,
     start_position: usize,
@@ -38,7 +62,7 @@ pub(super) fn eligible(
     gqa4_enabled: bool,
 ) -> bool {
     gqa4_enabled
-        && geometry_qualified(g)
+        && prefill_geometry_qualified(g)
         && query_count == DENSE_PACKED_QUERY_TILE
         && start_position >= 2051
         && g.capacity <= i32::MAX as usize
@@ -87,6 +111,7 @@ pub(super) struct Pipelines {
     split_from: usize,
     vector_from: usize,
     device: u64,
+    query_heads: usize,
 }
 
 impl Pipelines {
@@ -96,10 +121,16 @@ impl Pipelines {
         query_tile: usize,
         gqa4_enabled: bool,
     ) -> Result<Option<Self>, MetalError> {
-        if !gqa4_enabled || !geometry_qualified(g) || query_tile != DENSE_PACKED_QUERY_TILE {
+        if !gqa4_enabled || !prefill_geometry_qualified(g) || query_tile != DENSE_PACKED_QUERY_TILE
+        {
             return Ok(None);
         }
-        Self::prepare(ctx)
+        // Keep Qwen4 chronological until a split-value variant is measured.
+        Self::prepare_for_heads(
+            ctx,
+            g.query_heads,
+            g.query_heads == 24 && split_value_enabled(),
+        )
     }
 
     /// Optional capability: absence or an unsupported PSO selects the incumbent
@@ -112,10 +143,20 @@ impl Pipelines {
         ctx: &MetalContext,
         split_enabled: bool,
     ) -> Result<Option<Self>, MetalError> {
+        Self::prepare_for_heads(ctx, 24, split_enabled)
+    }
+
+    pub(super) fn prepare_for_heads(
+        ctx: &MetalContext,
+        query_heads: usize,
+        split_enabled: bool,
+    ) -> Result<Option<Self>, MetalError> {
         let Some(softmax) = optional_pipeline(ctx, SOFTMAX)? else {
             return Ok(None);
         };
-        let Some(value) = optional_pipeline(ctx, VALUE)? else {
+        let Some(value) =
+            optional_pipeline(ctx, if query_heads == 16 { VALUE_GQA8 } else { VALUE })?
+        else {
             return Ok(None);
         };
         let limit = ctx.device.maxThreadgroupMemoryLength();
@@ -150,6 +191,7 @@ impl Pipelines {
             },
             split_from: if tensor { 0 } else { 32768 },
             device: ctx.device.registryID(),
+            query_heads,
         }))
     }
 
@@ -199,7 +241,8 @@ impl Pipelines {
         start: usize,
         n: usize,
     ) -> Result<(), Qwen4ExpQsaError> {
-        if !geometry_qualified(g)
+        if !prefill_geometry_qualified(g)
+            || self.query_heads != g.query_heads
             || !(1..=32).contains(&n)
             || start < 2051
             || g.capacity > i32::MAX as usize
@@ -211,8 +254,9 @@ impl Pipelines {
         validate_encoder(ctx, enc)?;
         self.validate_support(ctx)?;
         let rows = n as u64;
+        let heads = g.query_heads as u64;
         let denominator_rows = match denominators.shape.as_slice() {
-            [24, capacity] if (rows..=32).contains(capacity) => *capacity,
+            [h, capacity] if *h == heads && (rows..=32).contains(capacity) => *capacity,
             _ => {
                 return invalid("selected value denominator shape must cover N rows within 1..=32");
             }
@@ -222,7 +266,7 @@ impl Pipelines {
                 "selected value query/gate",
                 gate,
                 GgmlType::F32,
-                &[12288, rows][..],
+                &[g.query_projection_width() as u64, rows][..],
                 false,
             ),
             (
@@ -257,21 +301,21 @@ impl Pipelines {
                 "selected value logits",
                 logits,
                 GgmlType::F32,
-                &[2051, 24, rows][..],
+                &[2051, heads, rows][..],
                 true,
             ),
             (
                 "selected value output",
                 output,
                 GgmlType::F32,
-                &[6144, rows][..],
+                &[g.query_width() as u64, rows][..],
                 true,
             ),
             (
                 "selected value denominators",
                 denominators,
                 GgmlType::F32,
-                &[24, denominator_rows][..],
+                &[heads, denominator_rows][..],
                 true,
             ),
         ] {
@@ -338,7 +382,10 @@ impl Pipelines {
         enc.set_tensor(3, logits);
         enc.set_tensor(4, denominators);
         enc.set_threadgroup_memory(0, STATS_TGM);
-        enc.dispatch(size(3, 2, n), size(256, 1, 1));
+        enc.dispatch(
+            size(g.query_heads / g.kv_heads / 4, g.kv_heads, n),
+            size(256, 1, 1),
+        );
         let split = self.uses_split(n, start);
         enc.set_pipeline(if self.uses_vector(n, start) {
             self.vector_value.as_ref().unwrap()

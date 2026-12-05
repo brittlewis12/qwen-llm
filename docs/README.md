@@ -30,7 +30,7 @@
 
 - [DEEPSEEK-V41-BRINGUP](DEEPSEEK-V41-BRINGUP.md): current V4.1 bring-up requirements and evidence.
 - [INFERENCE-GRAPH](INFERENCE-GRAPH.md): current semantic map of Qwen hybrid inference paths.
-- [QWEN4-BRINGUP](QWEN4-BRINGUP.md): Qwen4-35B-A3B on the `qwen4exp` family: artifact census, gaps, protocol and phase gates.
+- [QWEN4-BRINGUP](QWEN4-BRINGUP.md): Qwen4-35B-A3B on the `qwen4exp` family: artifact census, gaps, protocol, status and evidence.
 - [LLAMA-CPP](LLAMA-CPP.md): the roles llama.cpp plays here (correctness oracle, CPU library, profiling baseline, performance reference), their pins and their limits.
 
 ## Design records for shipped features

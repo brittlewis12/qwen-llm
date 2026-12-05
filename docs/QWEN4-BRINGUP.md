@@ -402,7 +402,13 @@ semantics").
     rounding). Sensitivity is a property of the model and input, so native
     may supply the perturbed members; perturbing llama.cpp would need changes
     to the reference itself. The planted-bug check below guards against a
-    floor that hides a bug;
+    floor that hides a bug. Clarified before any judging: llama.cpp's fused
+    run cannot have decisions injected (capturing them is what splits its
+    fused graph), so its routing near-ties flip and cascade (v2 KL up to 2.3)
+    and it does not meet the "decisions injected throughout" condition it was
+    listed under. It is excluded; the floor comes only from the eight
+    decision-injected native members and, for indexer scores, the F32-pooling
+    control. Removing a member can only lower floors, so this is stricter;
   - native's F16 pooled index keys are native's own precision choice, so the
     indexer-score floor does not absorb them: their effect is measured by a
     control that runs native with F32 pooled keys, and enters as its own

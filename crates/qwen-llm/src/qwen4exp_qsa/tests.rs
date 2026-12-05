@@ -1136,6 +1136,30 @@ fn packed_range_plan_separates_dense_shoulder_and_selected_suffix() {
         selected_n2,
         2,
     ));
+    let mut qwen4_config = Qwen4ExpConfig::flash_next_reference();
+    qwen4_config.hidden_size = 2048;
+    qwen4_config.attention.query_heads = 16;
+    let qwen4 = QwenSparseAttentionMetalGeometry::from_config(&qwen4_config, 3, 4096).unwrap();
+    for (start, count, dtype, expected) in [
+        (2050, 2, GgmlType::Q8_0, true),
+        (2051, 2, GgmlType::Q8_0, true),
+        (2051, 3, GgmlType::Q8_0, true),
+        (2051, 4, GgmlType::Q8_0, true),
+        (2051, 5, GgmlType::Q8_0, false),
+        (2049, 2, GgmlType::Q8_0, false),
+        (2051, 2, GgmlType::F32, false),
+    ] {
+        assert_eq!(
+            requires_exact_selected_q8_output(
+                qwen4,
+                dtype,
+                qwen4.plan_packed_range(start, count).unwrap(),
+                count
+            ),
+            expected,
+            "Qwen4 start={start} count={count} dtype={dtype:?}"
+        );
+    }
     let allocations = production.packed_scratch_logical_allocations(18).unwrap();
     let score_bytes = allocations[6];
     assert_eq!(score_bytes, 2_051 * 24 * 18 * size_of::<f32>());
@@ -4294,4 +4318,74 @@ fn selected_packed_requires_quarter_gqa_group() {
         !geometry.supports_selected_packed(),
         "a GQA group of six must stay on the scalar/unpacked path"
     );
+}
+
+#[test]
+fn qwen4_small_selected_q8_projection_is_bitwise_independent_matvec() {
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    const K: usize = 4096;
+    const N: usize = 2048;
+    let scale = f16::from_f32(0.003);
+    let mut bytes = Vec::with_capacity(K * N / 32 * 34);
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..K * N / 32 {
+        bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+        bytes.extend(
+            (0..32)
+                .map(|_| ((next() % 201) as i16 - 100) as i8)
+                .map(|v| v as u8),
+        );
+    }
+    let w =
+        MetalTensor::from_bytes(&ctx, &bytes, vec![K as u64, N as u64], GgmlType::Q8_0).unwrap();
+    let config = {
+        let mut cfg = Qwen4ExpConfig::flash_next_reference();
+        cfg.attention.query_heads = 16;
+        cfg.hidden_size = N as u32;
+        cfg
+    };
+    let geometry = QwenSparseAttentionMetalGeometry::from_config(&config, 3, 4096).unwrap();
+    for rows in 2..=4 {
+        let plan = geometry.plan_packed_range(2051, rows).unwrap();
+        assert!(requires_exact_selected_q8_output(
+            geometry,
+            GgmlType::Q8_0,
+            plan,
+            rows
+        ));
+        let values: Vec<f32> = (0..K * rows)
+            .map(|_| (next() % 2001) as f32 * 0.001 - 1.0)
+            .collect();
+        let input = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&values),
+            vec![(K * rows) as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let a = MetalTensor::zeros_f32(&ctx, vec![(N * rows) as u64]).unwrap();
+        let b = MetalTensor::zeros_f32(&ctx, vec![(N * rows) as u64]).unwrap();
+        let command = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&command);
+        encode_projection_scalar_rows(&ctx, &enc, &w, &input, &a, K, N, rows).unwrap();
+        encode_mat_vec_q8_0_batch_f32(&ctx, &enc, &w, &input, &b, K, N, rows).unwrap();
+        enc.end();
+        command.commit();
+        crate::metal::wait_completed(&command).expect("command completed");
+        let (a, b) = (read_f32(&a), read_f32(&b));
+        assert!(a.iter().chain(&b).all(|v| v.is_finite()));
+        assert_eq!(
+            bytemuck::cast_slice::<f32, u8>(&a),
+            bytemuck::cast_slice::<f32, u8>(&b),
+            "rows={rows}"
+        );
+    }
 }

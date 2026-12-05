@@ -3545,13 +3545,13 @@ fn requires_exact_selected_q8_output(
     plan: QwenSparseAttentionPackedRangePlan,
     tokens: usize,
 ) -> bool {
-    // The generic Q8_0 mat-mat half-stages a physical 32-column tile. At the
-    // released QSA shape its N=2..4 error is amplified by selected continuation.
+    // The generic Q8_0 mat-mat half-stages a physical 32-column tile.
+    // Its N=2..4 rounding error can be amplified by selected continuation;
+    // use the exact independent mat-vec rows for every Q8 row geometry.
     plan.selected_tokens > 0
         && (2..=4).contains(&tokens)
         && output_dtype == GgmlType::Q8_0
-        && geometry.query_width() == 6_144
-        && geometry.hidden_size == 2_560
+        && geometry.query_width().is_multiple_of(32)
 }
 
 #[allow(clippy::too_many_arguments)]

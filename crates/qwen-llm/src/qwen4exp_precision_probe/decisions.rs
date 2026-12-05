@@ -576,6 +576,53 @@ fn run_packed(
     Ok((bank, early))
 }
 
+fn swap_distance(
+    scores: &[f32],
+    reference: &BTreeSet<i32>,
+    observed: &BTreeSet<i32>,
+    midpoint: f64,
+) -> f64 {
+    let changed: Vec<_> = reference
+        .symmetric_difference(observed)
+        .map(|&id| scores[id as usize])
+        .collect();
+    // An order-only difference has no swapped members. This is the
+    // intentional empty-set distance, not an invalid empty comparison.
+    if changed.is_empty() {
+        assert!(midpoint.is_finite(), "non-finite selection midpoint");
+        return 0.0;
+    }
+    crate::compare::assert_max_abs_diff_f64(
+        "decision swap distance",
+        &changed,
+        std::iter::repeat_n(midpoint, changed.len()),
+    )
+}
+
+#[test]
+fn swap_distance_preserves_order_only_zero_and_f64_midpoint() {
+    let scores = [1.0f32, 0.5, 0.0];
+    let reference = BTreeSet::from([0, 1]);
+    assert_eq!(swap_distance(&scores, &reference, &reference, 0.25), 0.0);
+    let observed = BTreeSet::from([0, 2]);
+    let midpoint = 0.25 + f64::EPSILON;
+    assert_eq!(
+        swap_distance(&scores, &reference, &observed, midpoint),
+        midpoint
+    );
+}
+
+#[test]
+#[should_panic(expected = "decision swap distance: non-finite expected")]
+fn swap_distance_rejects_nonfinite_midpoint() {
+    swap_distance(
+        &[1.0, 0.5],
+        &BTreeSet::from([0]),
+        &BTreeSet::from([1]),
+        f64::NAN,
+    );
+}
+
 fn flips(serial: &Bank, candidate: &Bank, kind: Kind) -> Vec<Value> {
     let mut events = Vec::new();
     let start = if matches!(kind, Kind::Qsa(_)) {
@@ -610,17 +657,15 @@ fn flips(serial: &Bank, candidate: &Bank, kind: Kind) -> Vec<Value> {
             .map(|(_, v)| *v)
             .max_by(f32::total_cmp)
             .unwrap();
-        let delta = (4.0
-            * a.iter()
-                .zip(b)
-                .map(|(&a, &b)| f64::from((a - b).abs()))
-                .fold(0.0, f64::max))
-        .min(4e-3 * (a.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / a.len() as f64).sqrt());
+        // Preserve the original F32 score subtraction before widening. The
+        // checked comparison fails before min() can hide a non-finite error.
+        let score_error =
+            crate::compare::assert_max_abs_diff_f32("pre-override decision scores", a, b);
+        let delta = (4.0 * f64::from(score_error)).min(
+            4e-3 * (a.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / a.len() as f64).sqrt(),
+        );
         let midpoint = (f64::from(worst_in) + f64::from(best_out)) / 2.0;
-        let distance = reference
-            .symmetric_difference(&observed)
-            .map(|&id| (f64::from(a[id as usize]) - midpoint).abs())
-            .fold(0., f64::max);
+        let distance = swap_distance(a, &reference, &observed, midpoint);
         events.push(json!({
             "kind":format!("{kind:?}"),"position":pos,"reference":ai,"candidate":bi,
             "order_only":reference==observed,"reference_cutoff_margin":f64::from(worst_in-best_out),

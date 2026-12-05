@@ -441,13 +441,12 @@ fn qwen4_packed_final_decision_gate() -> TestResult<()> {
         for x in &mut limits {
             *x *= policy.multiplier;
         }
-        let nll_limit = policy.nll_cap.min(
-            policy.multiplier
-                * control_nlls
-                    .iter()
-                    .map(|nll| (nll - baseline_nll).abs())
-                    .fold(0f64, f64::max),
+        let control_nll_error = crate::compare::assert_max_abs_diff_f64(
+            "injected control NLL",
+            &control_nlls,
+            std::iter::repeat_n(baseline_nll, control_nlls.len()),
         );
+        let nll_limit = policy.nll_cap.min(policy.multiplier * control_nll_error);
         let mut file = BufWriter::new(create_arm_artifact(
             &input.path,
             "injected-bounds",

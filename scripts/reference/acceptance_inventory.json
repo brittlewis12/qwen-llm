@@ -6697,5 +6697,19 @@
     "class": "cpu",
     "ignored": false,
     "reason": "Pure conditional geometry/read-only prefix lookup or scripted no-work/short-work scheduling and normal-credit lifecycle; no Metal context or model import."
+  },
+  {
+    "target": "qwen",
+    "name": "serve::backend_qwen4exp::layer_prefill::tests::each_model_prices_a_command_with_its_own_measured_constants",
+    "class": "cpu",
+    "ignored": false,
+    "reason": "Host-only selective layer planning against each model's measured slice-cost constants; pure arithmetic, no Metal context or model."
+  },
+  {
+    "target": "qwen",
+    "name": "serve::batching::driver::tests::publisher_forwards_token_ids_to_the_batch_sink",
+    "class": "cpu",
+    "ignored": false,
+    "reason": "Scripted in-memory batch sink checks that the owner scheduler's publisher forwards token ids with their pieces; no Metal context, model or network."
   }
 ]

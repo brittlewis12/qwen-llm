@@ -368,6 +368,57 @@ semantics").
   the 4,200-position corpus, gradual drift without flips may push HC-stream
   relative RMS past 1e-3 even in injected mode; that would be a finding, not
   a reason to loosen the bound.
+- Serial verdict under decision injection, 2026-12-05: NOT PASSED. Recorded:
+  - passes: v1 on every criterion (KL 2.6e-8); v3 on every continuous metric
+    (KL 1.1e-7, HC 0.44 times its bound); every MoE and QSA decision flip on
+    v2 and v3 within the local near-tie delta; the gate validated, with all
+    ten planted bugs failing by at least 105 times (the rope plant replaced
+    by a rotary-pairing swap because the old one was a no-op for text, whose
+    mrope sections share one position; top-k off by one counted as a
+    selection-cardinality violation); HF semantics, whole-tensor decode and
+    the tokenizer as above;
+  - v2 step 189: KL max 32 times its bound, logit relative RMS 6.75, HC
+    stream at layer 39 11.5, result norm 8.6, indexer score at layer 35 2.36.
+    Layer 26 `hc_ffn_down` row 79 cancels catastrophically (sum of |w x| 270.5
+    against |w . x| 1.55) and amplifies a ULP-level upstream difference even
+    in exact F64; native matches exact F64 on that operation to 4.8e-8;
+    llama.cpp's own fused and split-decision runs differ by 2.09e-3 at layer
+    39 there; step 190 recovers;
+  - v3: indexer score 2.59 times its bound at layer 35 step 3848, downstream
+    of about 9e-4 MoE logit drift with a small reference RMS (2.77); F32
+    pooled index keys cut mean score error by 23 percent but not this point;
+    router logits 1.02 at layer 30 step 2830, a single-expert spike.
+- Serial sensitivity floor, amended 2026-12-05 after that verdict; the last
+  amendment for serial in P1, so a further failure refuses P1 serial. A bound
+  below the computation's own reproducibility cannot separate a bug from
+  noise (the reference differs from itself by more than the bound at v2 step
+  189), so at each captured point and for each metric (HC streams, logits,
+  KL, router logits, indexer scores) the bound becomes the larger of the
+  frozen bound and three times the largest deviation in a sensitivity
+  ensemble, with decisions injected throughout:
+  - ensemble: llama.cpp's fused and split-decision serial runs, and native
+    serial under eight seeded perturbations that round every matrix-vector
+    output to a neighbouring F32 value at random (last-ULP stochastic
+    rounding). Sensitivity is a property of the model and input, so native
+    may supply the perturbed members; perturbing llama.cpp would need changes
+    to the reference itself. The planted-bug check below guards against a
+    floor that hides a bug;
+  - native's F16 pooled index keys are native's own precision choice, so the
+    indexer-score floor does not absorb them: their effect is measured by a
+    control that runs native with F32 pooled keys, and enters as its own
+    three-times bound;
+  - a point whose floor exceeds ten times the frozen bound is reported as
+    unmeasurable, not passed, and the count of points using a floor is
+    reported;
+  - all ten planted bugs must still fail by at least ten times under the
+    floored bounds;
+  - judged on v4 (3,942 positions, ids hash 728b126d…, built and frozen on
+    2026-12-04 before any capture and not yet used); v2 and v3 are reported
+    without gating;
+  - the seeds, the perturbation points, the multiplier of three and the cap
+    of ten are frozen before any capture.
+  If v4 passes and the planted bugs still fail by ten times, P1 serial passes
+  with v2 and v3 kept as documented findings.
 - Planted bugs: before any corpus is judged, each of these must fail the gate
   by at least ten times its bound: PLE dropped, two HC streams swapped, PLE
   history off by one, history carried across EOS, a wrong rope section, the

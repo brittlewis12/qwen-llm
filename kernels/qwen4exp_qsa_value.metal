@@ -88,7 +88,7 @@ kernel void kernel_qwen4exp_qsa_selected_value_split8_f32(
 }
 
 inline bool qwen4exp_qsa_value_shape(constant qwen4exp_qsa_value_args & args) {
-    return (args.query_heads == 24u || args.query_heads == 16u) && args.kv_heads == 2u
+    return args.query_heads == 24u && args.kv_heads == 2u
         && args.head_dim == 256u && args.block_budget == 512u
         && args.ratio == 4u && args.row_stride == 2051u
         && args.query_count > 0u && args.query_count <= 32u;
@@ -107,17 +107,17 @@ kernel void kernel_qwen4exp_qsa_selected_softmax_gqa4_f32(
         ushort simdgroup [[simdgroup_index_in_threadgroup]],
         ushort simd_lane [[thread_index_in_simdgroup]]) {
     if (!qwen4exp_qsa_value_shape(args)
-            || group.x >= args.query_heads / 8u || group.y >= 2u || group.z >= args.query_count) return;
+            || group.x >= 3u || group.y >= 2u || group.z >= args.query_count) return;
     constexpr uint scratch_stride = 9u;
     const uint query_index = group.z;
-    const uint first_head = group.y * (args.query_heads / 2u) + group.x * 4u;
+    const uint first_head = group.y * 12u + group.x * 4u;
     const ulong sequence_length = ulong(args.start_position) + query_index + 1u;
     const int selected_i = selected_counts[query_index];
     const bool metadata_valid = status[query_index] == 0
         && selected_i == int(args.block_budget);
     const uint id_count = metadata_valid
         ? uint(selected_i) * args.ratio + uint(sequence_length % args.ratio) : 0u;
-    const ulong denominator_start = ulong(query_index) * args.query_heads + first_head;
+    const ulong denominator_start = ulong(query_index) * 24u + first_head;
     if (!metadata_valid || id_count == 0u || id_count > args.row_stride) {
         if (lane < 4u) denominators[denominator_start + lane] = 0.0f;
         return;
@@ -223,7 +223,7 @@ kernel void kernel_qwen4exp_qsa_selected_value_gqa12_f32(
         device const float * denominators [[buffer(8)]],
         uint3 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_threadgroup]]) {
-    if (!qwen4exp_qsa_value_shape(args) || args.query_heads != 24u
+    if (!qwen4exp_qsa_value_shape(args)
             || group.x != 0u || group.y >= 2u || group.z >= args.query_count) return;
     const uint query_index = group.z;
     const uint first_head = group.y * 12u;
@@ -341,54 +341,4 @@ kernel void kernel_qwen4exp_qsa_selected_value_gqa12_f32(
         ? accumulator_10 / denominator_10 * gate_10 : 0.0f;
     output[output_start + 11u * args.head_dim + lane] = denominator_11 > 0.0f
         ? accumulator_11 / denominator_11 * gate_11 : 0.0f;
-}
-
-
-// GQA8 chronological value reuse. One F32 accumulator per query head and
-// dimension, same slot order, masses and gate/division as GQA4. No split or
-// narrowing. One 256-lane threadgroup covers one KV head and query.
-[[max_total_threads_per_threadgroup(256)]]
-kernel void kernel_qwen4exp_qsa_selected_value_gqa8_f32(
-        constant qwen4exp_qsa_value_args & args [[buffer(0)]],
-        device const float * query_gate_projection [[buffer(1)]],
-        device const half * value_cache [[buffer(2)]],
-        device const int * token_ids [[buffer(3)]],
-        device const int * selected_counts [[buffer(4)]],
-        device const int * status [[buffer(5)]],
-        device const float * masses [[buffer(6)]],
-        device float * output [[buffer(7)]],
-        device const float * denominators [[buffer(8)]],
-        uint3 group [[threadgroup_position_in_grid]],
-        ushort lane [[thread_index_in_threadgroup]]) {
-    if (!qwen4exp_qsa_value_shape(args) || args.query_heads != 16u
-            || group.x != 0u || group.y >= 2u || group.z >= args.query_count) return;
-    const uint query = group.z;
-    const uint first_head = group.y * 8u;
-    const uint sequence = args.start_position + query + 1u;
-    const bool valid = status[query] == 0 && selected_counts[query] == int(args.block_budget);
-    const uint count = valid ? args.block_budget * args.ratio + sequence % args.ratio : 0u;
-    const ulong head_base = ulong(query) * args.query_heads + first_head;
-    if (!valid || count == 0u || count > args.row_stride) {
-        for (uint h = 0u; h < 8u; ++h) output[(head_base + h) * 256u + lane] = 0.0f;
-        return;
-    }
-    float acc[8] = {};
-    const ulong id_base = ulong(query) * args.row_stride;
-    for (uint slot = 0u; slot < count; ++slot) {
-        const int position = token_ids[id_base + slot];
-        if (position < 0 || uint(position) >= args.cache_capacity
-                || uint(position) >= sequence) continue;
-        const float v = float(value_cache[(ulong(uint(position)) * 2u + group.y) * 256u + lane]);
-        #pragma clang loop unroll(full)
-        for (uint h = 0u; h < 8u; ++h) {
-            acc[h] += v * masses[(head_base + h) * args.row_stride + slot];
-        }
-    }
-    #pragma clang loop unroll(full)
-    for (uint h = 0u; h < 8u; ++h) {
-        const ulong head = head_base + h;
-        const float denom = denominators[head];
-        const float gate = 1.0f / (1.0f + exp(-query_gate_projection[head * 512u + 256u + lane]));
-        output[head * 256u + lane] = denom > 0.0f ? acc[h] / denom * gate : 0.0f;
-    }
 }

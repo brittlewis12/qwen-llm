@@ -17,6 +17,7 @@ fn selected_value_scope_is_released_full_selected_bands_only() {
         assert!(!product::eligible(g, start, 32, true));
     }
     for (heads, kv, dim, budget, ratio) in [
+        (16, 2, 256, 2048, 4),
         (24, 1, 256, 2048, 4),
         (24, 2, 128, 2048, 4),
         (24, 2, 256, 1024, 4),
@@ -32,17 +33,6 @@ fn selected_value_scope_is_released_full_selected_bands_only() {
         };
         assert!(!product::eligible(other, 2051, 32, true));
     }
-    let qwen4 = QwenSparseAttentionMetalGeometry {
-        query_heads: 16,
-        ..g
-    };
-    assert!(product::eligible(qwen4, 2051, 32, true));
-    assert!(
-        !product::geometry_qualified(qwen4),
-        "decode reuse remains GQA12"
-    );
-    assert!(!product::eligible(qwen4, 2050, 32, true));
-    assert!(!product::eligible(qwen4, 2051, 31, true));
     let oversized = QwenSparseAttentionMetalGeometry {
         capacity: i32::MAX as usize + 1,
         ..g

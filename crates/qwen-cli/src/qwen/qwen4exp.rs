@@ -642,7 +642,7 @@ pub(crate) fn run_qwen4exp_single_turn(
         .collect::<Result<Vec<_>>>()?;
     let stop_tokens = qwen4exp_stop_token_ids(gguf)?;
     validate_qwen4exp_stop_tokens(&stop_tokens, vocab_size)?;
-    let decode_options = qwen4exp_decode_options_for(gguf)?;
+    let decode_options = qwen4exp_decode_options_from_env()?;
     let layer_profile_enabled = qwen_llm::env_flag::read_default_off(QWEN4EXP_LAYER_PROFILE_ENV);
     let packed_profile_enabled =
         qwen_llm::env_flag::read_default_off(QWEN4EXP_PACKED_PREFILL_PROFILE_ENV);
@@ -686,10 +686,8 @@ pub(crate) fn run_qwen4exp_single_turn(
             )
         })
         .transpose()?;
-    let serial_prefill_only = crate::family_options::qwen4exp_packed_prefill_refused(gguf);
-    let packed_prefill_requested = !layer_profile_enabled
-        && !serial_prefill_only
-        && (packed_profile_enabled || prompt_tokens.len() > 1);
+    let packed_prefill_requested =
+        !layer_profile_enabled && (packed_profile_enabled || prompt_tokens.len() > 1);
     let mut preparation_ms = preparation_t0.elapsed().as_secs_f64() * 1e3;
     let prefill_request = if draft_plan.is_some() {
         "dflash_capture"

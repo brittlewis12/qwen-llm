@@ -110,7 +110,7 @@ impl Prepared {
             .and_then(|ids| (ids.len() == 1).then(|| u32::try_from(ids[0]).ok())?);
         let capacity = Qwen4ExpSessionCapacity::for_forward_limit(&config, context_limit)
             .context("derive Qwen3.8-Flash-Next resident session capacity")?;
-        let decode_options = crate::family_options::qwen4exp_decode_options_for(gguf)?;
+        let decode_options = crate::family_options::qwen4exp_decode_options_from_env()?;
         let qwen4 = if qwen4 {
             Some(Qwen4Serve {
                 tokenizer: std::sync::Arc::new(
@@ -347,16 +347,6 @@ impl FlashNextBackend {
                 plan,
                 prepared.decode_options,
                 if width > 1 { width } else { 0 },
-            )
-        } else if crate::family_options::qwen4exp_packed_prefill_refused(gguf) {
-            // The engine refuses packed prefill for this file's dtypes: the
-            // session carries no packed workspace and prefills serially.
-            Qwen4ExpLoadedModel::load_with_decode_options(
-                &ctx,
-                gguf,
-                prepared.capacity,
-                None,
-                prepared.decode_options,
             )
         } else {
             Qwen4ExpLoadedModel::load_with_adaptive_prefill(
@@ -957,7 +947,22 @@ fn prefill_segment(
             })
         })
         .map(|_| ());
-    map_prefill_result(result, checkpoint_abort)
+    map_prefill_result(result, checkpoint_abort)?;
+    log_prefill_route(runner);
+    Ok(())
+}
+
+fn log_prefill_route(runner: &Qwen4ExpTextRunner<'_, '_, '_>) {
+    if let Some(timing) = runner.last_prefill_timing() {
+        tracing::debug!(
+            target: "qwen_diag",
+            "serve prefill: family=qwen4exp tokens={} packed_tokens={} commands={} contains_selection={}",
+            timing.token_count,
+            timing.packed_token_count,
+            timing.command_count,
+            timing.contains_selection
+        );
+    }
 }
 
 /// Observe one existing full packed command near the end of a long segment.
@@ -992,6 +997,7 @@ fn prefill_ladder_segment(
         }
     }).map(|_|());
     map_prefill_result(result, checkpoint_abort)?;
+    log_prefill_route(runner);
     Ok(elapsed)
 }
 

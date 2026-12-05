@@ -1704,6 +1704,13 @@ fn encode_singleton_step(
     let projections = projections::try_encode(ctx, enc, input, weights, buffers)?;
     encode_singleton_router(ctx, enc, input, weights, buffers, projections)?;
     #[cfg(test)]
+    crate::qwen4exp_precision_probe::decisions::serial_moe(
+        ctx,
+        enc,
+        buffers.router_logits,
+        buffers.topk_ids,
+    )?;
+    #[cfg(test)]
     crate::qwen4exp_precision_probe::seam::serial_route(
         ctx,
         enc,
@@ -2218,6 +2225,16 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
     ) -> Result<(), Qwen4ExpMoeError> {
         self.encode_router(ctx, enc, layer, mixer, profile.as_deref_mut())?;
         self.encode_topk(ctx, enc, layer, mixer, profile.as_deref_mut())?;
+        #[cfg(test)]
+        crate::qwen4exp_precision_probe::decisions::packed_moe(
+            ctx,
+            enc,
+            layer,
+            self.tokens,
+            &self.views.router_logits,
+            &self.views.topk_ids,
+            &self.views.topk_weights,
+        )?;
         self.encode_bucket(ctx, enc, layer, mixer, profile.as_deref_mut())?;
         Ok(())
     }

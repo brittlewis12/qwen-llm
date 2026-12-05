@@ -3421,6 +3421,18 @@ fn encode_selected_index_primitives(
         query_count,
         false,
     )?;
+    #[cfg(test)]
+    if let Some(layer) = QWEN4EXP_QSA_CAPTURE_LAYER.get() {
+        crate::qwen4exp_precision_probe::decisions::packed_qsa(
+            ctx,
+            enc,
+            layer,
+            start_position,
+            query_count,
+            &views.scores,
+            &views.selected_blocks,
+        )?;
+    }
     encode_expand_ids_packed(
         ctx,
         enc,
@@ -4515,6 +4527,17 @@ fn encode_step_parts(
         }
         if visible_blocks > g.block_budget() {
             encode_select_blocks(ctx, enc, workspace, visible_blocks)?;
+            #[cfg(test)]
+            if let Some(layer) = QWEN4EXP_QSA_CAPTURE_LAYER.get() {
+                crate::qwen4exp_precision_probe::decisions::serial_qsa(
+                    ctx,
+                    enc,
+                    layer,
+                    position,
+                    &workspace.scores,
+                    &workspace.selected_blocks,
+                )?;
+            }
         } else {
             encode_fill_blocks(ctx, enc, workspace, visible_blocks, sequence_length)?;
         }

@@ -229,6 +229,19 @@ impl GdnInterior {
 }
 
 impl Probe {
+    pub(super) fn early_layer(&self, layer: u32) -> &[f32] {
+        assert!(layer < 4);
+        let index = STAGES
+            .iter()
+            .position(|&(l, phase, _, _)| l == layer && phase == Phase::LayerOutput)
+            .unwrap();
+        let bank = &self.stages[index];
+        assert_eq!(
+            bank.next.get() * HIDDEN * STREAMS,
+            bank.values.n_elements() as usize
+        );
+        read(&bank.values)
+    }
     fn new(
         model: &ReplayModel<'_>,
         count: usize,

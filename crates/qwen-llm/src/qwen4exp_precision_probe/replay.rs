@@ -23,6 +23,8 @@ use std::rc::Rc;
 
 #[path = "boundary.rs"]
 pub(crate) mod boundary;
+#[path = "decisions.rs"]
+pub(crate) mod decisions;
 #[path = "seam.rs"]
 pub(crate) mod seam;
 

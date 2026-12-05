@@ -380,9 +380,9 @@ pub struct Qwen4ExpTextSessionMetalWeights<'a> {
 }
 
 impl<'a> Qwen4ExpTextSessionMetalWeights<'a> {
-    /// Batched decode and DFlash still require the incumbent Flash-Next dtype
-    /// set. Singleton (including causal/GPU feedback) and packed prefill use
-    /// their ordinary dtype and pipeline validation.
+    /// DFlash still requires the incumbent Flash-Next dtype set.
+    /// Singleton, packed prefill and independent decode use the ordinary
+    /// family dtype and pipeline validation.
     pub(crate) fn require_incumbent_dtypes(
         &self,
         path: &str,
@@ -397,6 +397,35 @@ impl<'a> Qwen4ExpTextSessionMetalWeights<'a> {
             .chain(self.post_ple.iter().map(|block| block.moe))
         {
             crate::qwen4exp_moe::require_incumbent_routed_dtypes(moe, path)?;
+        }
+        Ok(())
+    }
+
+    /// The independent decoder shares the singleton embedding and routed
+    /// expert capabilities, not the narrower DFlash policy. Validate these
+    /// bindings before allocating device-input state or reserving a round.
+    pub(crate) fn require_batch_dtypes(&self) -> Result<(), Qwen4ExpTextSessionError> {
+        let embedding = self.zero_one.layer_zero.token_embedding.dtype;
+        if crate::qwen4exp_metal::token_embedding_kernel_name(embedding).is_none() {
+            return invalid(format!(
+                "batched decode does not support {embedding:?} token embeddings"
+            ));
+        }
+        for moe in [self.zero_one.layer_zero.moe, self.zero_one.layer_one_moe]
+            .into_iter()
+            .chain(self.post_ple.iter().map(|block| block.moe))
+        {
+            let gate = moe.routed_gate.dtype;
+            let up = moe.routed_up.dtype;
+            let down = moe.routed_down.dtype;
+            if !crate::qwen4exp_moe::ROUTED_GATE_UP_DTYPES.contains(&gate)
+                || gate != up
+                || !crate::qwen4exp_moe::ROUTED_DOWN_DTYPES.contains(&down)
+            {
+                return invalid(format!(
+                    "batched decode does not support routed expert dtypes (gate {gate:?}, up {up:?}, down {down:?})"
+                ));
+            }
         }
         Ok(())
     }
@@ -5193,7 +5222,7 @@ mod migrated_text_session_coverage {
     }
 
     #[test]
-    fn cpu_staged_decode_batch_refuses_scalar_dtypes_before_either_member_starts() {
+    fn cpu_staged_decode_batch_admits_qwen4_dtypes_and_refuses_unsupported_before_start() {
         let Some(ctx) = context() else { return };
         let fixture = SyntheticFixture::new(&ctx);
         let tail = TextSessionTailFixture::new(&ctx);
@@ -5224,6 +5253,26 @@ mod migrated_text_session_coverage {
         let last_moe = &mut k_quant.post_ple.last_mut().unwrap().moe;
         last_moe.routed_gate = &routed_gate;
         last_moe.routed_up = &routed_up;
+        iq4.require_batch_dtypes().unwrap();
+        k_quant.require_batch_dtypes().unwrap();
+        let unsupported_embedding = weight_quant(
+            &ctx,
+            HIDDEN * VOCAB,
+            vec![HIDDEN as u64, VOCAB as u64],
+            GgmlType::Q5_K,
+            HIDDEN,
+            17,
+        );
+        iq4.zero_one.layer_zero.token_embedding = &unsupported_embedding;
+        let mismatched_up = weight_quant(
+            &ctx,
+            HIDDEN * FFN * EXPERTS,
+            vec![HIDDEN as u64, FFN as u64, EXPERTS as u64],
+            GgmlType::Q5_K,
+            HIDDEN,
+            43,
+        );
+        k_quant.post_ple.last_mut().unwrap().moe.routed_up = &mismatched_up;
 
         let mut left =
             Qwen4ExpTextSessionMetalWorkspace::new_for_tests(&ctx, geometry.clone()).unwrap();
@@ -5235,13 +5284,10 @@ mod migrated_text_session_coverage {
             outputs: MetalTensor::zeros_f32(&ctx, vec![HIDDEN as u64, 2]).unwrap(),
         };
         for (weights, expected) in [
-            (
-                iq4,
-                "batched decode does not support IQ4_NL token embeddings",
-            ),
+            (iq4, "batched decode does not support Q5_K token embeddings"),
             (
                 k_quant,
-                "batched decode does not support routed K-quant experts",
+                "batched decode does not support routed expert dtypes",
             ),
         ] {
             let command = ctx.queue.commandBuffer().unwrap();

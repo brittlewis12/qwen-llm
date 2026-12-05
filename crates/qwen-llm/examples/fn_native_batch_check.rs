@@ -1,5 +1,6 @@
 //! Real independent states, full-vocabulary distribution witness and step costs.
-//! MODEL CODE PROSE DEPTH [STEPS=128] [WIDTHS=1,2,3,4] [FLAGS=profile,both,census].
+//! MODEL CODE PROSE DEPTH[,DEPTH,DEPTH,DEPTH] [STEPS=128] [WIDTHS=1,2,3,4] [FLAGS=profile,both,census,batch-loop-check].
+//! Four explicit depths admit mixed histories spanning the QSA selection frontier.
 //! `both` runs the listed widths ascending then descending; `profile` reports one
 //! dispatch census after the width measurements; `census` profiles one B=1 and
 //! one B=4 round and exits. Keep all heads/checkpoints in RAM.
@@ -20,7 +21,14 @@ fn lz(v: &[f32]) -> f64 {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<_> = std::env::args().collect();
-    let depth: usize = a[4].parse()?;
+    let depths: Vec<usize> = a[4].split(',').map(str::parse).collect::<Result<_, _>>()?;
+    let depths = match depths.as_slice() {
+        [depth] => std::array::from_fn(|i| depth + i * 17),
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return Err("provide one base depth or four explicit histories".into()),
+    };
+    let depth = depths[0];
+    let max_depth = *depths.iter().max().unwrap();
     let steps: usize = a.get(5).map_or(Ok(128), |s| s.parse())?;
     assert!(steps > 8, "need eight warm rounds plus retained rounds");
     let widths: Vec<usize> = a
@@ -49,12 +57,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ids = tok.encode(&texts[i % 2], false)?;
         assert!(!ids.is_empty());
         docs.push(
-            (0..depth + 512 + steps)
+            (0..max_depth + 512 + steps)
                 .map(|j| ids[(j + i * 157) % ids.len()] as u32)
                 .collect::<Vec<_>>(),
         );
     }
-    let extent = depth + 4096 + steps;
+    let extent = max_depth + 4096 + steps;
     let mut loaded = Qwen4ExpLoadedModel::load_with_adaptive_prefill(
         &ctx,
         &gg,
@@ -70,8 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         factory.create_runner(&ctx)?,
     ];
     let mut checkpoints = Vec::new();
+    let mut checkpoint_logits = Vec::new();
+    let mut histories = Vec::new();
     for (i, r) in runners.iter_mut().enumerate() {
-        r.prefill(&docs[i][..depth + i * 17])?;
+        r.prefill(&docs[i][..depths[i]])?;
         // Leave cached GPU input/control banks on every independent owner,
         // then hand those live histories to native B>1 decode below.
         r.generate_gpu_tokens(
@@ -81,8 +91,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             |_| true,
         )?;
         checkpoints.push(r.capture_snapshot()?);
+        checkpoint_logits.push(r.logits()?.to_vec());
+        histories.push(r.next_position());
     }
     let mut native = Qwen4ExpDecodeBatch::new(&runners[0], 4)?;
+    println!(
+        "{}",
+        serde_json::json!({"kind":"histories","requested":depths,"actual":histories})
+    );
+    if flags.split(',').any(|f| f == "batch-loop-check") {
+        let greedy = SamplingConfig {
+            temperature: 0.,
+            top_k: 0,
+            top_p: 1.,
+            min_p: 0.,
+            seed: 1,
+        };
+        let n = steps.min(16);
+        for width in widths.into_iter().filter(|&b| b >= 2) {
+            let restore = |runners: &mut [_]| -> Result<(), Box<dyn std::error::Error>> {
+                for i in 0..width {
+                    let r: &mut qwen_llm::qwen4exp_runtime::Qwen4ExpTextRunner<'_, '_, '_> =
+                        &mut runners[i];
+                    r.reset()?;
+                    r.restore_snapshot_with_logits(&checkpoints[i], &checkpoint_logits[i])?;
+                }
+                Ok(())
+            };
+            restore(&mut runners)?;
+            let mut expected = Vec::with_capacity(n);
+            for step in 0..n {
+                let ids: Vec<_> = (0..width).map(|i| docs[i][depths[i] + step]).collect();
+                let mut members: Vec<_> = runners[..width].iter_mut().collect();
+                expected.push(native.step_cpu_inputs(&mut members, &ids)?);
+            }
+            restore(&mut runners)?;
+            for (step, rows) in expected.iter().enumerate() {
+                let ids: Vec<_> = (0..width).map(|i| docs[i][depths[i] + step]).collect();
+                let mut members: Vec<_> = runners[..width].iter_mut().collect();
+                let actual = native.step_gpu_inputs(&mut members, &ids)?;
+                for i in 0..width {
+                    assert_eq!(
+                        bytemuck::cast_slice::<f32, u8>(&actual[i]),
+                        bytemuck::cast_slice::<f32, u8>(&rows[i]),
+                        "CPU vs GPU staging B={width} step={step} member={i}"
+                    );
+                }
+            }
+            restore(&mut runners)?;
+            let mut samplers = (0..width)
+                .map(|_| Sampler::new(greedy))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut loop_tokens = vec![Vec::new(); width];
+            let mut loop_rows = vec![Vec::new(); width];
+            let stats = native.generate_gpu_tokens(
+                &mut runners[..width].iter_mut().collect::<Vec<_>>(),
+                &mut samplers.iter_mut().collect::<Vec<_>>(),
+                &vec![n; width],
+                &vec![&[][..]; width],
+                |member, token, logits| {
+                    loop_tokens[member].push(token as u32);
+                    loop_rows[member].push(logits.to_vec());
+                    true
+                },
+            )?;
+            restore(&mut runners)?;
+            let mut samplers = (0..width)
+                .map(|_| Sampler::new(greedy))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut tokens = (0..width)
+                .map(|i| {
+                    samplers[i]
+                        .sample(&checkpoint_logits[i])
+                        .map(|s| s.token as u32)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for step in 0..n {
+                for i in 0..width {
+                    assert_eq!(loop_tokens[i].len(), n, "loop token extent");
+                    assert_eq!(
+                        loop_tokens[i][step], tokens[i],
+                        "batch-loop vs step_tokens B={width} step={step} member={i}"
+                    );
+                    assert_eq!(
+                        bytemuck::cast_slice::<f32, u8>(&loop_rows[i][step]),
+                        bytemuck::cast_slice::<f32, u8>(runners[i].logits()?.as_slice()),
+                        "batch-loop vs step_tokens logits B={width} step={step} member={i}"
+                    );
+                }
+                if step + 1 < n {
+                    tokens = native.step_tokens(
+                        &mut runners[..width].iter_mut().collect::<Vec<_>>(),
+                        &mut samplers.iter_mut().collect::<Vec<_>>(),
+                        &tokens,
+                    )?;
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({"kind":"native_batch_exact","width":width,
+                "histories":&histories[..width],"cpu_gpu_exact_rows":n*width,"loop_step_tokens_exact_rows":n*width,
+                "loop_stats":format!("{stats:?}")})
+            );
+        }
+        return Ok(());
+    }
     if loop_mode {
         // The checkpoint warm-up already left a healthy completed logits row;
         // snapshots carry causal state but not the GPU loop's logits-ready bit.
@@ -120,11 +233,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 r.restore_snapshot(s)?;
             }
             for step in 0..8 {
-                let tokens: Vec<_> = (0..width).map(|i| docs[i][depth + i * 17 + step]).collect();
+                let tokens: Vec<_> = (0..width).map(|i| docs[i][depths[i] + step]).collect();
                 let mut members: Vec<_> = runners[..width].iter_mut().collect();
                 native.step(&mut members, &tokens)?;
             }
-            let tokens: Vec<_> = (0..width).map(|i| docs[i][depth + i * 17 + 8]).collect();
+            let tokens: Vec<_> = (0..width).map(|i| docs[i][depths[i] + 8]).collect();
             qwen_llm::metal::dispatch_census_begin();
             let guard = qwen_llm::metal::dispatch_profile_begin(&ctx, 20_000)?;
             let mut members: Vec<_> = runners[..width].iter_mut().collect();
@@ -178,7 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for i in 0..width {
                 reference[i].push(
                     runners[i]
-                        .forward_token(docs[i][depth + i * 17 + step])?
+                        .forward_token(docs[i][depths[i] + step])?
                         .to_vec(),
                 );
             }
@@ -193,7 +306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut noise_exact = 0;
         for step in 0..8.min(steps) {
             for i in 0..width {
-                let v = runners[i].forward_token(docs[i][depth + i * 17 + step])?;
+                let v = runners[i].forward_token(docs[i][depths[i] + step])?;
                 assert_eq!(
                     bytemuck::cast_slice::<f32, u8>(v.as_slice()),
                     bytemuck::cast_slice::<f32, u8>(&reference[i][step])
@@ -207,9 +320,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let (mut dnll, mut kl, mut max_abs, mut exact, mut native_ms) = (0., 0., 0f64, 0, 0.);
         let mut per_member = vec![(0., 0.); width];
+        let mut exact_per_member = vec![0; width];
+        let mut top1_per_member = vec![0; width];
+        let top1 = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
         let mut hash = blake3::Hasher::new();
         for step in 0..steps {
-            let tokens: Vec<_> = (0..width).map(|i| docs[i][depth + i * 17 + step]).collect();
+            let tokens: Vec<_> = (0..width).map(|i| docs[i][depths[i] + step]).collect();
             let mut members: Vec<_> = runners[..width].iter_mut().collect();
             let t = Instant::now();
             let values = native.step(&mut members, &tokens)?;
@@ -220,16 +342,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let v = &values[i];
                 let r = &reference[i][step];
                 assert_eq!(v.len(), r.len());
-                assert!(v.iter().all(|x| x.is_finite()));
+                assert!(v.iter().chain(r).all(|x| x.is_finite()));
+                top1_per_member[i] += usize::from(top1(v) == top1(r));
                 let equal =
                     bytemuck::cast_slice::<f32, u8>(v) == bytemuck::cast_slice::<f32, u8>(r);
                 exact += usize::from(equal);
+                exact_per_member[i] += usize::from(equal);
                 hash.update(bytemuck::cast_slice(v));
                 if equal {
                     continue;
                 }
                 let (z, bz) = (lz(v), lz(r));
-                let target = docs[i][depth + i * 17 + step + 1] as usize;
+                let target = docs[i][depths[i] + step + 1] as usize;
                 let delta = (z - v[target] as f64) - (bz - r[target] as f64);
                 let divergence = r
                     .iter()
@@ -240,13 +364,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kl += divergence;
                 per_member[i].0 += delta;
                 per_member[i].1 += divergence;
-                for (&p, &q) in r.iter().zip(v) {
-                    max_abs = max_abs.max((p as f64 - q as f64).abs());
-                }
+                let error = qwen_llm::compare::report_max_abs_diff_f64(v, r);
+                assert!(error.is_finite(), "nonfinite batch comparison");
+                max_abs = max_abs.max(error);
             }
         }
         dnll /= (width * steps) as f64;
         kl /= (width * steps) as f64;
+        println!(
+            "{}",
+            serde_json::json!({"kind":"native_distribution","width":width,"histories":&histories[..width],
+            "steps":steps,"signed_dNLL":dnll,"mean_KL":kl,"bitwise_vectors":exact,
+            "member_exact":exact_per_member,"member_top1":top1_per_member,
+            "member_dNLL_KL":per_member.iter().map(|(d,k)|[d/steps as f64,k/steps as f64]).collect::<Vec<_>>()})
+        );
         for (i, (delta, divergence)) in per_member.iter_mut().enumerate() {
             *delta /= steps as f64;
             *divergence /= steps as f64;
@@ -312,7 +443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!(
             "{}",
-            serde_json::json!({"depth":depth,"width":width,"order":order,"steps":steps,"serial_step_ms":serial_ms/(steps-8) as f64,"native_step_ms":native_ms/(steps-8) as f64,"aggregate_speedup":serial_ms/native_ms,"signed_dNLL":dnll,"mean_KL":kl,"member_dNLL_KL":per_member,"max_logit_error":max_abs,"bitwise_vectors":exact,"noise_exact_vectors":noise_exact,"noise_dNLL":0.,"noise_KL":0.,"fork_exact":fork_exact,"stream_hash":hash.finalize().to_hex().to_string()})
+            serde_json::json!({"depth":depth,"histories":&histories[..width],"width":width,"order":order,"steps":steps,"serial_step_ms":serial_ms/(steps-8) as f64,"native_step_ms":native_ms/(steps-8) as f64,"aggregate_speedup":serial_ms/native_ms,"signed_dNLL":dnll,"mean_KL":kl,"member_dNLL_KL":per_member,"max_logit_error":max_abs,"bitwise_vectors":exact,"noise_exact_vectors":noise_exact,"noise_dNLL":0.,"noise_KL":0.,"fork_exact":fork_exact,"stream_hash":hash.finalize().to_hex().to_string()})
         );
     }
     if profile {
@@ -323,7 +454,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             r.restore_snapshot(s)?;
         }
         for step in 0..8 {
-            let tokens: Vec<_> = (0..4).map(|i| docs[i][depth + i * 17 + step]).collect();
+            let tokens: Vec<_> = (0..4).map(|i| docs[i][depths[i] + step]).collect();
             native.step(&mut runners.iter_mut().collect::<Vec<_>>(), &tokens)?;
         }
         let tokens: Vec<_> = runners

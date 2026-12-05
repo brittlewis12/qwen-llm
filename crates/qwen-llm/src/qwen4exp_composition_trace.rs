@@ -497,15 +497,19 @@ mod replay {
         let mut runner = loaded.create_runner(&ctx)?;
         assert_eq!(runner.packed_prefill_capacity(), None);
         assert!(!runner.gpu_token_loop_enabled());
-        let Err(error) = Qwen4ExpDecodeBatch::new(&runner, 2) else {
-            panic!("batch constructor admitted unqualified dtypes");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("batched decode does not support IQ4_NL token embeddings"),
-            "{error}"
-        );
+        if ctx.tensor_ops_status().is_available() {
+            // Dtype admission is independent of whether this serial witness
+            // actually exercises the batch.
+            Qwen4ExpDecodeBatch::new(&runner, 2)?;
+        } else {
+            let Err(error) = Qwen4ExpDecodeBatch::new(&runner, 2) else {
+                panic!("batch constructor admitted a device without TensorOps");
+            };
+            assert!(
+                error.to_string().contains("native batch requires M5"),
+                "{error}"
+            );
+        }
 
         let output = replay_output_path()?;
         let mut captures_path = output.as_os_str().to_os_string();

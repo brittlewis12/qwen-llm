@@ -137,7 +137,7 @@ pub(crate) fn generate(
     eos: &[&[i32]],
     mut emit: impl FnMut(usize, i32, &[f32]) -> bool,
 ) -> Result<BatchGpuDecodeStats, Qwen4ExpTextSessionError> {
-    weights.require_incumbent_dtypes("batched decode")?;
+    weights.require_batch_dtypes()?;
     let started = Instant::now();
     let b = members.len();
     if !(2..=4).contains(&b) {
@@ -431,7 +431,7 @@ pub(crate) fn step_gpu_inputs(
     device_tokens: &[MetalTensor],
     diagnostic: &mut [f64; 3],
 ) -> Result<Vec<Vec<f32>>, Qwen4ExpTextSessionError> {
-    weights.require_incumbent_dtypes("batched decode")?;
+    weights.require_batch_dtypes()?;
     let started = Instant::now();
     let b = members.len();
     if b < 2 || tokens.len() != b || device_tokens.len() < b {
@@ -547,7 +547,7 @@ pub(crate) fn step_gpu_tokens(
     uniforms: &[f32],
     diagnostic: &mut [f64; 3],
 ) -> Result<Vec<u32>, Qwen4ExpTextSessionError> {
-    weights.require_incumbent_dtypes("batched decode")?;
+    weights.require_batch_dtypes()?;
     let started = Instant::now();
     let b = members.len();
     if b < 2

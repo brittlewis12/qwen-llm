@@ -191,11 +191,19 @@ pub(super) fn try_encode(
 
 fn batch_eligible(ctx: &MetalContext, g: GatedDeltaNetMetalGeometry) -> bool {
     batch_members_selected()
-        && eligible(g)
+        && enabled()
         && prep_enabled()
-        && g.key_heads == 16
+        && crate::metal::mat_vec_f32_cooperative_enabled()
         && crate::metal::l2_pair_cooperative_enabled()
         && ctx.tensor_ops_status().is_available()
+        && g.head_dim == 128
+        && g.conv_kernel == 4
+        && g.hidden_size > 0
+        && g.hidden_size.is_multiple_of(16)
+        && g.key_heads > 0
+        && g.value_heads > 0
+        && g.key_heads.is_multiple_of(2)
+        && g.value_heads.is_multiple_of(4)
         && [CONTROLS_MEMBERS, PREP_MEMBERS].into_iter().all(|name| {
             ctx.pipeline(name).is_ok_and(|p| {
                 p.threadExecutionWidth() == 32
@@ -253,12 +261,18 @@ pub(super) fn encode_batch(
         n_in: u32,
         heads: u32,
         eps: f32,
+        key_heads: u32,
+        qkv_width: u32,
     }
     let args = Args {
-        n_in: 2560,
-        heads: 48,
+        n_in: g.hidden_size as u32,
+        heads: g.value_heads as u32,
         eps: g.eps,
+        key_heads: g.key_heads as u32,
+        qkv_width: g.conv_width() as u32,
     };
+    let controls_groups = g.value_heads / 2 + g.value_heads.div_ceil(4);
+    let prep_groups = (2 * g.key_heads + g.value_heads).div_ceil(4);
 
     enc.set_pipeline(&ctx.pipeline(CONTROLS_MEMBERS)?);
     enc.set_bytes(0, &args);
@@ -282,7 +296,7 @@ pub(super) fn encode_batch(
     enc.set_threadgroup_memory(0, 256);
     enc.dispatch(
         MTLSize {
-            width: 36,
+            width: controls_groups,
             height: 1,
             depth: b,
         },
@@ -307,7 +321,7 @@ pub(super) fn encode_batch(
     enc.set_threadgroup_memory(0, 0);
     enc.dispatch(
         MTLSize {
-            width: 20,
+            width: prep_groups,
             height: 1,
             depth: b,
         },

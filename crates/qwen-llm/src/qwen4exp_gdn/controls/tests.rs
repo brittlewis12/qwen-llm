@@ -180,3 +180,125 @@ fn fused_controls_match_separate_projections_and_decay_with_offsets_and_guards()
         assert!(pipeline(&ctx, small, false).unwrap().is_none());
     }
 }
+
+#[test]
+fn batch_controls_match_singleton_prepare_for_flash_next_and_qwen4() {
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    let _lease = crate::metal::acquire_metal_test_lease().expect("GPU test campaign lease");
+    if !ctx.tensor_ops_status().is_available() {
+        return;
+    }
+    let mut seed = 0x91e5_31ab_401f_7721u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % 20001) as f32 / 10000. - 1.
+    };
+    for (hidden, key_heads, value_heads, expected_ctrl_w, expected_prep_w) in
+        [(2560, 16, 48, 36, 20), (2048, 16, 32, 24, 16)]
+    {
+        let g =
+            GatedDeltaNetMetalGeometry::new(hidden, key_heads, value_heads, 128, 4, 1e-6).unwrap();
+        assert!(batch_eligible(&ctx, g));
+        let conv_w = g.conv_width();
+        let kw = g.key_width();
+        let bw: Vec<_> = (0..hidden * value_heads).map(|_| next() * 0.03).collect();
+        let aw: Vec<_> = (0..hidden * value_heads).map(|_| next() * 0.03).collect();
+        let dt: Vec<_> = (0..value_heads).map(|i| [-80., 0., 80.][i % 3]).collect();
+        let a: Vec<_> = (0..value_heads).map(|_| -next().abs()).collect();
+        let cv: Vec<_> = (0..conv_w * 4).map(|_| next() * 0.1).collect();
+        let f = |v: &[f32], shape| guarded(&ctx, v, shape);
+        let beta = f(&bw, vec![hidden as u64, value_heads as u64]);
+        let alpha = f(&aw, vec![hidden as u64, value_heads as u64]);
+        let dt = f(&dt, vec![value_heads as u64]);
+        let a = f(&a, vec![value_heads as u64]);
+        let conv = f(&cv, vec![4, conv_w as u64]);
+        let dummy = f(&[0.], vec![1]);
+        let weights = GatedDeltaNetMetalWeights {
+            geometry: g,
+            qkv: &dummy,
+            gate: &dummy,
+            beta: &beta,
+            alpha: &alpha,
+            a: &a,
+            dt_bias: &dt,
+            conv: &conv,
+            norm: &dummy,
+            output: &dummy,
+        };
+        let b = 3usize;
+        let mut inputs = Vec::with_capacity(b);
+        let mut batch_ws = Vec::with_capacity(b);
+        let mut serial_ws = Vec::with_capacity(b);
+        for m in 0..b {
+            let x: Vec<_> = (0..hidden)
+                .map(|i| {
+                    if m == 1 {
+                        if i % 2 == 0 { 1. } else { -1. }
+                    } else {
+                        next() * 3.
+                    }
+                })
+                .collect();
+            let current: Vec<_> = (0..conv_w).map(|_| next() * 3.).collect();
+            let past: Vec<_> = (0..conv_w * 3).map(|_| next() * 3.).collect();
+            inputs.push(f(&x, vec![hidden as u64]));
+            for target in [&mut batch_ws, &mut serial_ws] {
+                let mut w = GatedDeltaNetMetalWorkspace::new(&ctx, g).unwrap();
+                w.beta = f(&vec![f32::NAN; value_heads], vec![value_heads as u64]);
+                w.alpha = f(&vec![f32::NAN; value_heads], vec![value_heads as u64]);
+                w.decay = f(&vec![f32::NAN; value_heads], vec![value_heads as u64]);
+                w.qkv = f(&current, vec![conv_w as u64]);
+                w.conv_state = f(&past, vec![(3 * conv_w) as u64]);
+                w.qkv_conv = f(&vec![f32::NAN; conv_w], vec![conv_w as u64]);
+                w.query_norm = f(&vec![f32::NAN; kw], vec![kw as u64]);
+                w.key_norm = f(&vec![f32::NAN; kw], vec![kw as u64]);
+                target.push(w);
+            }
+        }
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        let input_refs: Vec<_> = inputs.iter().collect();
+        let mut batch_refs: Vec<_> = batch_ws.iter_mut().collect();
+        crate::metal::dispatch_census_begin();
+        assert!(encode_batch(&ctx, &enc, &input_refs, weights, &mut batch_refs).unwrap());
+        let census = crate::metal::dispatch_census_take();
+        assert_eq!(census.len(), 2);
+        assert_eq!(census[0].kernel, CONTROLS_MEMBERS);
+        assert_eq!(census[0].grid_width, expected_ctrl_w);
+        assert_eq!(census[1].kernel, PREP_MEMBERS);
+        assert_eq!(census[1].grid_width, expected_prep_w);
+        for (w, x) in serial_ws.iter().zip(&input_refs) {
+            encode_recurrence_prepare(&ctx, &enc, x, weights, w).unwrap();
+        }
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+        for (bw, sw) in batch_ws.iter().zip(&serial_ws) {
+            for (batch_t, serial_t) in [
+                (&bw.alpha, &sw.alpha),
+                (&bw.beta, &sw.beta),
+                (&bw.decay, &sw.decay),
+                (&bw.conv_state, &sw.conv_state),
+                (&bw.qkv_conv, &sw.qkv_conv),
+                (&bw.query_norm, &sw.query_norm),
+                (&bw.key_norm, &sw.key_norm),
+            ] {
+                assert_eq!(bits(batch_t), bits(serial_t));
+                guard(batch_t);
+            }
+        }
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        let mut unaligned = inputs[0].clone();
+        unaligned.offset += 4;
+        let bad_inputs = [&unaligned, &inputs[1], &inputs[2]];
+        assert!(!encode_batch(&ctx, &enc, &bad_inputs, weights, &mut batch_refs).unwrap());
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+    }
+}

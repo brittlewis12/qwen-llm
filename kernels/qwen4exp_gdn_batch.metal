@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct qwen4exp_gdn_batch_args { uint n_in; uint heads; float eps; };
+struct qwen4exp_gdn_batch_args { uint n_in; uint heads; float eps; uint key_heads; uint qkv_width; };
 
 // Member-axis GDN controls: the same beta/alpha projections and decay epilogue
 // as kernel_qwen4exp_gdn_controls_f32, with one threadgroup row per independent
@@ -124,7 +124,8 @@ kernel void kernel_qwen4exp_gdn_prep_members_f32(
     device float * knorm = member == 0 ? knorm0 : member == 1 ? knorm1 : member == 2 ? knorm2 : knorm3;
 
     const uint head = group * 4 + sg;
-    const uint width = 10240;
+    const uint width = args.qkv_width;
+    if (head >= 2u * args.key_heads + args.heads) return;
     float values[4];
     float ss = 0.0f;
     for (uint j = 0; j < 4; ++j) {
@@ -138,10 +139,10 @@ kernel void kernel_qwen4exp_gdn_prep_members_f32(
         ss += v * v;
         for (uint k = 0; k < 3; ++k) conv_state[k*width+c] = t[k+1];
     }
-    if (head < 32) {
+    if (head < 2u * args.key_heads) {
         ss = simd_sum(ss);
         const float scale = 1.0f / max(sqrt(ss), args.eps);
-        device float * out = head < 16 ? qnorm + head * 128 : knorm + (head-16) * 128;
+        device float * out = head < args.key_heads ? qnorm + head * 128 : knorm + (head - args.key_heads) * 128;
         for (uint j = 0; j < 4; ++j) out[lane+32*j] = values[j] * scale;
     }
 }

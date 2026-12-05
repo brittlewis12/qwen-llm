@@ -604,3 +604,165 @@ fn native_frontier_quality() {
         |out| packet(out, &artifact),
     );
 }
+
+/// Score the existing Qwen4 forced-ID corpus with the frontier NLL metric.
+/// Set QWEN_QWEN4_REPLAY_IDS, FLASH_PREFILL_MODEL and a new FLASH_PREFILL_OUT.
+/// Each packed command uses the ordinary planner; the final 64 input rows
+/// exercise causal singleton decode, rather than only packed readout.
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_frontier_quality() {
+    let ids =
+        std::fs::read_to_string(std::env::var_os("QWEN_QWEN4_REPLAY_IDS").expect("Qwen4 corpus"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert!(ids.len() > TARGETS && ids.iter().all(|&id| (id as usize) < VOCAB));
+    run_packet(
+        "qwen4.frontier_quality",
+        include_bytes!("frontier_quality.rs"),
+        json!({"tokens":ids.len(),"ids_sha256":sha256_u32_le(b"", &ids),
+               "nll_limit":LIMIT,"score":"all next-token targets",
+               "arms":["serial","packed+causal"]}),
+        |out| {
+            with_native_artifact_for_quality(out, |ctx, gguf, out| {
+                require(
+                    gguf.get_str("tokenizer.ggml.pre") == Some("qwen4"),
+                    "expected Qwen4",
+                )?;
+                let extent = (ids.len() + 8).max(2060);
+                with_native_runner(ctx, gguf, extent, 96 << 20, out, |r, out| {
+                    let mut totals = [0.0_f64; 2];
+                    let mut hits = [0_usize; 2];
+                    let mut counts = [0_usize; 2];
+                    let mut serial_greedy = Vec::new();
+                    for packed in [false, true] {
+                        let arm = usize::from(packed);
+                        r.reset()?;
+                        zero_persistent_state(r);
+                        r.configure_causal_executor(packed);
+                        r.configure_gpu_token_loop(packed);
+                        let packed_end = if packed { ids.len() - TARGETS } else { 0 };
+                        let mut score = |position: usize, row: &[f32]| -> PacketResult<()> {
+                            if let Some(&target) = ids.get(position + 1) {
+                                let (loss, top) = nll(row, target as usize)?;
+                                totals[arm] += loss;
+                                hits[arm] += usize::from(top == target as usize);
+                                counts[arm] += 1;
+                            }
+                            Ok(())
+                        };
+                        if packed {
+                            let ranges = r.prefill_command_ranges(0..packed_end)?;
+                            emit(
+                                out,
+                                json!({"event":"packed_plan","ranges":ranges.iter().map(|r|[r.start,r.end]).collect::<Vec<_>>() }),
+                            );
+                            let mut bank = r.allocate_row_logits_bank(
+                                ranges.iter().map(|range| range.len()).max().unwrap(),
+                            )?;
+                            for range in ranges {
+                                if range.len() == 1 {
+                                    let row = r.forward_token(ids[range.start])?;
+                                    score(range.start, row.as_slice())?;
+                                } else {
+                                    let sink = bank.sink(range.clone())?;
+                                    execute_qwen4exp_text_packed_with_row_outputs_sync(
+                                        r.ctx,
+                                        &ids[range.clone()],
+                                        r.ple_table,
+                                        &r.weights,
+                                        &mut r.workspace,
+                                        None,
+                                        Some(&sink),
+                                    )?;
+                                    let rows = sink.complete();
+                                    for (i, position) in range.clone().enumerate() {
+                                        score(position, rows.row(i).unwrap())?;
+                                    }
+                                }
+                                emit(
+                                    out,
+                                    json!({"event":"packed_chunk","end":range.end,"state":state(r)}),
+                                );
+                            }
+                        }
+                        for position in packed_end..ids.len() {
+                            let row = r.forward_token(ids[position])?;
+                            score(position, row.as_slice())?;
+                            if (position + 1) % 512 == 0 {
+                                emit(
+                                    out,
+                                    json!({"event":"progress","packed":packed,"position":position+1}),
+                                );
+                            }
+                        }
+                        require(counts[arm] == ids.len() - 1, "wrong scored row count")?;
+                        emit(
+                            out,
+                            json!({"event":"arm_complete","packed":packed,
+                        "mean_nll":totals[arm]/counts[arm] as f64, "hits":hits[arm],
+                        "scored_tokens":counts[arm],"state":state(r)}),
+                        );
+                        // Reference continuation used for an ordinary packed-prefill
+                        // sanity check on the same token history, even after a first
+                        // differing argmax (if any).
+                        if !packed && ids.len() > 2051 {
+                            for _ in 0..8 {
+                                let row = r.logits()?.to_vec();
+                                require(
+                                    row.iter().all(|v| v.is_finite()),
+                                    "nonfinite greedy reference",
+                                )?;
+                                let token = argmax(&row) as u32;
+                                serial_greedy.push((token, row));
+                                r.forward_token(token)?;
+                            }
+                        }
+                    }
+                    let delta = (totals[1] - totals[0]) / counts[0] as f64;
+                    emit(
+                        out,
+                        json!({"event":"quality_summary","serial_mean":totals[0]/counts[0] as f64,
+                    "packed_causal_mean":totals[1]/counts[1] as f64,"delta_nll":delta,
+                    "scored_tokens":counts[0],"within_ln_1_01":delta.abs()<=LIMIT}),
+                    );
+                    if !serial_greedy.is_empty() {
+                        r.reset()?;
+                        zero_persistent_state(r);
+                        r.prefill(&ids)?;
+                        let timing = r.last_prefill_timing().unwrap();
+                        require(
+                            timing.packed_token_count == ids.len()
+                                && timing.contains_selection
+                                && timing.command_count > 1,
+                            "sanity did not cross packed/selection boundaries",
+                        )?;
+                        emit(
+                            out,
+                            json!({"event":"sanity_prefill","commands":timing.command_count,"packed_tokens":timing.packed_token_count,
+                        "contains_selection":timing.contains_selection,"state":state(r)}),
+                        );
+                        for (step, (token, reference)) in serial_greedy.into_iter().enumerate() {
+                            let candidate = r.logits()?.to_vec();
+                            require(
+                                candidate.iter().all(|v| v.is_finite()),
+                                "nonfinite greedy candidate",
+                            )?;
+                            let top = argmax(&candidate) as u32;
+                            emit(
+                                out,
+                                json!({"event":"sanity_decode","step":step,"serial_top1":token,"packed_top1":top,
+                            "top1_agrees":token==top,"kl_serial_to_packed":kl(&reference,&candidate)}),
+                            );
+                            r.forward_token(token)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        },
+    );
+}

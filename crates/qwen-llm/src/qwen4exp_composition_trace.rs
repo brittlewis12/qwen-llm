@@ -619,20 +619,6 @@ mod replay {
                 row == bytemuck::cast_slice::<f32, u8>(logits.as_slice()),
                 "composition tracing changed logits at position {position}"
             );
-            if position == 0 && ids.len() > 1 {
-                runner.configure_causal_executor(true);
-                let Err(error) = runner.forward_token(ids[1]) else {
-                    panic!("causal forward admitted unqualified dtypes");
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("causal forward does not support IQ4_NL token embeddings"),
-                    "{error}"
-                );
-                runner.configure_causal_executor(false);
-                assert_eq!(runner.next_position(), 1);
-            }
         }
         eprintln!("All {} rows matched with capture disabled", ids.len());
         Ok(())

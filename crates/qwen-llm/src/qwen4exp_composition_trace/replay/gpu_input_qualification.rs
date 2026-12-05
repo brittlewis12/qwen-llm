@@ -58,12 +58,32 @@ pub(super) fn gpu_inputs() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     let mut runner = model.create_runner(&ctx)?;
+    for causal in [false, true] {
+        runner.reset()?;
+        runner.configure_causal_executor(causal);
+        runner.configure_gpu_token_loop(false);
+        eprintln!("GPU input qualification causal={causal}");
+        qualify_mode(&ctx, &mut runner, &ids, causal)?;
+    }
+    Ok(())
+}
+
+fn qualify_mode(
+    ctx: &MetalContext,
+    runner: &mut crate::qwen4exp_runtime::Qwen4ExpTextRunner<'_, '_, '_>,
+    ids: &[u32],
+    causal: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     dispatch_census_begin();
     let expected: Vec<Vec<f32>> = ids
         .iter()
         .enumerate()
         .map(|(position, &token)| {
-            replay_token(&mut runner, position, token).map(|row| row.to_vec())
+            if causal {
+                runner.forward_token(token).map(|row| row.to_vec())
+            } else {
+                replay_token(runner, position, token).map(|row| row.to_vec())
+            }
         })
         .collect::<Result<_, _>>()?;
     let cpu_census = dispatch_census_take();
@@ -75,7 +95,11 @@ pub(super) fn gpu_inputs() -> Result<(), Box<dyn std::error::Error>> {
             .any(|row| row.kernel.starts_with("kernel_qwen4exp_gpu_input"))
     );
     runner.reset()?;
-    replay_token(&mut runner, 0, ids[0])?;
+    if causal {
+        runner.forward_token(ids[0])?;
+    } else {
+        replay_token(runner, 0, ids[0])?;
+    }
     runner.configure_gpu_token_loop(true);
     // The last emitted ID is a carry and is never forwarded. The first
     // completed logits are from the CPU-staged seed at position zero.
@@ -85,7 +109,7 @@ pub(super) fn gpu_inputs() -> Result<(), Box<dyn std::error::Error>> {
         .map(|&id| id as i32)
         .collect();
     let device_tape = MetalTensor::from_bytes(
-        &ctx,
+        ctx,
         bytemuck::cast_slice(&tape),
         vec![tape.len() as u64],
         GgmlType::I32,

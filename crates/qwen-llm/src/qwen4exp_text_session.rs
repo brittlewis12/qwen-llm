@@ -380,8 +380,9 @@ pub struct Qwen4ExpTextSessionMetalWeights<'a> {
 }
 
 impl<'a> Qwen4ExpTextSessionMetalWeights<'a> {
-    /// Reject weights whose supported forward paths are narrower than the
-    /// incumbent Flash-Next dtype set.
+    /// Batched decode and DFlash still require the incumbent Flash-Next dtype
+    /// set. Singleton (including causal/GPU feedback) and packed prefill use
+    /// their ordinary dtype and pipeline validation.
     pub(crate) fn require_incumbent_dtypes(
         &self,
         path: &str,
@@ -2250,23 +2251,12 @@ fn validate_and_preflight_packed(
     }
 
     let views = packed.views(&workspace.geometry, tokens)?;
-    let embedding_dtype = weights.zero_one.layer_zero.token_embedding.dtype;
-    let dtype_probe = crate::qwen4exp_packed_prefill::packed_dtype_probe_enabled();
-    if embedding_dtype == GgmlType::IQ4_NL && !dtype_probe {
-        return invalid(
-            "packed prefill does not support IQ4_NL token embeddings; use scalar decode",
-        );
-    }
     require_projection(
         "packed token embedding",
         weights.zero_one.layer_zero.token_embedding,
         workspace.geometry.hidden_size(),
         workspace.geometry.vocab_size(),
-        if dtype_probe {
-            &[GgmlType::Q8_0, GgmlType::IQ4_XS, GgmlType::IQ4_NL]
-        } else {
-            &[GgmlType::Q8_0, GgmlType::IQ4_XS]
-        },
+        crate::qwen4exp_metal::TOKEN_EMBEDDING_DTYPES,
     )?;
     require_tensor(
         "packed token IDs",
@@ -2830,9 +2820,6 @@ fn validate_and_preflight(
     weights: &Qwen4ExpTextSessionMetalWeights<'_>,
     workspace: &Qwen4ExpTextSessionMetalWorkspace,
 ) -> Result<(), Qwen4ExpTextSessionError> {
-    if enc.causal_mode {
-        weights.require_incumbent_dtypes("causal forward")?;
-    }
     if workspace.state_poisoned {
         return invalid("workspace causal state is indeterminate; reset it before reuse");
     }
@@ -5284,7 +5271,7 @@ mod migrated_text_session_coverage {
     }
 
     #[test]
-    fn iq4_nl_packed_prefill_refuses_before_scalar_decode() {
+    fn iq4_nl_packed_prefill_matches_serial_and_causal_continuation() {
         let Some(ctx) = context() else { return };
         let mut fixture = SyntheticFixture::new(&ctx);
         let tail = TextSessionTailFixture::new(&ctx);
@@ -5301,33 +5288,49 @@ mod migrated_text_session_coverage {
             vec![HIDDEN as u64, VOCAB as u64],
             GgmlType::IQ4_NL,
         );
-        let weights = fixture.text_weights(&tail, &geometry);
-        let mut workspace =
+        let mut serial =
+            Qwen4ExpTextSessionMetalWorkspace::new_for_tests(&ctx, geometry.clone()).unwrap();
+        serial.causal_executor = false;
+        let mut packed =
             Qwen4ExpTextSessionMetalWorkspace::new_for_tests_with_packed(&ctx, geometry.clone())
                 .unwrap();
-        let command = ctx.queue.commandBuffer().unwrap();
-        let encoder = KernelEncoder::begin(&command);
-        let Err(error) = encode_qwen4exp_text_packed(
+        packed.causal_executor = true;
+        let tokens = [1, 7];
+        let mut expected = Vec::new();
+        for (position, &token) in tokens.iter().enumerate() {
+            (_, expected) = run_text_session(
+                &ctx,
+                &fixture,
+                &tail,
+                &geometry,
+                &mut serial,
+                token,
+                position,
+            );
+        }
+        let (_, actual) =
+            run_packed_text_session(&ctx, &fixture, &tail, &geometry, &mut packed, &tokens, 0);
+        assert_close("IQ4_NL packed logits", &actual, &expected, 5e-3);
+        let (_, expected) = run_text_session(
             &ctx,
-            &encoder,
-            &[1, 7],
-            0,
-            fixture.table.table(),
-            &weights,
-            &mut workspace,
-        ) else {
-            panic!("packed prefill admitted an IQ4_NL token embedding");
-        };
-        encoder.end();
-        assert!(
-            error
-                .to_string()
-                .contains("packed prefill does not support IQ4_NL token embeddings")
+            &fixture,
+            &tail,
+            &geometry,
+            &mut serial,
+            3,
+            tokens.len(),
         );
-        workspace.causal_executor = false;
-        let (_, logits) = run_text_session(&ctx, &fixture, &tail, &geometry, &mut workspace, 1, 0);
-        assert!(logits.iter().all(|value| value.is_finite()));
-        assert_eq!(workspace.committed_length(), 1);
+        let (_, actual) = run_text_session(
+            &ctx,
+            &fixture,
+            &tail,
+            &geometry,
+            &mut packed,
+            3,
+            tokens.len(),
+        );
+        assert_close("IQ4_NL packed to causal logits", &actual, &expected, 5e-3);
+        assert_eq!(packed.committed_length(), tokens.len() + 1);
     }
 
     #[test]

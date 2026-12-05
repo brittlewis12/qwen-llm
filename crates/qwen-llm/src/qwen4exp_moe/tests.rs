@@ -3840,7 +3840,7 @@ fn iq3_xxs_iq4_nl_and_q8_paths_match_nonzero_cpu_dequant() {
 }
 
 #[test]
-fn scalar_k_quant_expert_pairs_match_cpu_dequant() {
+fn scalar_and_packed_k_quant_expert_pairs_match_cpu_dequant() {
     use GgmlType::{Q4_K, Q5_K, Q6_K, Q8_0};
 
     let Some(ctx) = metal_context() else { return };
@@ -3912,12 +3912,9 @@ fn scalar_k_quant_expert_pairs_match_cpu_dequant() {
             shared_up: &shared_up,
             shared_down: &shared_down,
         });
-        let error = validate_packed_contract(&ctx, &input_gpu, weights, &packed, 2).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("packed prefill does not support routed K-quant experts")
-        );
+        let packed_input = tensor_f32(&ctx, &[input, input].concat(), vec![hidden as u64, 2]);
+        validate_packed_contract(&ctx, &packed_input, weights, &packed, 2).unwrap();
+        preflight_packed(&ctx, weights, 2).unwrap();
         let command = ctx.queue.commandBuffer().unwrap();
         let enc = KernelEncoder::begin(&command);
         drop(encode_qwen4exp_moe(&ctx, &enc, &input_gpu, weights, &mut workspace).unwrap());
@@ -3942,6 +3939,27 @@ fn scalar_k_quant_expert_pairs_match_cpu_dequant() {
                 3e-5,
             );
         }
+        let command = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&command);
+        let output = unsafe {
+            encode_qwen4exp_moe_packed_motor(&ctx, &enc, &packed_input, weights, &packed, 2)
+        }
+        .unwrap();
+        enc.end();
+        command.commit();
+        crate::metal::wait_completed(&command).unwrap();
+        assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+        assert_eq!(
+            read_i32(&packed.views(2).unwrap().topk_ids),
+            oracle.topk_ids.repeat(2)
+        );
+        assert_close(
+            &format!("{gate_dtype:?}/{down_dtype:?} packed output"),
+            &read_f32(&output),
+            &expected.output.repeat(2),
+            7e-4,
+            7e-4,
+        );
     }
 }
 

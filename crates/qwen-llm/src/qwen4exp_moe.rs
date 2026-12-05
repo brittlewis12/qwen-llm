@@ -3326,9 +3326,6 @@ pub(crate) fn validate_packed_contract(
     scratch: &Qwen4ExpMoePackedMotorScratch,
     tokens: usize,
 ) -> Result<(), Qwen4ExpMoeError> {
-    if !crate::qwen4exp_packed_prefill::packed_dtype_probe_enabled() {
-        require_incumbent_routed_dtypes(weights, "packed prefill")?;
-    }
     if tokens == 0 || tokens > scratch.capacity {
         return invalid(format!(
             "packed MoE token count {tokens} is outside capacity {}",

@@ -643,6 +643,15 @@ fn with_native_artifact(
     work: impl FnOnce(&MetalContext, &GgufFile, &mut std::fs::File) -> PacketResult<()>,
 ) -> PacketResult<()> {
     require(!cfg!(debug_assertions), "timing packet requires --release")?;
+    with_native_artifact_for_quality(out, work)
+}
+
+/// Same native artifact and production lease for correctness-only witnesses;
+/// unlike timing packets, these may use the repository's optimized test profile.
+fn with_native_artifact_for_quality(
+    out: &mut std::fs::File,
+    work: impl FnOnce(&MetalContext, &GgufFile, &mut std::fs::File) -> PacketResult<()>,
+) -> PacketResult<()> {
     require(
         std::env::var_os("MTL_DEBUG_LAYER").is_none(),
         "remove MTL_DEBUG_LAYER for timing",

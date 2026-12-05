@@ -169,6 +169,7 @@ struct capture_state {
     std::set<uint32_t> steps;  // empty: every step
     std::ofstream out;
     uint32_t step = 0;
+    uint32_t chunk_len = 1;
     uint64_t records = 0;
     std::map<std::string, uint64_t> per_name;
     // Occurrence of (step, layer, name): e.g. mHC controls run once per sub-block.
@@ -194,11 +195,42 @@ struct capture_state {
     }
 
     bool step_selected() const {
-        return steps.empty() || steps.count(step) != 0;
+        if (steps.empty()) return true;
+        for (uint32_t k = 0; k < chunk_len; ++k) {
+            if (steps.count(step + k) != 0) return true;
+        }
+        return false;
     }
 
     bool wants_exact(const std::string & base, int32_t layer) const {
         return any_layer_names.count(base) != 0 || exact_layer_names.count({base, layer}) != 0;
+    }
+
+    bool write_slice_record(
+        uint32_t rec_step,
+        const std::string & base,
+        int32_t layer,
+        ggml_type type,
+        const std::array<int64_t, 4> & slice_ne,
+        const char * data,
+        size_t slice_nbytes) {
+        const uint32_t occurrence = occurrences[{rec_step, layer, base}]++;
+        write_u32(out, rec_step);
+        write_u32(out, static_cast<uint32_t>(layer));
+        write_u32(out, occurrence);
+        write_u32(out, static_cast<uint32_t>(base.size()));
+        out.write(base.data(), static_cast<std::streamsize>(base.size()));
+        write_u32(out, static_cast<uint32_t>(type));
+        for (int i = 0; i < 4; ++i) write_i64(out, slice_ne[i]);
+        write_i64(out, static_cast<int64_t>(slice_nbytes));
+        out.write(data, static_cast<std::streamsize>(slice_nbytes));
+        ++records;
+        ++per_name[base];
+        recorded_meta meta;
+        meta.ggml_type = static_cast<int32_t>(type);
+        meta.ne = slice_ne;
+        seen[{rec_step, layer, base}].push_back(meta);
+        return true;
     }
 
     bool write_tensor_record(const std::string & base, int32_t layer, const ggml_tensor * tensor) {
@@ -212,24 +244,43 @@ struct capture_state {
                     (layer >= 0 ? ("-" + std::to_string(layer)) : "");
             return false;
         }
-        const uint32_t occurrence = occurrences[{step, layer, base}]++;
         std::vector<char> bytes(ggml_nbytes(tensor));
         ggml_backend_tensor_get(const_cast<ggml_tensor *>(tensor), bytes.data(), 0, bytes.size());
-        write_u32(out, step);
-        write_u32(out, static_cast<uint32_t>(layer));
-        write_u32(out, occurrence);
-        write_u32(out, static_cast<uint32_t>(base.size()));
-        out.write(base.data(), static_cast<std::streamsize>(base.size()));
-        write_u32(out, static_cast<uint32_t>(tensor->type));
-        for (int i = 0; i < 4; ++i) write_i64(out, tensor->ne[i]);
-        write_i64(out, static_cast<int64_t>(bytes.size()));
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        ++records;
-        ++per_name[base];
-        recorded_meta meta;
-        meta.ggml_type = static_cast<int32_t>(tensor->type);
-        for (int i = 0; i < 4; ++i) meta.ne[i] = tensor->ne[i];
-        seen[{step, layer, base}].push_back(meta);
+
+        if (chunk_len == 1) {
+            const std::array<int64_t, 4> ne = {tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]};
+            return write_slice_record(step, base, layer, tensor->type, ne, bytes.data(), bytes.size());
+        }
+
+        // Batched chunk: slice along the slowest non-trivial token axis (or flat ple_rows).
+        std::array<int64_t, 4> slice_ne = {tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]};
+        const int64_t T = static_cast<int64_t>(chunk_len);
+        if (base == "ple_rows" && slice_ne[1] == 1 && slice_ne[2] == 1 && slice_ne[3] == 1 && slice_ne[0] % T == 0) {
+            slice_ne[0] /= T;
+        } else if (slice_ne[3] == 1 && slice_ne[2] == T) {
+            slice_ne[2] = 1;
+        } else if (slice_ne[3] == 1 && slice_ne[2] == 1 && slice_ne[1] == T) {
+            slice_ne[1] = 1;
+        } else if (slice_ne[3] == T) {
+            slice_ne[3] = 1;
+        } else {
+            error = std::string("cannot slice batched capture ") + base +
+                    " with shape " + format_shape(slice_ne) + " for chunk_len=" + std::to_string(chunk_len);
+            return false;
+        }
+        if (bytes.size() % chunk_len != 0) {
+            error = std::string("batched capture byte size not divisible by chunk_len for ") + base;
+            return false;
+        }
+        const size_t slice_nbytes = bytes.size() / chunk_len;
+        for (uint32_t k = 0; k < chunk_len; ++k) {
+            const uint32_t rec_step = step + k;
+            if (!steps.empty() && steps.count(rec_step) == 0) continue;
+            if (!write_slice_record(rec_step, base, layer, tensor->type, slice_ne,
+                                    bytes.data() + static_cast<size_t>(k) * slice_nbytes, slice_nbytes)) {
+                return false;
+            }
+        }
         return true;
     }
 };
@@ -409,6 +460,7 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
         std::string tokens_file;
         uint32_t n_threads = 4;
         bool batched = false;
+        uint32_t batch_size = 0;  // 0 = serial (n_batch = n_ubatch = 1); >0 = chunked batched prefill
 
         while (!args.empty() && args[0].rfind("--", 0) == 0) {
             const std::string flag = args[0];
@@ -421,6 +473,10 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                 captures = std::string(cfg.default_captures ? cfg.default_captures : "") + "," + cfg.checkpoint_extra;
             } else if (flag == "--batch") {
                 batched = true;
+            } else if (flag == "--batch-size" && !args.empty()) {
+                batch_size = parse_u32(args[0]);
+                if (batch_size == 0) throw std::runtime_error("--batch-size must be >= 1");
+                args.erase(args.begin());
             } else if (flag == "--capture" && !args.empty()) {
                 use_default_captures = false;
                 captures = args[0];
@@ -457,13 +513,16 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
         if (args.size() < min_positional) {
             std::ostringstream usage;
             usage << "usage: " << cfg.binary_name
-                  << " [--batch] [--backend metal|cpu] [--threads N]"
+                  << " [--batch | --batch-size N] [--backend metal|cpu] [--threads N]"
                   << " [--capture NAME,... | --capture-default";
             if (cfg.checkpoint_extra != nullptr) usage << " | --capture-checkpoint";
             usage << "] [--capture-extra NAME,...] [--steps SPEC] [--logit-steps SPEC]"
                   << " [--tokens-file PATH] MODEL OUTPUT [ID...] (1.."
                   << cfg.max_tokens << " IDs)";
             throw std::runtime_error(usage.str());
+        }
+        if (batched && batch_size > 0) {
+            throw std::runtime_error("pass either --batch or --batch-size N, not both");
         }
         if (!tokens_file.empty() && args.size() > 2) {
             throw std::runtime_error("pass either --tokens-file or positional IDs, not both");
@@ -533,11 +592,15 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             tokens.push_back(static_cast<llama_token>(id));
         }
 
+        const uint32_t effective_batch = batched ? count : (batch_size > 0 ? batch_size : 1u);
         auto cp = llama_context_default_params();
         cp.n_ctx = std::max(256u, (count + 255u) / 256u * 256u);
-        // --batch: one llama_decode over every ID (batched prompt kernels).
-        cp.n_batch = batched ? count : 1;
-        cp.n_ubatch = batched ? count : 1;
+        if (effective_batch > cp.n_ctx) {
+            cp.n_ctx = (effective_batch + 255u) / 256u * 256u;
+        }
+        // --batch: one llama_decode over every ID; --batch-size N: chunked decode with n_batch = n_ubatch = N.
+        cp.n_batch = effective_batch;
+        cp.n_ubatch = effective_batch;
         cp.n_seq_max = 1;
         cp.n_threads = static_cast<int32_t>(n_threads);
         cp.n_threads_batch = static_cast<int32_t>(n_threads);
@@ -602,35 +665,51 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             ++written_logit_rows;
         };
 
-        auto batch = llama_batch_init(batched ? static_cast<int32_t>(count) : 1, 0, 1);
-        if (batched) {
-            batch.n_tokens = static_cast<int32_t>(count);
-            for (uint32_t i = 0; i < count; ++i) {
-                batch.token[i] = tokens[i];
-                batch.pos[i] = static_cast<llama_pos>(i);
-                batch.n_seq_id[i] = 1;
-                batch.seq_id[i][0] = 0;
-                batch.logits[i] = true;
+        double nll_sum = 0.0;
+        uint32_t nll_count = 0;
+        const auto accum_nll = [&](uint32_t i, const float * logits) {
+            if (i + 1 >= count) return;
+            double max_l = -INFINITY;
+            for (int32_t j = 0; j < vocab; ++j) {
+                const double v = static_cast<double>(logits[j]);
+                if (!std::isfinite(v)) throw std::runtime_error("nonfinite reference logits");
+                if (v > max_l) max_l = v;
+            }
+            double sum_exp = 0.0;
+            for (int32_t j = 0; j < vocab; ++j) {
+                sum_exp += std::exp(static_cast<double>(logits[j]) - max_l);
+            }
+            const double log_z = max_l + std::log(sum_exp);
+            const double target_l = static_cast<double>(logits[tokens[i + 1]]);
+            nll_sum += (log_z - target_l);
+            ++nll_count;
+        };
+
+        const uint32_t max_chunk = batched ? count : std::min(count, effective_batch);
+        auto batch = llama_batch_init(static_cast<int32_t>(max_chunk), 0, 1);
+        for (uint32_t offset = 0; offset < count; offset += max_chunk) {
+            const uint32_t cur_len = std::min(max_chunk, count - offset);
+            state->step = offset;
+            state->chunk_len = cur_len;
+            batch.n_tokens = static_cast<int32_t>(cur_len);
+            for (uint32_t k = 0; k < cur_len; ++k) {
+                batch.token[k] = tokens[offset + k];
+                batch.pos[k] = static_cast<llama_pos>(offset + k);
+                batch.n_seq_id[k] = 1;
+                batch.seq_id[k][0] = 0;
+                batch.logits[k] = true;
             }
             if (llama_decode(context.get(), batch) != 0) throw std::runtime_error("decode failed");
-            for (uint32_t i = 0; i < count; ++i) {
+            if (!state->error.empty()) throw std::runtime_error(state->error);
+            for (uint32_t k = 0; k < cur_len; ++k) {
+                const uint32_t i = offset + k;
+                const float * row_logits = (cur_len == 1)
+                    ? llama_get_logits_ith(context.get(), -1)
+                    : llama_get_logits_ith(context.get(), static_cast<int32_t>(k));
+                if (!row_logits) throw std::runtime_error("missing logits");
+                accum_nll(i, row_logits);
                 if (want_logits_at(i)) {
-                    write_logits(i, llama_get_logits_ith(context.get(), static_cast<int32_t>(i)));
-                }
-            }
-        } else {
-            batch.n_tokens = 1;
-            batch.n_seq_id[0] = 1;
-            batch.seq_id[0][0] = 0;
-            batch.logits[0] = true;
-            for (uint32_t i = 0; i < count; ++i) {
-                state->step = i;
-                batch.token[0] = tokens[i];
-                batch.pos[0] = static_cast<llama_pos>(i);
-                if (llama_decode(context.get(), batch) != 0) throw std::runtime_error("decode failed");
-                if (!state->error.empty()) throw std::runtime_error(state->error);
-                if (want_logits_at(i)) {
-                    write_logits(i, llama_get_logits_ith(context.get(), -1));
+                    write_logits(i, row_logits);
                 }
             }
         }
@@ -681,8 +760,21 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             manifest << (first ? "" : ", ") << '"' << json_escape(name) << "\": " << n;
             first = false;
         }
-        manifest << "}\n}\n";
+        manifest << "}";
+        if (nll_count > 0) {
+            std::ostringstream nll_ss;
+            nll_ss.precision(12);
+            nll_ss << (nll_sum / static_cast<double>(nll_count));
+            manifest << ",\n  \"teacher_forced_nll\": {\"count\": " << nll_count
+                     << ", \"mean\": " << nll_ss.str() << "}";
+        }
+        manifest << "\n}\n";
         manifest.close();
+        if (nll_count > 0) {
+            std::cerr << cfg.log_prefix << ": teacher_forced_mean_nll="
+                      << (nll_sum / static_cast<double>(nll_count))
+                      << " (" << nll_count << " transitions)\n";
+        }
         if (state->records) std::cerr << cfg.log_prefix << ": " << state->records << " capture records\n";
         context.reset();
         model.reset();

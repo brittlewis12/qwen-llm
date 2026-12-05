@@ -41,7 +41,18 @@ target/qwen4-oracle/bin/qwen4_oracle --capture-default \
   --steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
   --logit-steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
   --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal.bin
+
+# Batched prefill anchor (n_batch = n_ubatch = N, e.g. 512 or 2048; default stays serial n_batch = 1):
+target/qwen4-oracle/bin/qwen4_oracle --batch-size 512 --capture-default \
+  --steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
+  --logit-steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
+  --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal_b512.bin
 ```
+
+Every run records exact float64 `teacher_forced_nll` (`count` and `mean` over
+all `N - 1` next-token transitions) in `OUTPUT.manifest.json`. In batched mode
+(`--batch-size N`), per-step `GLMCAP01` captures are sliced along the token
+axis so they keep the exact same per-step record shapes as serial runs.
 
 ## Default capture set (`--capture-default`)
 

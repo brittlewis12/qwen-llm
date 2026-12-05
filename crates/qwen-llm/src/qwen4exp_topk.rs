@@ -29,7 +29,9 @@ pub(crate) fn supported(ctx: &MetalContext) -> Result<bool, Qwen4ExpMoeError> {
 }
 
 pub(super) fn eligible(n: usize, k: usize) -> bool {
-    (n, k) == (512, 10)
+    // One lane per expert, the tree rollback halves its active range, and
+    // both kernels have a 16-entry serial/softmax array.
+    (32..=512).contains(&n) && n.is_power_of_two() && (1..=16).contains(&k)
 }
 
 pub(crate) fn preflight(ctx: &MetalContext) -> Result<(), Qwen4ExpMoeError> {
@@ -60,9 +62,26 @@ pub(crate) fn encode_with_status(
     status: &MetalTensor,
 ) -> Result<(), Qwen4ExpMoeError> {
     validate_encoder(ctx, enc)?;
-    require_tensor("guarded top-k logits", logits, GgmlType::F32, &[512], false)?;
-    require_tensor("guarded top-k IDs", ids, GgmlType::I32, &[10], true)?;
-    require_tensor("guarded top-k weights", weights, GgmlType::F32, &[10], true)?;
+    let n = logits.shape.first().copied().unwrap_or(0) as usize;
+    let k = ids.shape.first().copied().unwrap_or(0) as usize;
+    if !eligible(n, k) {
+        return invalid("guarded top-k requires power-of-two N=32..512 and K=1..16");
+    }
+    require_tensor(
+        "guarded top-k logits",
+        logits,
+        GgmlType::F32,
+        &[n as u64],
+        false,
+    )?;
+    require_tensor("guarded top-k IDs", ids, GgmlType::I32, &[k as u64], true)?;
+    require_tensor(
+        "guarded top-k weights",
+        weights,
+        GgmlType::F32,
+        &[k as u64],
+        true,
+    )?;
     require_tensor("guarded top-k status", status, GgmlType::I32, &[1], true)?;
     let tensors = [
         ("logits", logits),
@@ -74,13 +93,13 @@ pub(crate) fn encode_with_status(
     require_disjoint(&tensors)?;
     preflight(ctx)?;
     enc.set_pipeline(&ctx.pipeline(kernel())?);
-    enc.set_bytes_slice(0, &[512u32, 10]);
+    enc.set_bytes_slice(0, &[n as u32, k as u32]);
     enc.set_tensor(1, logits);
     enc.set_tensor(2, ids);
     enc.set_tensor(3, weights);
     enc.set_tensor(4, status);
     for slot in 0..3 {
-        enc.set_threadgroup_memory(slot, 2048);
+        enc.set_threadgroup_memory(slot, n * 4);
     }
     enc.dispatch(
         objc2_metal::MTLSize {
@@ -89,7 +108,7 @@ pub(crate) fn encode_with_status(
             depth: 1,
         },
         objc2_metal::MTLSize {
-            width: 512,
+            width: n,
             height: 1,
             depth: 1,
         },
@@ -112,7 +131,9 @@ pub(crate) fn encode_members_with_status(
     if b != ids.len() || b != weights.len() || b != status.len() || !(2..=4).contains(&b) {
         return Ok(false);
     }
-    if kernel() != SIMD_KERNEL {
+    let n = logits[0].shape.first().copied().unwrap_or(0) as usize;
+    let k = ids[0].shape.first().copied().unwrap_or(0) as usize;
+    if kernel() != SIMD_KERNEL || !eligible(n, k) {
         return Ok(false);
     }
     validate_encoder(ctx, enc)?;
@@ -122,15 +143,21 @@ pub(crate) fn encode_members_with_status(
             "guarded top-k logits",
             logits[i],
             GgmlType::F32,
-            &[512],
+            &[n as u64],
             false,
         )?;
-        require_tensor("guarded top-k IDs", ids[i], GgmlType::I32, &[10], true)?;
+        require_tensor(
+            "guarded top-k IDs",
+            ids[i],
+            GgmlType::I32,
+            &[k as u64],
+            true,
+        )?;
         require_tensor(
             "guarded top-k weights",
             weights[i],
             GgmlType::F32,
-            &[10],
+            &[k as u64],
             true,
         )?;
         require_tensor("guarded top-k status", status[i], GgmlType::I32, &[1], true)?;
@@ -148,7 +175,7 @@ pub(crate) fn encode_members_with_status(
         return Ok(false);
     }
     enc.set_pipeline(&ctx.pipeline(MEMBERS_KERNEL)?);
-    enc.set_bytes_slice(0, &[512u32, 10]);
+    enc.set_bytes_slice(0, &[n as u32, k as u32]);
     for i in 0..4 {
         let j = i.min(b - 1);
         enc.set_tensor(1 + i, logits[j]);
@@ -157,7 +184,7 @@ pub(crate) fn encode_members_with_status(
         enc.set_tensor(13 + i, status[j]);
     }
     for slot in 0..3 {
-        enc.set_threadgroup_memory(slot, 2048);
+        enc.set_threadgroup_memory(slot, n * 4);
     }
     enc.dispatch(
         objc2_metal::MTLSize {
@@ -166,7 +193,7 @@ pub(crate) fn encode_members_with_status(
             depth: 1,
         },
         objc2_metal::MTLSize {
-            width: 512,
+            width: n,
             height: 1,
             depth: 1,
         },
@@ -179,22 +206,28 @@ mod tests {
     use super::*;
     use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
 
-    fn run(ctx: &MetalContext, kernel: &str, logits: &[f32]) -> (Vec<i32>, Vec<u32>, i32) {
+    fn run(
+        ctx: &MetalContext,
+        kernel: &str,
+        logits: &[f32],
+        k: usize,
+    ) -> (Vec<i32>, Vec<u32>, i32) {
+        let n = logits.len();
         let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let input = MetalTensor::from_bytes(ctx, &bytes, vec![512], GgmlType::F32).unwrap();
-        let ids = MetalTensor::zeros_i32(ctx, vec![10]).unwrap();
-        let weights = MetalTensor::zeros_f32(ctx, vec![10]).unwrap();
+        let input = MetalTensor::from_bytes(ctx, &bytes, vec![n as u64], GgmlType::F32).unwrap();
+        let ids = MetalTensor::zeros_i32(ctx, vec![k as u64]).unwrap();
+        let weights = MetalTensor::zeros_f32(ctx, vec![k as u64]).unwrap();
         let status = MetalTensor::zeros_i32(ctx, vec![1]).unwrap();
         let command = ctx.queue.commandBuffer().unwrap();
         let enc = KernelEncoder::begin(&command);
         enc.set_pipeline(&ctx.pipeline(kernel).unwrap());
-        enc.set_bytes_slice(0, &[512u32, 10]);
+        enc.set_bytes_slice(0, &[n as u32, k as u32]);
         enc.set_tensor(1, &input);
         enc.set_tensor(2, &ids);
         enc.set_tensor(3, &weights);
         enc.set_tensor(4, &status);
         for slot in 0..3 {
-            enc.set_threadgroup_memory(slot, 2048);
+            enc.set_threadgroup_memory(slot, n * 4);
         }
         enc.dispatch(
             objc2_metal::MTLSize {
@@ -203,7 +236,7 @@ mod tests {
                 depth: 1,
             },
             objc2_metal::MTLSize {
-                width: 512,
+                width: n,
                 height: 1,
                 depth: 1,
             },
@@ -219,7 +252,7 @@ mod tests {
                     .cast::<u8>()
                     .add(t.offset as usize)
                     .cast::<u32>(),
-                10,
+                k,
             )
             .to_vec()
         };
@@ -228,16 +261,17 @@ mod tests {
         (idx, read(&weights), word)
     }
 
-    fn run_serial(ctx: &MetalContext, logits: &[f32]) -> (Vec<i32>, Vec<u32>, i32) {
+    fn run_serial(ctx: &MetalContext, logits: &[f32], k: usize) -> (Vec<i32>, Vec<u32>, i32) {
+        let n = logits.len();
         let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let input = MetalTensor::from_bytes(ctx, &bytes, vec![512], GgmlType::F32).unwrap();
-        let ids = MetalTensor::zeros_i32(ctx, vec![10]).unwrap();
-        let weights = MetalTensor::zeros_f32(ctx, vec![10]).unwrap();
+        let input = MetalTensor::from_bytes(ctx, &bytes, vec![n as u64], GgmlType::F32).unwrap();
+        let ids = MetalTensor::zeros_i32(ctx, vec![k as u64]).unwrap();
+        let weights = MetalTensor::zeros_f32(ctx, vec![k as u64]).unwrap();
         let status = MetalTensor::zeros_i32(ctx, vec![1]).unwrap();
         let command = ctx.queue.commandBuffer().unwrap();
         let enc = KernelEncoder::begin(&command);
         crate::metal::encode_topk_logits_softmax_f32_status(
-            ctx, &enc, &input, &ids, &weights, &status, 512, 10,
+            ctx, &enc, &input, &ids, &weights, &status, n, k,
         )
         .unwrap();
         enc.end();
@@ -251,7 +285,7 @@ mod tests {
                     .cast::<u8>()
                     .add(t.offset as usize)
                     .cast::<u32>(),
-                10,
+                k,
             )
             .to_vec()
         };
@@ -300,12 +334,89 @@ mod tests {
         let mut inf = cases[1].clone();
         inf[400] = f32::INFINITY;
         cases.push(inf);
-        for (case, logits) in cases.iter().enumerate() {
-            let expected = run(&ctx, TREE_KERNEL, logits);
-            assert_eq!(run(&ctx, SIMD_KERNEL, logits), expected, "case {case} simd");
-            if logits.iter().all(|v| v.is_finite()) {
-                assert_eq!(run_serial(&ctx, logits), expected, "case {case} serial");
+        for (n, k) in [(512, 10), (256, 8), (32, 1), (64, 16)] {
+            for (case, logits) in cases.iter().enumerate() {
+                let logits = &logits[..n];
+                let expected = run(&ctx, TREE_KERNEL, logits, k);
+                assert_eq!(
+                    run(&ctx, SIMD_KERNEL, logits, k),
+                    expected,
+                    "N={n} K={k} case {case} simd"
+                );
+                if logits.iter().all(|v| v.is_finite()) {
+                    assert_eq!(
+                        run_serial(&ctx, logits, k),
+                        expected,
+                        "N={n} K={k} case {case} serial"
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    fn members_guarded_topk_matches_singleton_at_n256() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        let mut nonfinite = vec![0.0f32; 256];
+        nonfinite[111] = f32::INFINITY;
+        let rows = [
+            (0..256).map(|i| (i % 11) as f32 - 5.0).collect::<Vec<_>>(),
+            nonfinite,
+        ];
+        let logits: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                MetalTensor::from_bytes(&ctx, bytemuck::cast_slice(row), vec![256], GgmlType::F32)
+                    .unwrap()
+            })
+            .collect();
+        let ids: Vec<_> = (0..2)
+            .map(|_| MetalTensor::zeros_i32(&ctx, vec![8]).unwrap())
+            .collect();
+        let weights: Vec<_> = (0..2)
+            .map(|_| MetalTensor::zeros_f32(&ctx, vec![8]).unwrap())
+            .collect();
+        let status: Vec<_> = (0..2)
+            .map(|_| MetalTensor::zeros_i32(&ctx, vec![1]).unwrap())
+            .collect();
+        let command = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&command);
+        assert!(
+            encode_members_with_status(
+                &ctx,
+                &enc,
+                &logits.iter().collect::<Vec<_>>(),
+                &ids.iter().collect::<Vec<_>>(),
+                &weights.iter().collect::<Vec<_>>(),
+                &status.iter().collect::<Vec<_>>(),
+            )
+            .unwrap()
+        );
+        enc.end();
+        command.commit();
+        crate::metal::wait_completed(&command).expect("command buffer completed");
+        let bits = |t: &MetalTensor| unsafe {
+            std::slice::from_raw_parts(
+                t.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(t.offset as usize)
+                    .cast::<u32>(),
+                t.n_elements() as usize,
+            )
+            .to_vec()
+        };
+        for i in 0..2 {
+            let expected = run(&ctx, SIMD_KERNEL, &rows[i], 8);
+            assert_eq!(
+                bits(&ids[i]),
+                expected.0.iter().map(|&v| v as u32).collect::<Vec<_>>()
+            );
+            assert_eq!(bits(&weights[i]), expected.1);
+            assert_eq!(bits(&status[i]), vec![expected.2 as u32]);
         }
     }
 
@@ -321,7 +432,7 @@ mod tests {
             v
         }] {
             for kernel in [TREE_KERNEL, SIMD_KERNEL] {
-                let (ids, weights, status) = run(&ctx, kernel, &logits);
+                let (ids, weights, status) = run(&ctx, kernel, &logits, 10);
                 for (slot, &id) in ids.iter().enumerate() {
                     assert!((0..512).contains(&id), "{kernel} slot {slot} id {id}");
                     assert!(

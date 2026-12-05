@@ -523,7 +523,7 @@ kernel void kernel_qwen4exp_topk_guarded_f32(
         threadgroup int * red_idx [[threadgroup(2)]],
         uint tid [[thread_position_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
-    // The checked host fixes N512/K10/TG512. Keep fallback loop bounds dynamic.
+    // One thread per expert, with N a power of two (32..512).
     if (args.k == 0 || args.k > 16) return;
     const device uint * bits = reinterpret_cast<const device uint *>(logits);
     const bool nonfinite = simd_any((bits[tid] & 0x7f800000u) == 0x7f800000u);
@@ -531,7 +531,7 @@ kernel void kernel_qwen4exp_topk_guarded_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         int any = 0;
-        for (uint i = 0; i < 16; ++i) any |= red_idx[i];
+        for (uint i = 0; i < args.n / 32u; ++i) any |= red_idx[i];
         red_idx[0] = any;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -587,7 +587,7 @@ kernel void kernel_qwen4exp_topk_guarded_f32(
         red_val[tid] = available ? sh_score[tid] : -INFINITY;
         red_idx[tid] = available ? int(tid) : -1;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 256; stride > 0; stride >>= 1) {
+        for (uint stride = args.n / 2u; stride > 0; stride >>= 1) {
             if (tid < stride) {
                 const float cand_v = red_val[tid + stride];
                 const int cand_i = red_idx[tid + stride];
@@ -661,7 +661,7 @@ kernel void kernel_qwen4exp_topk_guarded_simd_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         int any = 0;
-        for (uint i = 0; i < 16; ++i) any |= red_idx[i];
+        for (uint i = 0; i < args.n / 32u; ++i) any |= red_idx[i];
         red_idx[0] = any;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -720,8 +720,8 @@ kernel void kernel_qwen4exp_topk_guarded_simd_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd == 0) {
-            const float cv = lane < 16 ? red_val[lane] : -INFINITY;
-            const int ci = lane < 16 ? red_idx[lane] : INT_MAX;
+            const float cv = lane < args.n / 32u ? red_val[lane] : -INFINITY;
+            const int ci = lane < args.n / 32u ? red_idx[lane] : INT_MAX;
             const float m2 = simd_max(cv);
             const int winner = simd_min(cv == m2 ? ci : INT_MAX);
             if (lane == 0) {
@@ -789,7 +789,7 @@ kernel void kernel_qwen4exp_topk_guarded_simd_members_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         int any = 0;
-        for (uint i = 0; i < 16; ++i) any |= red_idx[i];
+        for (uint i = 0; i < args.n / 32u; ++i) any |= red_idx[i];
         red_idx[0] = any;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -848,8 +848,8 @@ kernel void kernel_qwen4exp_topk_guarded_simd_members_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd == 0) {
-            const float cv = lane < 16 ? red_val[lane] : -INFINITY;
-            const int ci = lane < 16 ? red_idx[lane] : INT_MAX;
+            const float cv = lane < args.n / 32u ? red_val[lane] : -INFINITY;
+            const int ci = lane < args.n / 32u ? red_idx[lane] : INT_MAX;
             const float m2 = simd_max(cv);
             const int winner = simd_min(cv == m2 ? ci : INT_MAX);
             if (lane == 0) {

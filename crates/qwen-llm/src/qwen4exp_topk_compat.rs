@@ -2,9 +2,19 @@ use super::topk_screen::{allocation, f32s, fixtures, guarded, guards, oracle};
 use super::*;
 
 #[test]
-fn guarded_topk_geometry_is_narrow() {
-    assert!(guarded_topk::eligible(512, 10));
-    for (n, k) in [(256, 10), (512, 8), (513, 10), (0, 0)] {
+fn guarded_topk_geometry_matches_kernel_constraints() {
+    for (n, k) in [(512, 10), (256, 8), (32, 1), (64, 16)] {
+        assert!(guarded_topk::eligible(n, k));
+    }
+    for (n, k) in [
+        (16, 8),
+        (96, 8),
+        (513, 10),
+        (1024, 8),
+        (256, 17),
+        (256, 0),
+        (0, 0),
+    ] {
         assert!(!guarded_topk::eligible(n, k));
     }
 }

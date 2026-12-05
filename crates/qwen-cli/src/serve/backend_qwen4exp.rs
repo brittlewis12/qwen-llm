@@ -348,7 +348,7 @@ impl FlashNextBackend {
                 prepared.decode_options,
                 if width > 1 { width } else { 0 },
             )
-        } else if crate::qwen4exp::qwen4exp_packed_prefill_refused(gguf) {
+        } else if crate::family_options::qwen4exp_packed_prefill_refused(gguf) {
             // The engine refuses packed prefill for this file's dtypes: the
             // session carries no packed workspace and prefills serially.
             Qwen4ExpLoadedModel::load_with_decode_options(

@@ -143,17 +143,6 @@ pub(crate) fn qwen4exp_prompt_capability_failure(
     prompt_template::qwen4_prompt_capability_failure(family, gguf)
 }
 
-/// The engine refuses packed prefill (and batched decode) for files whose
-/// token embedding is IQ4_NL (`qwen4exp_packed_prefill`); such a file
-/// prefills on the serial path, token by token. The decision reads the header
-/// the same way the refusal does, and never tries packed first.
-pub(crate) fn qwen4exp_packed_prefill_refused(gguf: &GgufFile) -> bool {
-    gguf.tensors
-        .iter()
-        .find(|tensor| tensor.name == "token_embd.weight")
-        .is_some_and(|tensor| tensor.dtype == qwen_llm::tensor::GgmlType::IQ4_NL)
-}
-
 /// Admission for `run`, `serve` and `qwen info` chat: open for the qualified
 /// Qwen4 release only. Lens keeps [`qwen4exp_prompt_capability_failure`].
 pub(crate) fn qwen4exp_chat_admission_failure(
@@ -697,7 +686,7 @@ pub(crate) fn run_qwen4exp_single_turn(
             )
         })
         .transpose()?;
-    let serial_prefill_only = qwen4exp_packed_prefill_refused(gguf);
+    let serial_prefill_only = crate::family_options::qwen4exp_packed_prefill_refused(gguf);
     let packed_prefill_requested = !layer_profile_enabled
         && !serial_prefill_only
         && (packed_profile_enabled || prompt_tokens.len() > 1);

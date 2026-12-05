@@ -232,6 +232,17 @@ pub(crate) fn qwen4exp_decode_options_from_env() -> Result<Qwen4ExpDecodeOptions
     })
 }
 
+/// The engine refuses packed prefill (and batched decode) for files whose
+/// token embedding is IQ4_NL (`qwen4exp_packed_prefill`); such a file
+/// prefills on the serial path, token by token. The decision reads the header
+/// the same way the refusal does, and never tries packed first.
+pub(crate) fn qwen4exp_packed_prefill_refused(gguf: &qwen_llm::gguf::GgufFile) -> bool {
+    gguf.tensors
+        .iter()
+        .find(|tensor| tensor.name == "token_embd.weight")
+        .is_some_and(|tensor| tensor.dtype == qwen_llm::tensor::GgmlType::IQ4_NL)
+}
+
 /// [`qwen4exp_decode_options_from_env`] for a specific file. The causal
 /// executor refuses IQ4_NL token embeddings (like packed prefill and batched
 /// decode), so for such a file it defaults off, which selects the engine's
@@ -241,7 +252,7 @@ pub(crate) fn qwen4exp_decode_options_for(
 ) -> Result<Qwen4ExpDecodeOptions> {
     let mut options = qwen4exp_decode_options_from_env()?;
     if std::env::var_os(QWEN4EXP_CAUSAL_EXECUTOR_ENV).is_none()
-        && crate::qwen4exp::qwen4exp_packed_prefill_refused(gguf)
+        && qwen4exp_packed_prefill_refused(gguf)
     {
         options.causal_executor = false;
     }

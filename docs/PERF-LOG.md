@@ -6,6 +6,44 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-05 - Qwen4-35B-A3B M4 Max Baseline & Census: Two Shape Gates Cost 48% Of 8K Decode
+
+- **Machine & artifact:** Apple M4 Max (128 GB unified memory, no Metal 4 TensorOps), `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (2-shard `qwen4exp`, 40 trunk layers, H2048, 16 QSA heads, 256 experts top-8 F512). Release build `437b30e67` (clean `match` off `8339fbd95`, adding `qwen4-35b-a3b` with `lcpp = false` to `scripts/bench/models-families.toml`). Analysis and measurement only; no kernel or default changed.
+- **Method:** Quiet-machine windows under both build lock and Metal lease (`nice -n 0`, AC power, thermal/performance warnings unrecorded before and after every run, 88% free memory). `qwen-bench suite` (`--runs 3`, `--seed 1`, warmup enabled), `QWEN_FN_DECODE_DISPATCHES=1` at depth 8192 (8 timed tokens = two 4-token publication periods), and `QWEN4EXP_PACKED_PREFILL_PROFILE=1` at exact N=512 and N=2048 (natural prose; `packed_capacity=2048`, plus 3-command 4,071-token `qwen` diagnostic for `pp4096`).
+- **Family baseline (every sample):**
+
+  | Shape | Depth | Mean tok/s | Mean ms (ms/tok) | All 3 samples (tok/s) | Mode |
+  | --- | ---: | ---: | ---: | --- | --- |
+  | `pp512` | 0 | **929.202** | 551.01 (1.076) | 929.469, 928.622, 929.516 | `packed` |
+  | `pp2048` | 0 | **1069.171** | 1915.52 (0.935) | 1070.742, 1071.951, 1064.820 | `packed` |
+  | `pp4096` | 0 | **832.412** | 4926.60 (1.203) | 870.188, 827.598, 799.452 | `packed` |
+  | `tg128` | 0 | **43.290** | 2956.78 (23.100) | 43.301, 43.249, 43.321 | `forward_token+logits_copy` |
+  | `tg128` | 8192 | **31.876** | 4015.55 (31.371) | 31.873, 31.909, 31.846 | `forward_token+logits_copy` |
+  | `tg128` | 32768 | **30.891** | 4143.66 (32.372) | 30.904, 30.823, 30.944 | `forward_token+logits_copy` |
+
+- **Roofline & 8K decode census:** Active GGUF weights are **3,105.67 MB (2.892 GiB/tok)** (`3,124.92 MB` resident after F32 promotion of `hc_*_inject` and `ssm_alpha`/`ssm_beta`) plus **179.11 MB** 8K persistent state = **3,304.03 MB/tok**. Live streaming ceiling from the Q6_K LM head inside this run is **503.7 GB/s** (`417.18 MB / 0.828 ms`), giving a **6.17 ms (162 tok/s)** weight floor and **6.56 ms (152 tok/s)** weight+state floor (**7.76 ms / 129 tok/s** at the 400 GB/s nominal anchor). Dispatch profile (`1,444.5` dispatches/tok, 0 overflow): isolated kernel sum **31.320 ms** (span **33.211 ms**, instrumented wall **40.400 ms**) vs **31.371 ms** uninstrumented wall (**20.9%** of the live 504 GB/s floor; causal overlap hides ~1.5–2 ms of small-kernel latency, offsetting host encode + `logits.to_vec()`).
+
+  | Role (8K isolated census; shared Q8_0 grids kept explicit) | Calls | Iso ms | % wall | Payload MB | GB/s |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | QSA (attn + index + norm/rope/pool + K/V, excl. Q/O & BF16 idx) | 122.5 | **9.685** | 30.87% | 69.47 | 7.2 |
+  | Router + top-k (F32 router + 1-thread scalar top-k) | 80.0 | **7.584** | 24.18% | 83.89 | 11.1 |
+  | Shared-grid Q8_0 (`grid=4096`: GDN qkv, QSA q, HC up; `grid=1024`: out, shexp dn) | 201.0 | **5.404** | 17.22% | 1294.60 | 239.6 |
+  | Routed experts (`expert_native` Q4_K/Q5_K/Q6_K + `weighted_sum`) | 160.0 | **2.857** | 9.11% | 668.47 | 234.0 |
+  | HC (Q8_0 down + combine + norms + gated_mean + low_silu, excl. HC up) | 407.0 | **2.128** | 6.78% | 193.63 | 91.0 |
+  | GDN recurrence + controls + `attn_gate` (excl. qkv/out) | 240.0 | **1.820** | 5.80% | 418.78 | 230.1 |
+  | LM head (`mat_vec_q6_K_f32`) | 1.0 | **0.828** | 2.64% | 417.18 | 503.7 |
+  | Shared expert (`shared_swiglu_q8_0` + `dot_sigmoid` + `axpy`, excl. down) | 120.0 | **0.560** | 1.78% | 89.46 | 159.8 |
+  | BF16 projections (QSA idx Q/K 20× + PLE K/V 2×) + Other (91×) | 113.0 | **0.455** | 1.45% | 68.43 | 150.4 |
+  | **Total isolated kernels** | **1444.5** | **31.320** | **99.84%** | **3303.88** | **105.5** |
+
+  Top 5 kernels: `qsa_attention_softmax_value_f16` **7.730 ms** (10×, `grid=16`), `topk_logits_softmax_f32` **7.278 ms** (40×, **1 thread** `grid=1, thr=1`), `mat_vec_q8_0_f32_lcpp` **7.019 ms** (332×; `attn_gate` hits 401 GB/s while 81 HC up calls inside `grid=4096` imply ~2.22 ms / ~81 GB/s), `expert_native_q5_K_f32_split` **1.208 ms** (48×), `expert_native_q4_K_f32` **0.898 ms** (48×).
+- **Prefill stage profile:** Exact `N=2048` packed chunk (observer GPU/wall ratios 1.0014/1.0015 accepted, coverage 1.0000, bitwise logits): **1,938.20 ms GPU** (`1,942.68 ms` wall) — routed experts **538.4 ms (27.8%)**, GDN mixers **485.3 ms (25.0%)**, QSA mixers **219.3 ms (11.3%)**, F32 router **172.5 ms (8.9%; 4.312 ms/layer)**, HC reads **162.6 ms (8.4%)**, PLE **~162.4 ms (8.4%; `bootstrap_layers_zero_one` 247.30 ms)**, HC bridge/combine **92.9 ms (4.8%)**, serial bucketing **52.0 ms (2.7%)**, shared expert **44.4 ms (2.3%)**. A 4,071-token prompt runs 3 commands (`4,676.38 ms` GPU; `packed_contains_selection`): Chunk 3 (`2051..4071`, selected QSA) adds **~780–800 ms** over Chunk 1 because selected-range QSA kernels are gated on 24 heads.
+- **Ranked levers (existing kernels/gates audited, no code changed):**
+  - *Decode:* (1) **QSA split decode at 16 heads** (`qwen4exp_qsa.rs:420`, gated 24Q) **~7.0–7.2 ms** at 8K/32K; (2) **Guarded SIMD top-k at (256,8)** (`qwen4exp_topk.rs:32`, gated 512/10) **~6.9–7.0 ms** all depths; (3) **HC Q8_0 up-mix `k256`** (`qwen4exp_hc_up.rs:4`, gated 4/2560/320) **~1.5–2.0 ms**; (4) **A3B routed expert recipes** (`metal_forward/moe.rs` fused Q4_K swiglu, Q5_K `k512_r2` & Q6_K fused down+weighted_sum, -64 dispatches) **~0.9–1.2 ms**; (5) **Parallel QSA pool publish on M4** (`qwen4exp_qsa.rs:5197`, M5-only gate, no tensor ops) **~0.15–0.20 ms** amortized. GDN controls fusion (~0.2–0.3 ms) and FFN packets (~0.1–0.2 ms) are smaller on M4; `requires_exact_selected_q8_output` (`qwen4exp_qsa.rs:3543`, gated 6144/2560) is an exactness guard to extend.
+  - *Prefill (`pp4096`):* (1) **QSA selected-range 16-head kernels** (`selected_value.rs:31`, `prefill_reuse.rs:202`) **~550–700 ms**; (2) **A3B grouped-slot MoE prefill** (`metal/moe.rs`) **~400–700 ms**; (3) **M4 F32 SIMD MMA router (+ HC inject)** (`small_f32_mma.rs:45,62`) **~300–320 ms**; (4) **M4 F32-act SIMD MMA for PLE BF16** (`qwen4exp_ple_metal.rs`, reusing `qsa_index_mma` pattern) **~260–290 ms**; (5) **Parallel bucketing** (`qwen4exp_moe.rs:365`) **~70–84 ms**; (6) **QSA index MMA at K=2048** (`qsa_index_mma.rs:29`) **~60–100 ms**.
+- **Next:** Land decode levers 1 + 2 first (~14 ms/tok at 8K, projecting ~58–62 tok/s), then HC up-mix `k256` and A3B MoE decode/prefill recipes, plus the M4 prefill SIMD MMA and QSA 16-head gates.
+  [Full baseline, all 36 kernels, prefill tables and lever audit](bench/2026-12-05-qwen4-m4-baseline/README.md).
+
 ## 2026-11-15 - V4.1 Bitwise Root Index Reuse: Gate PASS, Default On
 
 - Four-query key reuse plus four independent key ranges preserves the

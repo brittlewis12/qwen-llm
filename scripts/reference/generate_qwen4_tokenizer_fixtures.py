@@ -30,6 +30,17 @@ undeclared parameters left as strings), and the parameters where the two
 differ. The detector's code runs unmodified; only the SGLang base classes it
 imports are stubbed.
 
+`parse_mutation_cases` is a differential set: base calls, reasoning and
+stop positions mutated (dropped, doubled and CRLF newlines, missing closing
+tags, a value containing a newline before `</parameter>`, a stop id at every
+position inside a call, budget truncation, control ids where they do not
+belong). Each case records the official parser's result or error and the
+result the native parser must produce, computed by a separate Python
+statement of the native policy built from the official regexes and the
+detector's coercion. A case where the two disagree must name the deliberate
+divergence (a closed vocabulary); an unexplained disagreement fails the
+generator.
+
 The generator also checks a finite certificate that merge-list BPE with the
 whole-piece lookup equals tiktoken's rank merging on any pre-token, and fails
 if it does not hold: merge products are unique and listed in increasing
@@ -752,6 +763,397 @@ def build_parse_cases(directory, tok, encoder, encoding, detector):
     return cases
 
 
+ENDOFTEXT_ID = 248044
+DIVERGENCES = {
+    # Official raised; the native parser returns what it parsed.
+    "partial_results",
+    # Official raised on a malformed call; the native parser goes on to later calls.
+    "continues_after_malformed_call",
+    # Official ran a call whose body had leftover text; native calls it malformed.
+    "leftover_text_malformed",
+    # `<|endoftext|>` is a stop natively and text to the official parser.
+    "endoftext_stop",
+    # Official runs a call whose function name or parameter key is empty or
+    # holds `<`, `>` or a line break (typically a dropped newline merging two
+    # tags); native calls it malformed.
+    "bad_identifier_malformed",
+    # A call over the configured byte limit is malformed natively.
+    "call_size_limit",
+    # Official drops text after a call; native reports it as a diagnostic.
+    "after_call_text_diagnostic",
+}
+
+
+def build_mutation_cases(tok, encoding, encoder, detector):
+    tools_norm = encoder._normalize_tools(PARSE_TOOLS)
+    declared = {t["function"]["name"] for t in tools_norm}
+
+    def props(name):
+        return detector._properties(name, tools_norm)
+
+    def piece(i):
+        return tok.model.decode_single_token_bytes(i)
+
+    def lossy(bs):
+        return bytes(bs).decode("utf-8", "replace")
+
+    def tokens(segments):
+        out = []
+        for text, special in segments:
+            out.extend(tok.tokenize_segment(text, allow_special=special))
+        return out
+
+    def policy_call(text, limit):
+        """Native call policy: the official patterns, then the body fully
+        accounted for, then schema coercion. Returns (call, None) or
+        (None, (kind, detail))."""
+        if limit is not None and len(text.encode("utf-8")) > limit:
+            return None, ("too_large", "over the limit")
+        m = encoding._TOOLCALL_RE.fullmatch(
+            encoding.TOOL_CALL_O + text + encoding.TOOL_CALL_C
+        )
+        if m is None:
+            return None, ("markup", "no match")
+        name, body = m.group("name"), m.group("body")
+        def identifier(text):
+            return text != "" and not any(c in text for c in "<>\n\r")
+
+        if not identifier(name):
+            return None, ("bad_identifier", "name")
+        previous = 0
+        pairs = []
+        for arg in encoding._PARAMETER_RE.finditer(body):
+            if body[previous : arg.start()].strip():
+                return None, ("leftover_text", body[previous : arg.start()])
+            previous = arg.end()
+            pairs.append((arg.group("key"), arg.group("value")))
+        if body[previous:].strip():
+            return None, ("leftover_text", body[previous:])
+        for key, _ in pairs:
+            if not identifier(key):
+                return None, ("bad_identifier", "key")
+        properties = props(name)
+        arguments, duplicates = {}, []
+        for key, raw in pairs:
+            if key in arguments and key not in duplicates:
+                duplicates.append(key)
+            arguments[key] = (
+                detector._decode_value(raw, properties[key]) if key in properties else raw
+            )
+        return {
+            "name": name,
+            "arguments": arguments,
+            "declared": name in declared,
+            "duplicate_keys": duplicates,
+        }, None
+
+    def policy(ids, start, limit):
+        state = {"body": "start", "reasoning": "reasoning", "content": "content"}[start]
+        reasoning = "" if start == "reasoning" else None
+        content, calls, malformed, details = "", [], [], []
+        after, after_total = "", ""
+        pending, call_bytes = bytearray(), bytearray()
+        stop = None
+
+        def flush():
+            nonlocal pending, reasoning, content, after
+            text = lossy(pending)
+            pending = bytearray()
+            if state == "reasoning":
+                reasoning = (reasoning or "") + text
+            elif state in ("content", "start"):
+                content += text
+            elif state == "aftercall":
+                after += text
+
+        def flush_all():
+            nonlocal after, after_total
+            flush()
+            if state == "aftercall" and after.strip():
+                after_total += after
+            after = ""
+
+        for i in ids:
+            if state == "start":
+                if i == THINK_OPEN_ID:
+                    state, reasoning = "reasoning", ""
+                    continue
+                state = "content"
+            if i in (IM_END_ID, ENDOFTEXT_ID):
+                if state != "incall":
+                    flush_all()
+                stop = i
+                break
+            if state == "reasoning" and i == THINK_CLOSE_ID:
+                flush_all()
+                state = "content"
+            elif state in ("content", "aftercall") and i == TOOL_OPEN_ID:
+                flush_all()
+                state, call_bytes = "incall", bytearray()
+            elif state == "incall" and i == TOOL_CLOSE_ID:
+                call, bad = policy_call(lossy(call_bytes), limit)
+                if bad is None:
+                    calls.append(call)
+                else:
+                    malformed.append(bad[0])
+                    details.append(bad[1])
+                state, call_bytes = "aftercall", bytearray()
+            elif state == "incall":
+                call_bytes += piece(i)
+            else:
+                pending += piece(i)
+        open_block = None
+        if state != "incall":
+            flush_all()
+        if state == "reasoning":
+            open_block = "think"
+        elif state == "incall":
+            open_block = "tool_call"
+        return {
+            "reasoning_content": reasoning,
+            "content": content or None,
+            "tool_calls": calls,
+            "malformed": malformed,
+            "malformed_details": details,
+            "after_call_text": after_total,
+            "termination": "exhausted" if stop is None else f"stop:{stop}",
+            "open_block": open_block,
+        }
+
+    def policy_error(result):
+        if result["malformed"]:
+            return "malformed_tool_call"
+        return {"think": "incomplete_think", "tool_call": "incomplete_tool_call"}.get(
+            result["open_block"]
+        )
+
+    pieces = {}
+    cases = []
+
+    def add(group, name, start, ids, limit=None):
+        official_ids = [THINK_OPEN_ID] + ids if start == "reasoning" else ids
+        try:
+            official = encoding.parse_assistant_response_ids(official_ids, tok)
+            official_kind = None
+        except ValueError as exc:
+            official = {"error": str(exc)}
+            official_kind = error_kind(str(exc))
+        expected = policy(ids, start, limit)
+        div = set()
+        got_error = policy_error(expected)
+        has_items = bool(
+            expected["reasoning_content"] or expected["content"] or expected["tool_calls"]
+        )
+        eot = expected["termination"] == f"stop:{ENDOFTEXT_ID}"
+        if eot:
+            # Official reads the id as text and carries on: nothing past it
+            # is comparable.
+            div.add("endoftext_stop")
+        elif official_kind is not None:
+            if got_error != official_kind:
+                raise RuntimeError(f"{name}: error kind {got_error} vs official {official_kind}")
+            if has_items:
+                div.add("partial_results")
+            if official_kind == "malformed_tool_call" and (
+                expected["tool_calls"] or len(expected["malformed"]) > 1
+            ):
+                div.add("continues_after_malformed_call")
+        else:
+            kinds = expected["malformed"]
+            explained = (
+                kinds.count("too_large")
+                + kinds.count("leftover_text")
+                + kinds.count("bad_identifier")
+            )
+            if "leftover_text" in kinds:
+                div.add("leftover_text_malformed")
+            if "bad_identifier" in kinds:
+                div.add("bad_identifier_malformed")
+            if len(kinds) != explained or expected["open_block"] is not None:
+                raise RuntimeError(f"{name}: unexplained native error {got_error}")
+        if "too_large" in expected["malformed"]:
+            div.add("call_size_limit")
+        if expected["after_call_text"]:
+            div.add("after_call_text_diagnostic")
+        coerced = []
+        if official_kind is None and not div:
+            if (
+                expected["reasoning_content"] != official["reasoning_content"]
+                or expected["content"] != official["content"]
+                or len(expected["tool_calls"]) != len(official["tool_calls"])
+            ):
+                raise RuntimeError(f"{name}: unexplained disagreement with the official parser")
+            for k, (got, want) in enumerate(zip(expected["tool_calls"], official["tool_calls"])):
+                if got["name"] != want["name"] or list(got["arguments"]) != list(want["arguments"]):
+                    raise RuntimeError(f"{name}: call {k} differs structurally")
+                for key, value in got["arguments"].items():
+                    if value != want["arguments"][key] or type(value) is not type(want["arguments"][key]):
+                        coerced.append(f"{k}.{key}")
+        expected.pop("malformed_details")
+        for i in ids:
+            pieces[str(i)] = piece(i).hex()
+        cases.append(
+            {
+                "name": f"{group}/{name}",
+                "group": group,
+                "start": start,
+                "tools": PARSE_TOOLS,
+                "max_call_bytes": limit,
+                "ids": ids,
+                "official": official,
+                "expected": expected,
+                "divergence": sorted(div),
+                "coerced": coerced,
+            }
+        )
+
+    # ---- base material ------------------------------------------------------
+    inner = (
+        "\n<function=get_weather>\n"
+        "<parameter=city>\nParis\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n"
+        "</function>\n"
+    )
+
+    def call_from(text):
+        return [("<tool_call>", True), (text, False), ("</tool_call>", True)]
+
+    def with_call(text, before="Looking.", after=()):
+        return tokens(
+            [(before, False)] + call_from(text) + list(after) + [("<|im_end|>", True)]
+        )
+
+    add("baseline", "one_call", "content", with_call(inner))
+    add("baseline", "reasoning_call", "reasoning",
+        tokens([("hm", False), ("</think>", True)] + call_from(inner) + [("<|im_end|>", True)]))
+
+    # ---- newline mutations: every newline dropped, doubled, made CRLF --------
+    spots = [i for i, c in enumerate(inner) if c == "\n"]
+    for n, at in enumerate(spots):
+        add("newline", f"drop_{n}", "content", with_call(inner[:at] + inner[at + 1 :]))
+        add("newline", f"double_{n}", "content", with_call(inner[:at] + "\n\n" + inner[at + 1 :]))
+        add("newline", f"crlf_{n}", "content", with_call(inner[:at] + "\r\n" + inner[at + 1 :]))
+
+    # ---- missing or damaged markup -------------------------------------------
+    damage = {
+        "no_function_close": inner.replace("</function>\n", ""),
+        "no_function_close_newline": inner.replace("</function>\n", "</function>"),
+        "no_first_parameter_close": inner.replace("Paris\n</parameter>\n", "Paris\n", 1),
+        "no_last_parameter_close": inner.replace("3\n</parameter>\n", "3\n"),
+        "no_function_line": inner.replace("<function=get_weather>\n", ""),
+        "unterminated_function_line": inner.replace("<function=get_weather>", "<function=get_weather"),
+        "empty_function_name": inner.replace("get_weather", ""),
+        "name_with_spaces": inner.replace("get_weather", " get_weather "),
+        "no_parameters": "\n<function=get_weather>\n</function>\n",
+        "junk_only": "\nnot a call at all",
+        "empty_call": "",
+        "parameter_without_equals": inner.replace("<parameter=city>", "<parameter city>"),
+        "key_with_gt": inner.replace("<parameter=city>", "<parameter=ci>ty>"),
+        "indented_parameter": inner.replace("<parameter=days>", " <parameter=days>"),
+        "junk_between_parameters": inner.replace("</parameter>\n<parameter=days>", "</parameter>\nnote\n<parameter=days>"),
+        "junk_before_parameters": inner.replace("<function=get_weather>\n", "<function=get_weather>\nnote\n"),
+        "junk_after_parameters": inner.replace("</function>", "note\n</function>"),
+        "duplicate_key": inner.replace("<parameter=days>\n3", "<parameter=city>\nOslo"),
+        "unknown_function": inner.replace("get_weather", "format_disk"),
+        "empty_value": inner.replace("\nParis\n", "\n\n"),
+        "value_trailing_cr": inner.replace("Paris", "Paris\r"),
+        "crlf_throughout": inner.replace("\n", "\r\n"),
+    }
+    for name, text in damage.items():
+        add("markup", name, "content", with_call(text))
+
+    # ---- a value that contains "\n</parameter>" ---------------------------------
+    tail = "\n<function=get_weather>\n<parameter=city>\n{}\n</parameter>\n</function>\n"
+    for name, value in {
+        "tail_text": "A\n</parameter>\nrm -rf /",
+        "tail_then_parameter": "A\n</parameter>\n<parameter=days>\n99",
+        "value_is_only_the_close": "\n</parameter>",
+        "close_without_newline_is_fine": "A</parameter>B",
+        "close_with_space_is_fine": "A\n </parameter>",
+        "whole_call_spelled": "</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=x>",
+    }.items():
+        add("value_close", name, "content", with_call(tail.format(value)))
+
+    # ---- a stop id at every position inside a call --------------------------------
+    full = with_call(inner, before="")[:-1]
+    open_at = full.index(TOOL_OPEN_ID)
+    for k in range(open_at + 1, len(full)):
+        add("stop_in_call", f"im_end_at_{k - open_at}", "content", full[:k] + [IM_END_ID] + full[k:])
+    for k in (open_at + 3, len(full) - 2):
+        add("stop_in_call", f"endoftext_at_{k - open_at}", "content", full[:k] + [ENDOFTEXT_ID] + full[k:])
+    add("stop_in_call", "im_end_after_close", "content", full + [IM_END_ID, 1, 2, 3])
+
+    # ---- budget truncation: no stop id ---------------------------------------------
+    think = tokens([("Let me think about it carefully.", False), ("</think>", True), ("Answer.", False)])
+    for k in (0, 1, 3, 5, len(think) - 3):
+        add("budget", f"reasoning_cut_{k}", "reasoning", think[:k])
+    everything = tokens(
+        [("hm", False), ("</think>", True), ("Okay.", False)] + call_from(inner) + call_from(inner)
+    )
+    open_second = len(everything) - (len(tokens(call_from(inner))))
+    for k in (open_second, open_second + 1, open_second + 4, open_second + 12, len(everything) - 1, len(everything)):
+        add("budget", f"second_call_cut_{k - open_second}", "reasoning", everything[:k])
+    emoji = tok.tokenize_segment("ok \U0001f600", allow_special=False)
+    if len(emoji) > 2:
+        add("budget", "cut_inside_a_character", "content", emoji[:-1])
+
+    # ---- control ids where they do not belong -----------------------------------------
+    add("control", "tool_call_inside_reasoning", "reasoning",
+        tokens([("plan ", False), ("<tool_call>", True), ("x", False), ("</think>", True), ("done", False), ("<|im_end|>", True)]))
+    add("control", "call_without_think_close", "reasoning",
+        tokens([("plan", False)] + call_from(inner) + [("<|im_end|>", True)]))
+    add("control", "think_never_closed_then_stop", "reasoning",
+        tokens([("plan", False), ("<|im_end|>", True)]))
+    add("control", "think_open_in_reasoning", "reasoning",
+        tokens([("a ", False), ("<think>", True), (" b", False), ("</think>", True), ("c", False), ("<|im_end|>", True)]))
+    add("control", "think_open_in_content", "content",
+        tokens([("a ", False), ("<think>", True), (" b", False), ("<|im_end|>", True)]))
+    add("control", "think_close_in_content", "content",
+        tokens([("a ", False), ("</think>", True), (" b", False), ("<|im_end|>", True)]))
+    add("control", "second_think_close", "reasoning",
+        tokens([("a", False), ("</think>", True), ("b", False), ("</think>", True), ("c", False), ("<|im_end|>", True)]))
+    add("control", "tool_close_in_content", "content",
+        tokens([("a ", False), ("</tool_call>", True), (" b", False), ("<|im_end|>", True)]))
+    add("control", "tool_open_inside_call", "content",
+        tokens([("<tool_call>", True), ("\n<function=get_weather>\n", False), ("<tool_call>", True), (inner[26:], False), ("</tool_call>", True), ("<|im_end|>", True)]))
+    add("control", "think_ids_inside_call", "content",
+        tokens([("<tool_call>", True), ("\n<function=get_weather>\n<parameter=city>\n", False), ("<think>", True), ("</think>", True), ("\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("<|im_end|>", True)]))
+    add("control", "special_text_ids_in_value", "content",
+        tokens([("<tool_call>", True), ("\n<function=get_weather>\n<parameter=city>\n", False), ("<|im_start|>", True), ("<|vision_pad|>", True), ("\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("<|im_end|>", True)]))
+    add("control", "text_after_call", "content",
+        with_call(inner, after=[("Hope that helps!", False)]))
+    add("control", "whitespace_after_call", "content",
+        with_call(inner, after=[("\n\n", False)]))
+    add("control", "text_between_calls", "content",
+        tokens(call_from(inner) + [("and then", False)] + call_from(inner) + [("<|im_end|>", True)]))
+    add("control", "adjacent_calls", "content",
+        tokens(call_from(inner) + call_from(inner.replace("Paris", "Oslo")) + [("<|im_end|>", True)]))
+    add("control", "malformed_then_valid", "content",
+        tokens(call_from("\njunk") + call_from(inner) + [("<|im_end|>", True)]))
+    add("control", "valid_then_malformed", "content",
+        tokens(call_from(inner) + call_from("\njunk") + [("<|im_end|>", True)]))
+    add("control", "two_malformed", "content",
+        tokens(call_from("\njunk") + call_from(inner.replace("</function>\n", "")) + [("<|im_end|>", True)]))
+    add("control", "body_without_think", "body", with_call(inner))
+    add("control", "body_think_then_call", "body",
+        tokens([("<think>", True), ("r", False), ("</think>", True)] + call_from(inner) + [("<|im_end|>", True)]))
+    add("control", "empty_response", "content", [])
+    add("control", "only_stop", "content", [IM_END_ID])
+    add("control", "empty_reasoning_then_stop", "reasoning", tokens([("</think>", True), ("<|im_end|>", True)]))
+    add("control", "history_end_newline", "body",
+        tokens([("<think>", True), ("</think>", True), ("hi", False), ("<|im_end|>", True), ("\n", True)]))
+
+    # ---- the call byte limit ---------------------------------------------------------------
+    size = len(inner.encode())
+    add("limit", "exactly_at_limit", "content", with_call(inner), limit=size)
+    add("limit", "one_over_limit", "content", with_call(inner), limit=size - 1)
+    add("limit", "oversize_then_valid", "content",
+        tokens(call_from(inner.replace("Paris", "P" * 400)) + call_from(inner) + [("<|im_end|>", True)]), limit=size + 100)
+    add("limit", "unclosed_oversize", "content",
+        tokens([("<tool_call>", True), ("\n<function=get_weather>\n<parameter=city>\n" + "z" * 300, False), ("<|im_end|>", True)]), limit=64)
+    return {"pieces": pieces, "cases": cases}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -849,6 +1251,8 @@ def main():
     encoding = sys.modules[f"{tok.__class__.__module__.rsplit('.', 1)[0]}.encoding_qwen4"]
     parse_cases = build_parse_cases(directory, tok, encoder, encoding, detector)
 
+    mutation_cases = build_mutation_cases(tok, encoding, encoder, detector)
+
     record = {
         "generator": {
             "transformers": transformers.__version__,
@@ -876,10 +1280,11 @@ def main():
         "special_slots": special_slots,
         "chat_cases": chat_cases,
         "parse_cases": parse_cases,
+        "parse_mutation_cases": mutation_cases,
     }
     OUTPUT.write_text(json.dumps(record, indent=1, ensure_ascii=True) + "\n")
     print(
-        f"wrote {OUTPUT.relative_to(ROOT)}: {len(cases)} tokenizer cases, {len(chat_cases)} chat cases, {len(parse_cases)} parse cases"
+        f"wrote {OUTPUT.relative_to(ROOT)}: {len(cases)} tokenizer cases, {len(chat_cases)} chat cases, {len(parse_cases)} parse cases, {len(mutation_cases['cases'])} mutation cases"
     )
 
 

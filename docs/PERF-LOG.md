@@ -36,6 +36,23 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   + F32 router (`~4.2 ms`), routed experts (`~4.0 ms`). No shared/singleton kernels
   touched; Flash-Next routes unchanged.
   [Every sample, load, census and rollback](bench/2026-12-05-qwen4-batched-decode.md).
+## 2026-12-05 - Qwen4 M4 Singleton Q8: Exact Row Tiles Qualified
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, on landed decode/prefill gates.
+  R4/G1 packs independent HC-up K256 rows into the three idle LCPP
+  SIMDgroups; R4/G2 does the same at shared-down K512; R4/G4 doubles
+  rows/TG for large K2048 projections. Same F32 dots and both reductions,
+  no new buffers. Other shapes and families retain the incumbent.
+- Separate-process tg128 ABBA under both locks: d0 **61.59→69.90**,
+  8K **57.81→64.87**, 32K **56.43→62.52** tok/s (1.135x/1.122x/1.108x);
+  every B beats both A. All v3/v4 **4308/3941** full rows bitwise;
+  191 actual tiled projections/token. Focused edge/guard tests pass.
+- 8K census: Q8 332 calls unchanged, **7.028→5.173 ms** (213→289 GB/s);
+  isolated sum 17.102→15.130 ms. K2048 R4/G4 2.305ms (~425 GB/s);
+  HC-up R4/G1 0.659ms. R2/R8 and nonwinning shapes removed/not admitted.
+- Default on with `QWEN_FN_Q8_0_EXACT_TILES=0`; global LCPP rollback
+  retains priority. No M5, batched, or routed-expert change.
+  [All samples, kernel census, screen and correctness](bench/2026-12-05-qwen4-m4-q8-projections.md).
 
 ## 2026-12-05 - Qwen4 Selected QSA Q16: Value And Logits Experiments Rejected
 

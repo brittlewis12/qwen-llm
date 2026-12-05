@@ -5,7 +5,7 @@ use super::*;
 
 crate::env_flag!(
     /// Qwen4 singleton Q8_0 projections on pre-Apple10 SIMD devices: exact LCPP row tiling (including packing the unused short-K stripes with independent rows). Retains the same F32 lane-local dots and both SIMD reductions, with no new buffers. Set 0 for the original LCPP grid; QWEN_MATVEC_Q8_0_LCPP=0 retains priority.
-    default_off enabled,
+    default_on enabled,
     "QWEN_FN_Q8_0_EXACT_TILES"
 );
 

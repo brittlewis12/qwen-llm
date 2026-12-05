@@ -144,9 +144,14 @@ pub(super) struct Owner<'a> {
 impl<'a> Owner<'a> {
     pub fn new(base: &'a mut FlashNextBackend) -> anyhow::Result<Self> {
         let mut config = base.batching;
-        config.layer_policy = config
-            .layer_policy
-            .for_layers(base.loaded.config().layer_count as usize);
+        config.layer_policy = config.layer_policy.for_model(
+            base.loaded.config().layer_count as usize,
+            if base.qwen4.is_some() {
+                super::layer_prefill::Cost::QWEN4
+            } else {
+                super::layer_prefill::Cost::FLASH_NEXT
+            },
+        );
         let (factory, runner) = base.loaded.session_factory(&base.ctx)?;
         let mut native = if native_enabled() {
             match Qwen4ExpDecodeBatch::new(&runner, base.batching.active) {

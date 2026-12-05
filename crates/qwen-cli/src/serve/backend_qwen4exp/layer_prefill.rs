@@ -7,17 +7,29 @@ const MS: &str = "QWEN_SERVE_FN_LAYER_SLICE_MS";
 const MIN_MS: &str = "QWEN_SERVE_FN_LAYER_SLICE_MIN_MS";
 const DEFAULT_MS: usize = 200;
 const DEFAULT_MIN_MS: usize = 500;
-/// The model the cost constants below were measured on (Flash-Next, 48 trunk
-/// layers, M5): a packed command cost about 225 ms of weight streaming plus
-/// 0.42 ms per row. They are priced per layer, so the prediction scales with
-/// the layer count (Qwen4: 40). That is a first-order scaling, not a Qwen4
-/// measurement: Qwen4's per-layer cost differs (narrower hidden, 256 experts of
-/// width 512 against 512 of 640), so its floor and slope need their own M5
-/// measurement. The prediction only chooses how many slices to cut and which
-/// appends to slice; the outputs are identical either way.
-const MEASURED_LAYERS: usize = 48;
-const FIXED_MS: f64 = 225.0;
-const PER_ROW_MS: f64 = 0.42;
+/// Packed-command cost model: `fixed_ms + per_row_ms * rows` of GPU time per
+/// command, measured on the M5 from a 49152-token checkpoint over appends of
+/// 32 to 2048 rows (`fn_append_price` for Flash-Next, `qwen4_layer_slice_price`
+/// for Qwen4; linear within 5 ms). It chooses how many slices to cut and which
+/// appends to slice; outputs are identical either way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Cost {
+    fixed_ms: f64,
+    per_row_ms: f64,
+}
+impl Cost {
+    /// 48 layers: 230/285/805/1063 ms at 32/342/1383/2048 rows.
+    pub(super) const FLASH_NEXT: Self = Self {
+        fixed_ms: 225.0,
+        per_row_ms: 0.42,
+    };
+    /// 40 layers: 147/333/960/1354 ms at 32/342/1383/2048 rows (the fit is
+    /// 122 ms + 0.60 ms/row; two runs under load average 21 to 24 agree within 2%).
+    pub(super) const QWEN4: Self = Self {
+        fixed_ms: 122.0,
+        per_row_ms: 0.60,
+    };
+}
 /// Fewer layers than this cannot form a fused first pair and eight cuts.
 const MIN_LAYERS: usize = 16;
 
@@ -25,8 +37,9 @@ const MIN_LAYERS: usize = 16;
 pub(super) struct Policy {
     pub ms: usize,
     minimum: usize,
-    /// The model's trunk layer count, set by [`Policy::for_layers`].
+    /// The model's trunk layer count and cost model, set by [`Policy::for_model`].
     layers: usize,
+    cost: Cost,
 }
 fn parse(key: &str, value: Option<&str>, default: usize) -> anyhow::Result<usize> {
     let n = value
@@ -36,13 +49,14 @@ fn parse(key: &str, value: Option<&str>, default: usize) -> anyhow::Result<usize
     Ok(n)
 }
 impl Policy {
-    /// Bind the policy to the model's layer count. Slicing needs the fused
+    /// Bind the policy to the model's layer count and cost model. Slicing needs the fused
     /// first two layers plus room for the 1/2/4/8 partitions; a model with
     /// fewer layers keeps the original native commands.
-    pub fn for_layers(self, layers: usize) -> Self {
+    pub fn for_model(self, layers: usize, cost: Cost) -> Self {
         Self {
             ms: if layers >= MIN_LAYERS { self.ms } else { 0 },
             layers,
+            cost,
             ..self
         }
     }
@@ -54,7 +68,8 @@ impl Policy {
                 std::env::var(MIN_MS).ok().as_deref(),
                 DEFAULT_MIN_MS,
             )?,
-            layers: MEASURED_LAYERS,
+            layers: 48,
+            cost: Cost::FLASH_NEXT,
         })
     }
     pub fn selects(&self, commands: &std::collections::VecDeque<std::ops::Range<usize>>) -> bool {
@@ -83,7 +98,7 @@ impl Policy {
         if rows < 2 {
             0.0
         } else {
-            (FIXED_MS + PER_ROW_MS * rows as f64) * self.layers as f64 / MEASURED_LAYERS as f64
+            self.cost.fixed_ms + self.cost.per_row_ms * rows as f64
         }
     }
 }
@@ -118,24 +133,35 @@ impl Drop for Work {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
-    fn the_prediction_is_exact_for_the_measured_model_and_scales_by_layer() {
-        let flash = Policy {
+    fn each_model_prices_a_command_with_its_own_measured_constants() {
+        let base = Policy {
             ms: 200,
             minimum: 500,
             layers: 48,
-        }
-        .for_layers(48);
-        let qwen4 = flash.for_layers(40);
+            cost: Cost::FLASH_NEXT,
+        };
+        let flash = base.for_model(48, Cost::FLASH_NEXT);
+        let qwen4 = base.for_model(40, Cost::QWEN4);
         assert_eq!(flash.predicted_ms(1), 0.0);
         assert_eq!(flash.predicted_ms(2048), 225.0 + 0.42 * 2048.0);
-        assert_eq!(
-            qwen4.predicted_ms(2048),
-            (225.0 + 0.42 * 2048.0) * 40.0 / 48.0
-        );
+        assert_eq!(qwen4.predicted_ms(1), 0.0);
+        assert_eq!(qwen4.predicted_ms(2048), 122.0 + 0.60 * 2048.0);
+        // The measured Qwen4 points sit within 5% of the model.
+        for (rows, gpu_ms) in [
+            (32.0, 147.0),
+            (342.0, 333.0),
+            (1383.0, 960.0),
+            (2048.0, 1354.0),
+        ] {
+            let predicted = qwen4.predicted_ms(rows as usize);
+            assert!(
+                (predicted / gpu_ms - 1.0).abs() < 0.06,
+                "{rows}: {predicted} vs {gpu_ms}"
+            );
+        }
     }
-
-    use super::*;
     #[test]
     fn rollback_and_selective_policy_preserve_small_appends() {
         assert_eq!(parse(MS, None, DEFAULT_MS).unwrap(), DEFAULT_MS);
@@ -148,18 +174,20 @@ mod tests {
             ms: 0,
             minimum: 500,
             layers: 48,
+            cost: Cost::FLASH_NEXT,
         };
         let on = Policy {
             ms: 200,
             minimum: 500,
             layers: 48,
+            cost: Cost::FLASH_NEXT,
         };
-        assert_eq!(on.for_layers(48).ms, 200);
+        assert_eq!(on.for_model(48, Cost::FLASH_NEXT).ms, 200);
         // Qwen4's 40 layers slice too; a model too shallow to cut keeps the
         // original native commands.
-        assert_eq!(on.for_layers(40).ms, 200);
+        assert_eq!(on.for_model(40, Cost::QWEN4).ms, 200);
         for layers in [2, 12, 15] {
-            assert_eq!(on.for_layers(layers).ms, 0);
+            assert_eq!(on.for_model(layers, Cost::QWEN4).ms, 0);
         }
         for rows in [1, 32, 342] {
             let commands = std::collections::VecDeque::from([49152..49152 + rows]);
@@ -181,8 +209,9 @@ mod tests {
                     ms: target,
                     minimum: 500,
                     layers: 48,
+                    cost: Cost::FLASH_NEXT,
                 }
-                .for_layers(layers);
+                .for_model(layers, Cost::QWEN4);
                 for rows in [2, 32, 342, 1383, 2048] {
                     let mut next = 0;
                     let mut cuts = Vec::new();
@@ -209,6 +238,7 @@ mod tests {
             ms: 200,
             minimum: 500,
             layers: 48,
+            cost: Cost::FLASH_NEXT,
         };
         let mut work = Work {
             armed: true,

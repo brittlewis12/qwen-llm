@@ -829,11 +829,12 @@ an append whose predicted original prefill wall exceeds
 `QWEN_SERVE_FN_LAYER_SLICE_MIN_MS` (default 500) is split at layer boundaries
 with the original row partition, and one ready-peer decode round runs between
 slices. Smaller appends, scalar frontier tails and models too shallow to cut
-(under 16 layers) keep the native command and decode-credit path. The
-slice boundaries follow the model's layer count (Flash-Next 48, Qwen4 40); the
-predicted wall is the Flash-Next measurement priced per layer and scaled by
-the layer count, which for Qwen4 is a first-order scaling pending its own M5
-measurement (slicing only changes scheduling, never outputs).
+(under 16 layers) keep the native command and decode-credit path. The slice
+boundaries follow the model's layer count (Flash-Next 48, Qwen4 40) and the
+predicted wall is the model's own measured packed-command cost: 225 ms + 0.42
+ms/row for Flash-Next and 122 ms + 0.60 ms/row for Qwen4 (see
+[the Qwen4 price](bench/2026-12-05-qwen4-layer-slice-price.md)). Slicing only
+changes scheduling, never outputs.
 `QWEN_SERVE_FN_LAYER_SLICE_MS=0` is the exact rollback to the incumbent
 commands and decode-percentage policy; `QWEN_SERVE_FN_LAYER_SLICE_MIN_MS=0`
 slices every eligible appended request. Cancellation between slices discards

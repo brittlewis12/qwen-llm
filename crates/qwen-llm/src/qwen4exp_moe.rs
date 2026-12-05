@@ -2088,7 +2088,7 @@ fn encode_singleton_shared_down(
     buffers: Qwen4ExpMoeSingletonBuffers<'_>,
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
-    encode_mat_vec_dispatch(
+    crate::qwen4exp_metal::q8_decode::project(
         ctx,
         enc,
         weights.shared_down,
@@ -2096,6 +2096,7 @@ fn encode_singleton_shared_down(
         buffers.shared_output,
         g.shared_intermediate_size,
         g.hidden_size,
+        g.hidden_size == 2048 && g.expert_count == 256 && g.experts_per_token == 8,
     )?;
     Ok(())
 }

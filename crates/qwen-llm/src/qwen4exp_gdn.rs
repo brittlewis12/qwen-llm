@@ -602,7 +602,7 @@ pub fn encode_gated_delta_net<'a>(
     reserve_command(workspace, enc)?;
 
     let geometry = workspace.geometry;
-    encode_mat_vec_dispatch(
+    crate::qwen4exp_metal::q8_decode::project(
         ctx,
         enc,
         weights.qkv,
@@ -610,8 +610,9 @@ pub fn encode_gated_delta_net<'a>(
         &workspace.qkv,
         geometry.hidden_size,
         geometry.conv_width(),
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
     )?;
-    encode_mat_vec_dispatch(
+    crate::qwen4exp_metal::q8_decode::project(
         ctx,
         enc,
         weights.gate,
@@ -619,6 +620,7 @@ pub fn encode_gated_delta_net<'a>(
         &workspace.gate,
         geometry.hidden_size,
         geometry.value_width(),
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
     )?;
     encode_recurrence(ctx, enc, input, weights, workspace)?;
     encode_mat_vec_dispatch(

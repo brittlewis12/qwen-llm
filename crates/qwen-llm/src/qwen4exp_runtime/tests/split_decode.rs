@@ -514,16 +514,17 @@ fn qwen4_decode_gate_corpus(lever: &str) {
             .unwrap()
             .0
     };
+    let q8 = lever == "q8_tiles";
     for candidate in [false, true] {
         runner.reset().unwrap();
         runner.workspace.restore_checkpoint_for_tests(&empty);
         runner
             .workspace
-            .configure_guarded_topk(&ctx, lever == "split" || candidate)
+            .configure_guarded_topk(&ctx, q8 || lever == "split" || candidate)
             .unwrap();
         runner.workspace.configure_hc_up_mix(&ctx, false).unwrap();
-        let split = lever != "topk" && candidate;
-        let ((), records) = with_probe(split, || {
+        let split = q8 || (lever != "topk" && candidate);
+        let mut replay = || {
             for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
                 let logits = runner.forward_token(token).unwrap();
                 let row = logits.as_slice();
@@ -553,10 +554,20 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                     max_abs = max_abs.max(error);
                 }
             }
+        };
+        let ((), records) = with_probe(split, || {
+            if q8 {
+                let ((), count) =
+                    crate::qwen4exp_metal::q8_decode::with_enabled_override(candidate, &mut replay);
+                eprintln!("q8_tiles candidate={candidate} projections={count}");
+                assert_eq!(count > 0, candidate);
+            } else {
+                replay();
+            }
         });
         if lever != "topk" {
             assert!(!records.is_empty());
-            assert!(records.iter().all(|row| row.split == candidate));
+            assert!(records.iter().all(|row| row.split == split));
         }
         eprintln!(
             "decode_gate_corpus lever={lever} candidate={candidate} split_steps={}",
@@ -569,7 +580,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
         delta / targets as f64,
         kl / targets as f64
     );
-    if lever == "topk" {
+    if lever == "topk" || q8 {
         assert_eq!(exact, targets);
     } else {
         assert!((delta / targets as f64).abs() <= 0.005 && kl / targets as f64 <= 0.01);
@@ -592,4 +603,10 @@ fn qwen4_decode_gate_split_corpus() {
 #[ignore = "real Qwen4 teacher-forced decode witness"]
 fn qwen4_decode_gate_combined_corpus() {
     qwen4_decode_gate_corpus("combined");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced singleton Q8 projection witness"]
+fn qwen4_decode_gate_q8_tiles_corpus() {
+    qwen4_decode_gate_corpus("q8_tiles");
 }

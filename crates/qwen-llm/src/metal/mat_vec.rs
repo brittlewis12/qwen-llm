@@ -2221,6 +2221,115 @@ pub fn encode_mat_vec_q8_0_f32(
     Ok(())
 }
 
+/// Layout-only variant of the singleton LCPP Q8 matvec. Callers opt in;
+/// the shared default dispatcher is unchanged. The row-local K stripe,
+/// serial partial accumulation and both SIMD reductions are unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_encode_mat_vec_q8_0_exact_tile(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    weight: &MetalTensor,
+    x: &MetalTensor,
+    y: &MetalTensor,
+    k: usize,
+    n: usize,
+) -> Result<bool, MetalError> {
+    const NR: usize = 4;
+    const KERNEL: &str = "mat_vec_q8_0_exact_tile";
+    let bad = |detail: &str| MetalError::BadShape {
+        kernel: KERNEL,
+        detail: detail.into(),
+    };
+    super::checks::require_serial(KERNEL, enc)?;
+    if k == 0 || !k.is_multiple_of(32) || n == 0 {
+        return Err(bad(
+            "requires positive K32-aligned input and nonzero output",
+        ));
+    }
+    let k_u32 = super::checks::to_u32(KERNEL, k, "input width")?;
+    let n_u32 = super::checks::to_u32(KERNEL, n, "output width")?;
+    if weight.dtype != GgmlType::Q8_0
+        || weight.shape != [k as u64, n as u64]
+        || x.dtype != GgmlType::F32
+        || x.n_elements() != k as u64
+        || y.dtype != GgmlType::F32
+        || y.n_elements() != n as u64
+    {
+        return Err(bad("expected Q8_0 [K,N] and F32 input/output vectors"));
+    }
+    if (k / 32)
+        .checked_mul(n)
+        .and_then(|b| b.checked_mul(34))
+        .is_none()
+    {
+        return Err(bad("weight byte extent overflows usize"));
+    }
+    super::checks::check_physical(KERNEL, weight, 2, false, "weight")?;
+    super::checks::check_physical(KERNEL, x, 4, false, "input")?;
+    super::checks::check_physical(KERNEL, y, 4, true, "output")?;
+    super::checks::check_disjoint(KERNEL, y, &[(weight, "weight"), (x, "input")])?;
+    let g = if k <= 256 {
+        1
+    } else if k <= 512 {
+        2
+    } else {
+        4
+    };
+    let name = match g {
+        1 => "kernel_mat_vec_q8_0_exact_r4_g1",
+        2 => "kernel_mat_vec_q8_0_exact_r4_g2",
+        _ => "kernel_mat_vec_q8_0_exact_r4_g4",
+    };
+    let dynamic = 4 * NR * size_of::<f32>();
+    let pso = match ctx.pipeline(name) {
+        Ok(p)
+            if p.threadExecutionWidth() == 32
+                && p.maxTotalThreadsPerThreadgroup() >= 128
+                && p.staticThreadgroupMemoryLength()
+                    .checked_add(dynamic)
+                    .is_some_and(|bytes| bytes <= ctx.device.maxThreadgroupMemoryLength()) =>
+        {
+            p
+        }
+        Ok(_) | Err(MetalError::NoFunction(_) | MetalError::Pipeline(_, _)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    enc.note_read(weight);
+    enc.note_read(x);
+    enc.note_write(y);
+    enc.set_pipeline(&pso);
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Args {
+        n_in: u32,
+        n_out: u32,
+    }
+    enc.set_bytes(
+        0,
+        &Args {
+            n_in: k_u32,
+            n_out: n_u32,
+        },
+    );
+    enc.set_tensor(1, weight);
+    enc.set_tensor(2, x);
+    enc.set_tensor(3, y);
+    enc.set_threadgroup_memory(0, dynamic);
+    enc.dispatch(
+        MTLSize {
+            width: n.div_ceil(NR * 4 / g),
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(true)
+}
+
 /// Q8_0 mat-vec for short rows (`n_in` of 32, 64, 128 or 256) over `rows`
 /// independent inputs: `x` `[n_in, rows]` -> `y` `[n_out, rows]`. The generic
 /// kernels split K across lanes and simdgroups and leave most lanes idle on
@@ -3450,6 +3559,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn q8_0_exact_tile_matches_lcpp_bits_and_guards() {
+        let Some(ctx) = metal_test_context() else {
+            return;
+        };
+        assert!(mat_vec_q8_0_lcpp_enabled());
+        for (k, n) in [
+            (32usize, 1usize),
+            (256, 8192),
+            (256, 17),
+            (288, 15),
+            (512, 2048),
+            (512, 19),
+            (544, 11),
+            (2048, 512),
+            (2048, 8192),
+            (4096, 2048),
+            (8192, 256),
+        ] {
+            let (bytes, _) = synthetic_q8_0_bank(k, n);
+            let w = offset_tensor(&ctx, 2, &bytes, 2, vec![k as u64, n as u64], GgmlType::Q8_0);
+            for zero in [false, true] {
+                let values: Vec<f32> = (0..k)
+                    .map(|i| {
+                        if zero {
+                            if i % 2 == 0 { 0.0 } else { -0.0 }
+                        } else {
+                            ((i * 29 + 3) % 97) as f32 * 0.04 - 2.0
+                        }
+                    })
+                    .collect();
+                let x = offset_tensor(
+                    &ctx,
+                    16,
+                    bytemuck::cast_slice(&values),
+                    16,
+                    vec![k as u64],
+                    GgmlType::F32,
+                );
+                let out = || {
+                    offset_tensor(
+                        &ctx,
+                        16,
+                        bytemuck::cast_slice(&vec![f32::NAN; n]),
+                        16,
+                        vec![n as u64],
+                        GgmlType::F32,
+                    )
+                };
+                let a = out();
+                let y = out();
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                encode_mat_vec_q8_0_f32(&ctx, &enc, &w, &x, &a, k, n).unwrap();
+                assert!(try_encode_mat_vec_q8_0_exact_tile(&ctx, &enc, &w, &x, &y, k, n).unwrap());
+                enc.end();
+                cmd.commit();
+                wait_completed(&cmd).unwrap();
+                let ref_values = tensor_f32_at_offset(&a);
+                assert!(ref_values.iter().all(|v| v.is_finite()));
+                let got = tensor_f32_at_offset(&y);
+                assert!(got.iter().all(|v| v.is_finite()));
+                assert!(
+                    bytemuck::cast_slice::<f32, u8>(&ref_values)
+                        == bytemuck::cast_slice::<f32, u8>(&got),
+                    "K{k} N{n} R4 zero={zero}"
+                );
+                assert_offset_guards(&y, 16, 16);
+                assert_offset_guards(&a, 16, 16);
+                assert_offset_guards(&x, 16, 16);
+            }
+            assert_offset_guards(&w, 2, 2);
+        }
+    }
+
+    #[test]
+    fn q8_0_exact_tile_rejects_invalid_bindings_before_dispatch() {
+        let Some(ctx) = metal_test_context() else {
+            return;
+        };
+        let (bytes, _) = synthetic_q8_0_bank(256, 256);
+        let w = MetalTensor::from_bytes(&ctx, &bytes, vec![256, 256], GgmlType::Q8_0).unwrap();
+        let x = MetalTensor::zeros_f32(&ctx, vec![256]).unwrap();
+        let y = MetalTensor::zeros_f32(&ctx, vec![256]).unwrap();
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        crate::metal::dispatch_census_begin();
+        assert!(try_encode_mat_vec_q8_0_exact_tile(&ctx, &enc, &w, &x, &x, 256, 256).is_err());
+        assert!(try_encode_mat_vec_q8_0_exact_tile(&ctx, &enc, &w, &x, &y, 255, 256).is_err());
+        assert!(try_encode_mat_vec_q8_0_exact_tile(&ctx, &enc, &w, &x, &y, 256, 255).is_err());
+        assert!(crate::metal::dispatch_census_take().is_empty());
+        enc.end();
+        cmd.commit();
+        wait_completed(&cmd).unwrap();
     }
 
     #[test]

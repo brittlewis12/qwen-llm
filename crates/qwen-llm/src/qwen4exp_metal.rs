@@ -17,6 +17,7 @@ pub(crate) mod decode_projection;
 mod hc_device;
 #[path = "qwen4exp_hc_read.rs"]
 mod hc_read;
+pub(crate) mod q8_decode;
 
 #[cfg(test)]
 #[path = "qwen4exp_metal/projection_tests.rs"]
@@ -1511,7 +1512,7 @@ fn encode_read(
             hyper_hidden,
         )?;
     } else {
-        encode_mat_vec_dispatch(
+        q8_decode::project(
             ctx,
             enc,
             weights.up,
@@ -1519,6 +1520,7 @@ fn encode_read(
             &scratch.raw_gate,
             scratch.low_rank,
             hyper_hidden,
+            scratch.hidden_size == 2048 && scratch.branch_count == 4 && scratch.low_rank == 256,
         )?;
     }
     encode_hc_gated_mean(

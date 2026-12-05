@@ -163,6 +163,84 @@ kernel void kernel_mat_vec_q8_0_f32_lcpp(
     }
 }
 
+// Singleton LCPP arithmetic with more rows per logical group. The original
+// K stripe is eight Q8 blocks per SIMDgroup, four SIMDgroups per K step.
+// For <=8 or <=16 blocks, the unused stripe(s) are exactly +0, so independent
+// output row groups can occupy those SIMDgroups. For long K keep all four
+// original stripes. Each row still has its original lane-local dot and both
+// original 32-lane sums (the absent stripe lanes explicitly supply +0).
+template <ushort NR, ushort G>
+inline void q8_lcpp_exact_tile(
+        constant mat_vec_q8_0_args & args,
+        device const uchar * weight,
+        device const float * x,
+        device float * y,
+        threadgroup float * partials,
+        uint tg, ushort sg, ushort lane) {
+    constexpr ushort NQ = NQ_Q80;
+    const uint nb = args.n_in / QK8_0;
+    const ushort stripe = sg % G;
+    const ushort row_group = sg / G;
+    const uint first_row = (tg * (4 / G) + row_group) * NR;
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    const uint ib0 = stripe * NQ + ix;
+    const ulong row_stride = ulong(nb) * Q8_0_BYTES;
+    float sumf[NR] = {};
+    if (first_row < args.n_out) {
+        device const uchar * row0 = weight + ulong(first_row) * row_stride;
+        device const float * xb = x + ulong(ib0) * QK8_0 + ulong(il) * NQ;
+        for (uint ib = ib0; ib < nb; ib += 4 * NQ) {
+            float xv[NQ];
+            for (ushort i = 0; i < NQ; ++i) xv[i] = xb[i];
+            for (ushort row = 0; row < NR; ++row) {
+                if (first_row + row >= args.n_out) break;
+                device const uchar * blk = row0 + ulong(row) * row_stride + ulong(ib) * Q8_0_BYTES;
+                device const half * dh = (device const half *)blk;
+                device const int8_t * qs = (device const int8_t *)(blk + 2) + il * NQ;
+                float sumq = 0.0f;
+                for (ushort i = 0; i < NQ; ++i) sumq += (float)qs[i] * xv[i];
+                sumf[row] += sumq * (float)dh[0];
+            }
+            xb += ulong(4 * NQ * QK8_0);
+        }
+    }
+    for (ushort row = 0; row < NR; ++row) sumf[row] = simd_sum(sumf[row]);
+    if (G == 1) {
+        for (ushort row = 0; row < NR; ++row) {
+            const float total = simd_sum(lane == 0 ? sumf[row] : 0.0f);
+            if (lane == 0 && first_row + row < args.n_out) y[first_row + row] = total;
+        }
+    } else {
+        if (lane == 0) {
+            for (ushort row = 0; row < NR; ++row) partials[sg * NR + row] = sumf[row];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (ushort row = 0; row < NR; ++row) {
+            const float v = lane < G ? partials[(row_group * G + lane) * NR + row] : 0.0f;
+            const float total = simd_sum(v);
+            if (lane == 0 && stripe == 0 && first_row + row < args.n_out) y[first_row + row] = total;
+        }
+    }
+}
+
+#define Q8_EXACT_TILE(NR, G) \
+kernel void kernel_mat_vec_q8_0_exact_r##NR##_g##G( \
+        constant mat_vec_q8_0_args & args [[buffer(0)]], \
+        device const uchar * weight [[buffer(1)]], \
+        device const float * x [[buffer(2)]], \
+        device float * y [[buffer(3)]], \
+        threadgroup float * partials [[threadgroup(0)]], \
+        uint tg [[threadgroup_position_in_grid]], \
+        ushort sg [[simdgroup_index_in_threadgroup]], \
+        ushort lane [[thread_index_in_simdgroup]]) { \
+    q8_lcpp_exact_tile<NR, G>(args, weight, x, y, partials, tg, sg, lane); \
+}
+Q8_EXACT_TILE(4, 1)
+Q8_EXACT_TILE(4, 2)
+Q8_EXACT_TILE(4, 4)
+#undef Q8_EXACT_TILE
+
 struct mat_vec_q8_x3_args { uint n_in; uint n0; uint n1; uint n2; };
 // Matrix selection is uniform within each two-row threadgroup. Everything
 // after selecting the native weight/output pointers matches the singleton

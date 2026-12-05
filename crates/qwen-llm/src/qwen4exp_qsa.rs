@@ -4542,7 +4542,7 @@ fn encode_step_parts(
     #[cfg(test)]
     let child_qkv = crate::qwen4exp_child_profile::span(enc, "qkv_norm_publish");
     if !projected {
-        encode_mat_vec_dispatch(
+        crate::qwen4exp_metal::q8_decode::project(
             ctx,
             enc,
             weights.query,
@@ -4550,6 +4550,7 @@ fn encode_step_parts(
             &workspace.query_gate_projection,
             g.hidden_size,
             g.query_projection_width(),
+            g.hidden_size == 2048 && g.query_heads == 16,
         )?;
         encode_mat_vec_dispatch(
             ctx,

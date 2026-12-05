@@ -8,7 +8,7 @@ use objc2_metal::MTLDevice;
 
 crate::env_flag!(
     /// Qwen4 packed PLE BF16 projections on non-tensor, pre-Apple10 devices: full-F32 SIMD matrix operations for K128-aligned weights and 512..2048 input rows, including partial tiles. BF16 weights widen exactly; activations and accumulations remain F32. Set 0 for the original BF16/F32 matmul.
-    default_off enabled,
+    default_on enabled,
     "QWEN_FN_M4_PLE_F32_MMA"
 );
 

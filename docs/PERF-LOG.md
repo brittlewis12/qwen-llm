@@ -27,6 +27,26 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   Qwen4 incumbent selected values and decode/batch qualification. Next:
   other prefill levers; a new exact-order value algorithm would require
   separate evidence. [Every sample, load, quality and stage profile](bench/2026-12-05-qwen4-selected-qsa-q16/README.md).
+## 2026-12-05 - Qwen4 M4 Packed Prefill: Four Geometry Gates Qualified
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, independent ABBA and combined
+  all-off/on, separate processes with build lock + Metal lease. Combined
+  pp512 **1.3197x**, pp2048 **1.3954x**, pp4096 **1.2204x** (all samples
+  in packet). F32 router/HC, BF16 PLE with F32 activations, stable parallel
+  buckets, and BF16 index projection reuse the existing SIMD kernels.
+- F32 router/HC, PLE and index: all **4308/3941** teacher-forced rows
+  bitwise on v3/v4 against the preceding packed path, dNLL/KL zero.
+  E256/top8 bucket counts, slots and overflow statuses bitwise; focused
+  F64/partial-tile/guard tests pass. Flash-Next routes unchanged.
+- Accepted 512-row stage profiles: **564.96→436.26 ms** total; bootstrap
+  61.678→26.768, L5 router 1.229→0.105, bucket 0.327→0.011, L7 mixer
+  4.121→3.557 ms. Accepted 2048 bucket isolation 1.560→0.034 ms/layer.
+  Some long profiles rejected by the observer; all recorded.
+- Default on, independent rollback: `QWEN_FN_M4_ROUTER_MMA=0`,
+  `QWEN_FN_PREFILL_F32_MMA=0`, `QWEN_FN_M4_PLE_F32_MMA=0`,
+  `QWEN_FN_M4_PARALLEL_BUCKET=0`, `QWEN_FN_M4_QSA_INDEX_MMA=0`.
+  Selected QSA and A3B grouped experts remain separate.
+  [All samples, profiles, code and quality](bench/2026-12-05-qwen4-m4-prefill-gates.md).
 
 ## 2026-12-05 - Qwen4 Decode Geometry Gates: Top-K And Split PASS, HC Rejected
 

@@ -31,6 +31,15 @@ pub(crate) fn try_encode(
     let extra_rows = ctx.tensor_ops_status().is_available()
         && small_tiles_enabled()
         && super::shapes::selected(m);
+    if enabled()
+        && small_tiles_enabled()
+        && legacy_rows
+        && n == 4
+        && k != 10240
+        && !ctx.tensor_ops_status().is_available()
+    {
+        return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
+    }
     if !enabled()
         || w.dtype != GgmlType::F32
         || !(legacy_rows || extra_rows)
@@ -192,9 +201,12 @@ mod tests {
             128usize, 129, 399, 400, 401, 511, 512, 513, 1009, 2000, 2047, 2048,
         ]
         .into_iter()
-        .flat_map(|m| [(m, 10240, 4), (m, 2560, 48)])
+        .flat_map(|m| [(m, 10240, 4), (m, 2560, 48), (m, 8192, 4)])
         {
             let legacy_rows = (512..=2048).contains(&m) && m.is_multiple_of(128);
+            if k == 8192 && (!legacy_rows || ctx.tensor_ops_status().is_available()) {
+                continue;
+            }
             if !legacy_rows
                 && (!ctx.tensor_ops_status().is_available()
                     || !small_tiles_enabled()

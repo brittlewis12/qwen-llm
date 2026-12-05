@@ -5,18 +5,31 @@ use crate::{
 };
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLSize};
 crate::env_flag!(
-    /// Flash-Next narrow F32 prefill projections on non-tensor devices: use full-F32 SIMD matrix operations at H10240/N4 and H2560/N48, 128-aligned M512..M2048. Same operands, no narrowing or new buffers. Set 0 for the scalar-ordered incumbent. Also respects QWEN_FN_SHORT_SMALL_F32=0 and QWEN_FN_SMALL_F32_TILES=0.
+    /// Family narrow F32 prefill projections on non-tensor devices: use full-F32 SIMD matrix operations for K128-aligned HC injection (N4) and Flash-Next controls (H2560/N48), 128-aligned M512..M2048. Same operands, no narrowing or new buffers. Set 0 for the scalar-ordered incumbent. Also respects QWEN_FN_SHORT_SMALL_F32=0 and QWEN_FN_SMALL_F32_TILES=0.
     default_on enabled,
     "QWEN_FN_PREFILL_F32_MMA"
 );
 crate::env_flag!(
-    /// Flash-Next F32 router projections on non-tensor, pre-Apple10 devices at H2560/E512 and qualified 512/1024/2048-row E8P32 widths: reuse full-F32 SIMD matrix operations, without narrowing or new buffers. Set 0 for the strict E8P32 incumbent. The existing strict-router off-switch retains priority; Apple10 devices keep their original route even with tensor operations disabled.
+    /// Family F32 router projections on non-tensor, pre-Apple10 devices at K128-aligned H and E256..512 (E8-aligned) and qualified M512..2048 (M128-aligned) widths: reuse full-F32 SIMD matrix operations, without narrowing or new buffers. Set 0 for the incumbent (strict E8P32 where qualified, otherwise generic). The existing strict-router off-switch retains priority; Apple10 devices keep their original route even with tensor operations disabled.
     default_on router_enabled,
     "QWEN_FN_M4_ROUTER_MMA"
 );
 #[cfg(test)]
 thread_local! {
     static ROUTER_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MMA_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn without_mma<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MMA_DISABLED.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(MMA_DISABLED.with(|s| s.replace(true)));
+    f()
 }
 
 /// Keep the strict incumbent differential independent of optional fast routes.
@@ -32,6 +45,12 @@ pub(crate) fn without_router_mma<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Working-set cohort for the router's eight-column tiles. K is loaded
+/// in complete 128-wide panels; N may be tiled without changing precision.
+pub(crate) fn router_shape_qualified(k: usize, n: usize) -> bool {
+    k != 0 && k.is_multiple_of(128) && (256..=512).contains(&n) && n.is_multiple_of(8)
+}
+
 pub(crate) fn try_encode(
     ctx: &MetalContext,
     enc: &KernelEncoder,
@@ -42,9 +61,9 @@ pub(crate) fn try_encode(
     n: usize,
     m: usize,
 ) -> Result<bool, MfError> {
-    let router = (k, n) == (2560, 512);
+    let router = router_shape_qualified(k, n);
     #[cfg(test)]
-    if router && ROUTER_DISABLED.with(|s| s.get()) {
+    if MMA_DISABLED.with(|s| s.get()) || (router && ROUTER_DISABLED.with(|s| s.get())) {
         return Ok(false);
     }
     if (if router {
@@ -59,7 +78,9 @@ pub(crate) fn try_encode(
         || w.dtype != GgmlType::F32
         || !(512..=2048).contains(&m)
         || !m.is_multiple_of(128)
-        || !matches!((k, n), (10240, 4) | (2560, 48 | 512))
+        || k == 0
+        || !k.is_multiple_of(128)
+        || !(router || n == 4 || (k, n) == (2560, 48))
         || [w, x, y].iter().any(|t| !t.offset.is_multiple_of(16))
     {
         return Ok(false);
@@ -191,73 +212,81 @@ mod tests {
             crate::metal::wait_completed(&command).unwrap();
             return;
         }
-        let (k, n) = (2560usize, 512usize);
-        let guarded = |v: &[f32], shape: Vec<u64>| {
-            offset_tensor(&ctx, 16, bytemuck::cast_slice(v), 16, shape, GgmlType::F32)
-        };
-        let mut state = 0xf13b4e7a9cu64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % 20001) as f32 / 10000. - 1.
-        };
-        let w: Vec<f32> = (0..k * n).map(|_| next() * 0.02).collect();
-        let wt = guarded(&w, vec![k as u64, n as u64]);
-        for m in [512usize, 1024, 2048] {
-            let x: Vec<f32> = (0..k * m).map(|_| next() * 4.).collect();
-            let xt = guarded(&x, vec![k as u64, m as u64]);
-            let old = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
-            let new = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
-            let command = ctx.queue.commandBuffer().unwrap();
-            let enc = KernelEncoder::begin(&command);
-            crate::metal::encode_mat_mat_f32_router_e8p32_strict(
-                &ctx, &enc, &wt, &xt, &old, k, n, m,
-            )
-            .unwrap();
-            crate::metal::dispatch_census_begin();
-            assert!(try_encode(&ctx, &enc, &wt, &xt, &new, k, n, m).unwrap());
-            let census = crate::metal::dispatch_census_take();
-            assert_eq!(census.len(), 1);
-            assert_eq!(census[0].kernel, "kernel_qwen4exp_small_f32_mma_k128_s4");
-            assert_eq!(census[0].grid_width, (m / 32) as u64);
-            assert_eq!(census[0].grid_height, 64);
-            enc.end();
-            command.commit();
-            crate::metal::wait_completed(&command).unwrap();
-            let a = tensor_f32_at_offset(&old);
-            let b = tensor_f32_at_offset(&new);
-            assert!(a.iter().chain(&b).all(|v| v.is_finite()));
-            let mut errors = [0f64; 2];
-            for i in 0..256 {
-                let row = i * (m - 1) / 255;
-                let col = i * 7919 % n;
-                let expected = (0..k)
-                    .map(|j| f64::from(w[col * k + j]) * f64::from(x[row * k + j]))
-                    .sum::<f64>();
-                let actual = f64::from(b[row * n + col]);
-                assert!((actual - expected).abs() <= 3e-5 + 3e-5 * expected.abs());
-                errors[0] += (f64::from(a[row * n + col]) - expected).powi(2);
-                errors[1] += (actual - expected).powi(2);
+        for (k, n) in [(2560usize, 512usize), (2048, 256)] {
+            let guarded = |v: &[f32], shape: Vec<u64>| {
+                offset_tensor(&ctx, 16, bytemuck::cast_slice(v), 16, shape, GgmlType::F32)
+            };
+            let mut state = 0xf13b4e7a9cu64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 20001) as f32 / 10000. - 1.
+            };
+            let w: Vec<f32> = (0..k * n).map(|_| next() * 0.02).collect();
+            let wt = guarded(&w, vec![k as u64, n as u64]);
+            for m in [512usize, 1024, 2048] {
+                let x: Vec<f32> = (0..k * m).map(|_| next() * 4.).collect();
+                let xt = guarded(&x, vec![k as u64, m as u64]);
+                let old = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
+                let new = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
+                let command = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&command);
+                if k == 2560 {
+                    crate::metal::encode_mat_mat_f32_router_e8p32_strict(
+                        &ctx, &enc, &wt, &xt, &old, k, n, m,
+                    )
+                    .unwrap();
+                } else {
+                    crate::metal_forward::encode_mat_mat_dispatch_without_fewrow(
+                        &ctx, &enc, &wt, &xt, &old, k, n, m,
+                    )
+                    .unwrap();
+                }
+                crate::metal::dispatch_census_begin();
+                assert!(try_encode(&ctx, &enc, &wt, &xt, &new, k, n, m).unwrap());
+                let census = crate::metal::dispatch_census_take();
+                assert_eq!(census.len(), 1);
+                assert_eq!(census[0].kernel, "kernel_qwen4exp_small_f32_mma_k128_s4");
+                assert_eq!(census[0].grid_width, (m / 32) as u64);
+                assert_eq!(census[0].grid_height, (n / 8) as u64);
+                enc.end();
+                command.commit();
+                crate::metal::wait_completed(&command).unwrap();
+                let a = tensor_f32_at_offset(&old);
+                let b = tensor_f32_at_offset(&new);
+                assert!(a.iter().chain(&b).all(|v| v.is_finite()));
+                let mut errors = [0f64; 2];
+                for i in 0..256 {
+                    let row = i * (m - 1) / 255;
+                    let col = i * 7919 % n;
+                    let expected = (0..k)
+                        .map(|j| f64::from(w[col * k + j]) * f64::from(x[row * k + j]))
+                        .sum::<f64>();
+                    let actual = f64::from(b[row * n + col]);
+                    assert!((actual - expected).abs() <= 3e-5 + 3e-5 * expected.abs());
+                    errors[0] += (f64::from(a[row * n + col]) - expected).powi(2);
+                    errors[1] += (actual - expected).powi(2);
+                }
+                assert!(errors[1] <= 2.25 * errors[0] + 1e-12);
+                for t in [&wt, &xt, &old, &new] {
+                    assert_offset_guards(t, 16, 16);
+                }
+                let command = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&command);
+                crate::metal::dispatch_census_begin();
+                for bad_m in [511, 513, 2049] {
+                    assert!(!try_encode(&ctx, &enc, &wt, &xt, &new, k, n, bad_m).unwrap());
+                }
+                let alias = xt.view_subrange(0, vec![n as u64, m as u64]);
+                assert!(try_encode(&ctx, &enc, &wt, &xt, &alias, k, n, m).is_err());
+                let short = new.view_subrange(0, vec![n as u64, (m - 1) as u64]);
+                assert!(try_encode(&ctx, &enc, &wt, &xt, &short, k, n, m).is_err());
+                assert!(crate::metal::dispatch_census_take().is_empty());
+                enc.end();
+                command.commit();
+                crate::metal::wait_completed(&command).unwrap();
             }
-            assert!(errors[1] <= 2.25 * errors[0] + 1e-12);
-            for t in [&wt, &xt, &old, &new] {
-                assert_offset_guards(t, 16, 16);
-            }
-            let command = ctx.queue.commandBuffer().unwrap();
-            let enc = KernelEncoder::begin(&command);
-            crate::metal::dispatch_census_begin();
-            for bad_m in [511, 513, 2049] {
-                assert!(!try_encode(&ctx, &enc, &wt, &xt, &new, k, n, bad_m).unwrap());
-            }
-            let alias = xt.view_subrange(0, vec![n as u64, m as u64]);
-            assert!(try_encode(&ctx, &enc, &wt, &xt, &alias, k, n, m).is_err());
-            let short = new.view_subrange(0, vec![n as u64, (m - 1) as u64]);
-            assert!(try_encode(&ctx, &enc, &wt, &xt, &short, k, n, m).is_err());
-            assert!(crate::metal::dispatch_census_take().is_empty());
-            enc.end();
-            command.commit();
-            crate::metal::wait_completed(&command).unwrap();
         }
     }
 
@@ -281,7 +310,7 @@ mod tests {
             (k, n, 513),
             (k, n, 2176),
             (k, 5, m),
-            (k - 128, n, m),
+            (k - 1, n, m),
         ] {
             assert!(!try_encode(&ctx, &enc, &w, &x, &y, bad_k, bad_n, bad_m).unwrap());
         }

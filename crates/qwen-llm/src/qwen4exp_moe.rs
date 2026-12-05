@@ -2726,6 +2726,32 @@ fn encode_packed_router_projection(
             );
         });
     } else {
+        // The strict E8P32/tensor router routes retain their qualified
+        // Flash-Next scope and fallback. Other family routers can use the
+        // full-F32 SIMD tile directly, with generic dispatch as rollback.
+        if (geometry.hidden_size, geometry.expert_count)
+            != (
+                PACKED_ROUTER_E8P32_STRICT_HIDDEN,
+                PACKED_ROUTER_E8P32_STRICT_EXPERTS,
+            )
+            && qwen4exp_packed_router_e8p32_strict_enabled()
+            && crate::qwen4exp_prefill_tensor::small_f32_mma::router_shape_qualified(
+                geometry.hidden_size,
+                geometry.expert_count,
+            )
+            && crate::qwen4exp_prefill_tensor::small_f32_mma::try_encode(
+                ctx,
+                enc,
+                weight,
+                input,
+                output,
+                geometry.hidden_size,
+                geometry.expert_count,
+                tokens,
+            )?
+        {
+            return Ok(());
+        }
         encode_mat_mat_dispatch_without_fewrow(
             ctx,
             enc,

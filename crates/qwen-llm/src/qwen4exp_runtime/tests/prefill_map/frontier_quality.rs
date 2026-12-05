@@ -774,3 +774,144 @@ fn qwen4_frontier_quality() {
         },
     );
 }
+
+// Same forced-ID frontier method, comparing both packed routes directly.
+// Stream reference rows through an unlinked scratch file to retain the
+// existing diagnostic RAM bound while scoring KL on every target.
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_prefill_f32_mma_quality() {
+    qwen4_prefill_gate_quality("f32_mma", |candidate, work| {
+        if candidate {
+            work()
+        } else {
+            crate::qwen4exp_prefill_tensor::small_f32_mma::without_mma(work)
+        }
+    });
+}
+
+fn qwen4_prefill_gate_quality(
+    lever: &str,
+    scope: impl Fn(bool, &mut dyn FnMut() -> PacketResult<()>) -> PacketResult<()>,
+) {
+    let ids =
+        std::fs::read_to_string(std::env::var_os("QWEN_QWEN4_REPLAY_IDS").expect("Qwen4 corpus"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert!(ids.len() > TARGETS && ids.iter().all(|&id| (id as usize) < VOCAB));
+    run_packet(
+        "qwen4.prefill_gate_quality",
+        include_bytes!("frontier_quality.rs"),
+        json!({"lever":lever,"tokens":ids.len(),"ids_sha256":sha256_u32_le(b"", &ids),
+               "arms":["packed_incumbent","packed_candidate"],"score":"all next-token targets"}),
+        |out| {
+            with_native_artifact_for_quality(out, |ctx, gguf, out| {
+                require(
+                    gguf.get_str("tokenizer.ggml.pre") == Some("qwen4"),
+                    "expected Qwen4",
+                )?;
+                let extent = (ids.len() + 8).max(2060);
+                with_native_runner(ctx, gguf, extent, 96 << 20, out, |r, out| {
+                    use std::io::{Read, Seek};
+                    let mut path = std::env::var_os("FLASH_PREFILL_OUT").unwrap();
+                    path.push(".reference-scratch");
+                    let mut reference = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
+                    // POSIX: the open descriptor stays valid, and the
+                    // scratch space is reclaimed even if the test fails.
+                    std::fs::remove_file(&path)?;
+                    let mut a = vec![0.0_f32; VOCAB];
+                    let mut totals = [0.0_f64; 2];
+                    let mut sum_kl = 0.0;
+                    let mut exact = 0usize;
+                    for candidate in [false, true] {
+                        let arm = usize::from(candidate);
+                        if candidate {
+                            reference.rewind()?;
+                        }
+                        scope(candidate, &mut || {
+                            r.reset()?;
+                            zero_persistent_state(r);
+                            r.configure_causal_executor(true);
+                            r.configure_gpu_token_loop(true);
+                            let packed_end = ids.len() - TARGETS;
+                            let ranges = r.prefill_command_ranges(0..packed_end)?;
+                            let mut bank = r.allocate_row_logits_bank(
+                                ranges.iter().map(|range| range.len()).max().unwrap(),
+                            )?;
+                            let mut count = 0usize;
+                            let mut score = |position: usize, row: &[f32]| -> PacketResult<()> {
+                                if let Some(&target) = ids.get(position + 1) {
+                                    let (loss, _) = nll(row, target as usize)?;
+                                    totals[arm] += loss;
+                                    count += 1;
+                                    if candidate {
+                                        reference.read_exact(bytemuck::cast_slice_mut(&mut a))?;
+                                        if bytemuck::cast_slice::<f32, u8>(&a)
+                                            == bytemuck::cast_slice::<f32, u8>(row)
+                                        {
+                                            exact += 1;
+                                        } else {
+                                            sum_kl += kl(&a, row);
+                                        }
+                                    } else {
+                                        reference.write_all(bytemuck::cast_slice(row))?;
+                                    }
+                                }
+                                Ok(())
+                            };
+                            for range in ranges {
+                                if range.len() == 1 {
+                                    let row = r.forward_token(ids[range.start])?;
+                                    score(range.start, row.as_slice())?;
+                                } else {
+                                    let sink = bank.sink(range.clone())?;
+                                    execute_qwen4exp_text_packed_with_row_outputs_sync(
+                                        r.ctx,
+                                        &ids[range.clone()],
+                                        r.ple_table,
+                                        &r.weights,
+                                        &mut r.workspace,
+                                        None,
+                                        Some(&sink),
+                                    )?;
+                                    let rows = sink.complete();
+                                    for (i, position) in range.clone().enumerate() {
+                                        score(position, rows.row(i).unwrap())?;
+                                    }
+                                }
+                            }
+                            for position in packed_end..ids.len() {
+                                let row = r.forward_token(ids[position])?;
+                                score(position, row.as_slice())?;
+                            }
+                            require(count == ids.len() - 1, "wrong scored row count")?;
+                            Ok(())
+                        })?;
+                        emit(
+                            out,
+                            json!({"event":"arm_complete","candidate":candidate,"mean_nll":totals[arm]/(ids.len()-1) as f64}),
+                        );
+                    }
+                    let scored = (ids.len() - 1) as f64;
+                    let delta = (totals[1] - totals[0]) / scored;
+                    let mean_kl = sum_kl / scored;
+                    emit(
+                        out,
+                        json!({"event":"quality_summary","delta_nll":delta,"mean_kl":mean_kl,"exact_rows":exact,"scored_tokens":ids.len()-1}),
+                    );
+                    require(
+                        delta.abs() <= 0.005 && mean_kl.is_finite() && mean_kl <= 0.01,
+                        "prefill gate corpus quality outside brief tolerance",
+                    )
+                })
+            })
+        },
+    );
+}

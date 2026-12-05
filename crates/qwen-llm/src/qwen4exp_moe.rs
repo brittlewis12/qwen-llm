@@ -1744,6 +1744,39 @@ fn encode_singleton_step(
     Ok(())
 }
 
+fn encode_singleton_router_projections(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    input: &MetalTensor,
+    weights: Qwen4ExpMoeMetalWeights<'_>,
+    buffers: Qwen4ExpMoeSingletonBuffers<'_>,
+) -> Result<(), Qwen4ExpMoeError> {
+    let g = weights.geometry;
+    encode_mat_vec_dispatch(
+        ctx,
+        enc,
+        weights.router,
+        input,
+        buffers.router_logits,
+        g.hidden_size,
+        g.expert_count,
+    )?;
+    let gate = if gate_wide() {
+        encode_dot_sigmoid_wide_f32
+    } else {
+        encode_dot_sigmoid_f32
+    };
+    gate(
+        ctx,
+        enc,
+        weights.shared_router,
+        input,
+        buffers.shared_scale,
+        g.hidden_size,
+    )?;
+    Ok(())
+}
+
 fn encode_singleton_router(
     ctx: &MetalContext,
     enc: &KernelEncoder,
@@ -1754,15 +1787,7 @@ fn encode_singleton_router(
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
     if !projections {
-        encode_mat_vec_dispatch(
-            ctx,
-            enc,
-            weights.router,
-            input,
-            buffers.router_logits,
-            g.hidden_size,
-            g.expert_count,
-        )?;
+        encode_singleton_router_projections(ctx, enc, input, weights, buffers)?;
     }
     if buffers.guarded_topk && guarded_topk::eligible(g.expert_count, g.experts_per_token) {
         guarded_topk::encode_with_status(
@@ -1783,21 +1808,6 @@ fn encode_singleton_router(
             buffers.route_status,
             g.expert_count,
             g.experts_per_token,
-        )?;
-    }
-    if !projections {
-        let gate = if gate_wide() {
-            encode_dot_sigmoid_wide_f32
-        } else {
-            encode_dot_sigmoid_f32
-        };
-        gate(
-            ctx,
-            enc,
-            weights.shared_router,
-            input,
-            buffers.shared_scale,
-            g.hidden_size,
         )?;
     }
     Ok(())

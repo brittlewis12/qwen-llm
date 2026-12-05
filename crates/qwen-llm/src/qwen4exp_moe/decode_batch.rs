@@ -105,7 +105,9 @@ pub(crate) fn encode_into<'a>(
     let x = scratch
         .shared_output
         .view_subrange(0, vec![g.hidden_size as u64, rows as u64]);
-    let batch_topk = batch_topk_selected();
+    let batch_topk = batch_topk_selected()
+        && members.iter().all(|w| w.guarded_topk)
+        && guarded_topk::eligible(g.expert_count, g.experts_per_token);
     for w in members.iter_mut() {
         reserve_command(w, enc)?;
     }
@@ -116,7 +118,6 @@ pub(crate) fn encode_into<'a>(
         && projected
         && (2..=4).contains(&rows)
         && weights.shared_down.dtype == GgmlType::IQ4_NL;
-    let mut fused_flags = Vec::with_capacity(rows);
     for (w, input) in members.iter_mut().zip(inputs) {
         let b = Qwen4ExpMoeSingletonBuffers {
             guarded_topk: w.guarded_topk,
@@ -136,8 +137,11 @@ pub(crate) fn encode_into<'a>(
         } else {
             projections::try_encode(ctx, enc, input, weights, b)?
         };
-        fused_flags.push(fused);
-        if !(batch_topk && fused) {
+        if batch_topk {
+            if !fused {
+                encode_singleton_router_projections(ctx, enc, input, weights, b)?;
+            }
+        } else {
             encode_singleton_router(ctx, enc, input, weights, b, fused)?;
         }
         if !(batch_shared && fused) {
@@ -157,28 +161,20 @@ pub(crate) fn encode_into<'a>(
         }
     }
     if batch_topk {
-        if fused_flags.iter().all(|&fused| fused) {
-            let logits: Vec<_> = members.iter().map(|w| &w.router_logits).collect();
-            let ids: Vec<_> = members.iter().map(|w| &w.topk_ids).collect();
-            let topk_weights: Vec<_> = members.iter().map(|w| &w.topk_weights).collect();
-            let status: Vec<_> = members.iter().map(|w| &w.route_status).collect();
-            if !guarded_topk::encode_members_with_status(
-                ctx,
-                enc,
-                &logits,
-                &ids,
-                &topk_weights,
-                &status,
-            )? {
-                for w in &members {
-                    super::encode_singleton_topk(ctx, enc, g, w)?;
-                }
-            }
-        } else {
-            for (w, &fused) in members.iter().zip(&fused_flags) {
-                if fused {
-                    super::encode_singleton_topk(ctx, enc, g, w)?;
-                }
+        let logits: Vec<_> = members.iter().map(|w| &w.router_logits).collect();
+        let ids: Vec<_> = members.iter().map(|w| &w.topk_ids).collect();
+        let topk_weights: Vec<_> = members.iter().map(|w| &w.topk_weights).collect();
+        let status: Vec<_> = members.iter().map(|w| &w.route_status).collect();
+        if !guarded_topk::encode_members_with_status(
+            ctx,
+            enc,
+            &logits,
+            &ids,
+            &topk_weights,
+            &status,
+        )? {
+            for w in &members {
+                super::encode_singleton_topk(ctx, enc, g, w)?;
             }
         }
     }

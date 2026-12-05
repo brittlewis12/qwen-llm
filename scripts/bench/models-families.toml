@@ -44,6 +44,18 @@ quant = "UD-Q3_K_XL"
 path = "Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf"
 tg_depths = [0, 8192]
 
+# The pinned llama.cpp predates Qwen4 (`pre = "qwen4"` / 40-layer qwen4exp)
+# support, so the lcpp cell is reported rather than measured.
+[[models]]
+tag = "qwen4-35b-a3b"
+display = "Qwen4-35B-A3B"
+family = "qwen4exp"
+kind = "moe"
+quant = "UD-Q4_K_XL"
+path = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+lcpp = false
+tg_depths = [0, 8192, 32768]
+
 [[models]]
 tag = "ds4-flash"
 display = "DeepSeek-V4-Flash-0731"

@@ -734,18 +734,24 @@ fn qwen4_frontier_quality() {
                     if !serial_greedy.is_empty() {
                         r.reset()?;
                         zero_persistent_state(r);
+                        let plan = normal_plan(r, ids.len())?;
                         r.prefill(&ids)?;
                         let timing = r.last_prefill_timing().unwrap();
                         require(
-                            timing.packed_token_count == ids.len()
+                            timing.token_count == ids.len()
+                                && timing.packed_token_count == plan.packed_token_count
+                                && plan.contains_selection
                                 && timing.contains_selection
-                                && timing.command_count > 1,
-                            "sanity did not cross packed/selection boundaries",
+                                && plan.packed_ranges.len() > 1
+                                && timing.command_count
+                                    == plan.packed_ranges.len() + ids.len() - plan.scalar_start,
+                            "sanity did not execute the planned packed/selection boundaries",
                         )?;
                         emit(
                             out,
                             json!({"event":"sanity_prefill","commands":timing.command_count,"packed_tokens":timing.packed_token_count,
-                        "contains_selection":timing.contains_selection,"state":state(r)}),
+                        "contains_selection":timing.contains_selection,"scalar_tail_tokens":ids.len()-timing.packed_token_count,
+                        "state":state(r)}),
                         );
                         for (step, (token, reference)) in serial_greedy.into_iter().enumerate() {
                             let candidate = r.logits()?.to_vec();

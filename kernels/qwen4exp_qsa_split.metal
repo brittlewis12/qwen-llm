@@ -1,8 +1,8 @@
 // Split/GQA decode adapted from antirez/ds4 9139e2a, metal/qwen4.metal.
-// Production decode attention for the released 24/2/256 QSA geometry:
+// Production decode attention for the qualified QSA GQA geometries:
 // incumbent QK logits and global softmax order; the value accumulation is
 // split across key ranges (one threadgroup per split and KV head, each
-// SIMD-group owning three query heads) and merged with the gate.
+// SIMD-group owning up to three query heads) and merged with the gate.
 // MIT License
 // Copyright (c) 2026 The ds4.c authors
 // Copyright (c) 2023-2026 The ggml authors
@@ -32,6 +32,7 @@ struct qwen4exp_split_args {
     uint splits;
     uint keys_per_split;
     uint row_stride;
+    uint heads_per_kv;
 };
 
 inline void fn_qsa_softmax_body(constant qwen4exp_split_args &args, device float *logits,
@@ -81,14 +82,16 @@ kernel void kernel_qwen4exp_qsa_split_softmax_f32(
     fn_qsa_softmax_body(args, logits, partials, scratch, head, lane, sg, simd_lane);
 }
 
-// Released geometry only: 24 query heads / 2 KV heads / 256 dimensions.
-// One SIMDgroup owns three heads; four SIMDgroups cover one KV head.
-inline void fn_qsa_value_body(constant qwen4exp_split_args &args, device const float *masses,
+// Two KV heads, 256 dimensions, four SIMDgroups per KV head. Keep the
+// per-SIMD head count a compile-time constant so the incumbent GQA12 loop
+// remains the same specialized reduction and the smaller groups omit work.
+template <uint HeadsPerSIMD>
+inline void fn_qsa_value_body_impl(constant qwen4exp_split_args &args, device const float *masses,
                               device const half *values, device const int *ids, device float *partials,
                               uint2 group, ushort sg, ushort lane) {
     if (group.x >= args.splits || group.y >= 2u) return;
-    const uint first_head = group.y * 12u + uint(sg) * 3u;
-    float numerator[3][8] = {};
+    const uint first_head = group.y * (4u * HeadsPerSIMD) + uint(sg) * HeadsPerSIMD;
+    float numerator[HeadsPerSIMD][8] = {};
     const uint end = min(args.id_count, (group.x + 1u) * args.keys_per_split);
     for (uint slot = group.x * args.keys_per_split; slot < end; ++slot) {
         const int position = ids[slot];
@@ -98,18 +101,27 @@ inline void fn_qsa_value_body(constant qwen4exp_split_args &args, device const f
         for (uint d = 0u; d < 8u; ++d) {
             value[d] = float(values[base + d * 32u]);
         }
-        for (uint h = 0u; h < 3u; ++h) {
+        for (uint h = 0u; h < HeadsPerSIMD; ++h) {
             const float mass = masses[(ulong)(first_head + h) * args.row_stride + slot];
             for (uint d = 0u; d < 8u; ++d) {
                 numerator[h][d] += value[d] * mass;
             }
         }
     }
-    for (uint h = 0u; h < 3u; ++h) {
+    for (uint h = 0u; h < HeadsPerSIMD; ++h) {
         const ulong base = ((ulong)(first_head + h) * args.splits + group.x) * 258u;
         for (uint d = 0u; d < 8u; ++d) {
             partials[base + 2u + uint(lane) + d * 32u] = numerator[h][d];
         }
+    }
+}
+inline void fn_qsa_value_body(constant qwen4exp_split_args &args, device const float *masses,
+                              device const half *values, device const int *ids, device float *partials,
+                              uint2 group, ushort sg, ushort lane) {
+    switch (args.heads_per_kv) {
+        case 12u: fn_qsa_value_body_impl<3>(args, masses, values, ids, partials, group, sg, lane); break;
+        case 8u: fn_qsa_value_body_impl<2>(args, masses, values, ids, partials, group, sg, lane); break;
+        case 4u: fn_qsa_value_body_impl<1>(args, masses, values, ids, partials, group, sg, lane); break;
     }
 }
 kernel void kernel_qwen4exp_qsa_split_f16(
@@ -122,7 +134,7 @@ kernel void kernel_qwen4exp_qsa_split_f16(
 
 inline void fn_qsa_merge_body(constant qwen4exp_split_args &args, device const float *partials,
                               device const float *gate, device float *output, uint head, ushort lane) {
-    if (head >= 24u) return;
+    if (head >= args.heads_per_kv * 2u) return;
     device const float * row = partials + (ulong)head * args.splits * 258u;
     const float denominator = row[0];
     float numerator[8] = {};

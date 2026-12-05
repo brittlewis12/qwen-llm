@@ -1,9 +1,9 @@
 //! Decode attention with the value accumulation split across key ranges.
 //!
 //! The incumbent kernel runs one threadgroup per query head looping over
-//! every selected key, so at the 2,048-key budget it occupies 24
-//! threadgroups and reads each value row once per query head. The split
-//! path keeps the incumbent logits and global softmax, then accumulates
+//! every selected key, so at the 2,048-key budget it occupies one
+//! threadgroup per query head and reads each value row once per query head.
+//! The split path keeps the incumbent logits and global softmax, then accumulates
 //! values over `splits` key ranges per KV head (up to 128 threadgroups,
 //! each value row read once per KV head) and merges the partials with the
 //! sigmoid gate. Only the F32 summation order of the value sum changes.
@@ -18,8 +18,15 @@ const KEYS_PER_SPLIT: usize = 32;
 /// inside one threadgroup's loop before that overhead pays back.
 pub(crate) const MIN_IDS: usize = 256;
 
+crate::env_flag!(
+    /// Split QSA decode value accumulation over key ranges on qualified
+    /// head geometries. Default on; set 0 for chronological single-pass attention.
+    default_on enabled,
+    "QWEN_FN_QSA_SPLIT_DECODE"
+);
+
 pub(crate) fn eligible(g: QwenSparseAttentionMetalGeometry, ids: usize) -> bool {
-    g.supports_split_decode() && ids >= MIN_IDS
+    enabled() && g.supports_split_decode() && ids >= MIN_IDS
 }
 
 pub(crate) fn splits_for(ids: usize) -> usize {
@@ -59,6 +66,7 @@ struct Args {
     splits: u32,
     keys_per_split: u32,
     row_stride: u32,
+    heads_per_kv: u32,
 }
 
 pub(super) fn encode(
@@ -86,6 +94,7 @@ pub(super) fn encode_to(
         splits: splits as u32,
         keys_per_split: ids.div_ceil(splits).max(1) as u32,
         row_stride: workspace.geometry.output_width() as u32,
+        heads_per_kv: (workspace.geometry.query_heads / workspace.geometry.kv_heads) as u32,
     };
     if ids > 0 {
         encode_attention_logits(ctx, enc, workspace, ids)?;
@@ -97,7 +106,7 @@ pub(super) fn encode_to(
     enc.set_threadgroup_memory(0, ATTENTION_SCRATCH_BYTES);
     enc.dispatch(
         MTLSize {
-            width: 24,
+            width: workspace.geometry.query_heads,
             height: 1,
             depth: 1,
         },
@@ -117,7 +126,7 @@ pub(super) fn encode_to(
     enc.dispatch(
         MTLSize {
             width: splits,
-            height: 2,
+            height: workspace.geometry.kv_heads,
             depth: 1,
         },
         MTLSize {
@@ -134,7 +143,7 @@ pub(super) fn encode_to(
     enc.set_tensor(3, output);
     enc.dispatch(
         MTLSize {
-            width: 24,
+            width: workspace.geometry.query_heads,
             height: 1,
             depth: 1,
         },

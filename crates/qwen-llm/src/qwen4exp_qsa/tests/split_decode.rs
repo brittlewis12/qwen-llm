@@ -16,21 +16,25 @@ fn check_guards(storage: &MetalTensor) {
 #[test]
 #[ignore = "serial Metal; model-free Flash-Next split attention numerical and timing screen"]
 fn split_decode_attention_screen() {
-    qualify_split_attention(true);
+    qualify_split_attention(true, 24);
 }
 
 #[test]
 #[ignore = "production lease; one numerical-only primitive qualification for incumbent-softmax repair"]
 fn split_decode_compatibility_repair_primitives() {
-    qualify_split_attention(false);
+    for heads in [24, 16, 8] {
+        qualify_split_attention(false, heads);
+    }
 }
 
-fn qualify_split_attention(timing: bool) {
+fn qualify_split_attention(timing: bool, heads: u32) {
     let _benchmark_lease =
         crate::metal::acquire_metal_benchmark_lease().expect("production GPU lease required");
     let ctx = MetalContext::new().expect("real Metal required; no skipped screen");
-    let config = Qwen4ExpConfig::flash_next_reference();
+    let mut config = Qwen4ExpConfig::flash_next_reference();
+    config.attention.query_heads = heads;
     let g = QwenSparseAttentionMetalGeometry::from_config(&config, 3, 4_100).unwrap();
+    assert!(g.supports_split_decode());
     let workspace = QwenSparseAttentionMetalWorkspace::new(&ctx, g).unwrap();
     super::super::split_decode::preflight(&ctx).unwrap();
     let mut random = 0x4d595df4d0f33173_u64;
@@ -59,7 +63,7 @@ fn qualify_split_attention(timing: bool) {
         .collect();
     write_f32_tensor(&workspace.raw_gate, &gates);
     let (output_storage, output) = guarded(&ctx, g.query_width());
-    let (partial_storage, partials) = guarded(&ctx, 24 * 64 * 258);
+    let (partial_storage, partials) = guarded(&ctx, g.query_heads * 64 * 258);
     let cases = [
         (0, 1.0, 0),
         (1, 1.0, 0),
@@ -92,7 +96,8 @@ fn qualify_split_attention(timing: bool) {
             .collect();
         write_i32_tensor(&workspace.token_ids, &ids);
         let splits = count.div_ceil(32).clamp(1, 64);
-        let active_partials = partials.view_subrange(0, vec![(24 * splits * 258) as u64]);
+        let active_partials =
+            partials.view_subrange(0, vec![(g.query_heads * splits * 258) as u64]);
         let run = |candidate: bool, repeats: usize| {
             let command = ctx.queue.commandBuffer().unwrap();
             let encoder = KernelEncoder::begin(&command);
@@ -148,7 +153,7 @@ fn qualify_split_attention(timing: bool) {
             baseline = Some(observed);
         }
         write_f32_tensor(&output, &vec![f32::NAN; g.query_width()]);
-        write_f32_tensor(&partials, &vec![f32::NAN; 24 * 64 * 258]);
+        write_f32_tensor(&partials, &vec![f32::NAN; g.query_heads * 64 * 258]);
         run(true, 1);
         let candidate = read_f32(&output);
         let max_abs = compare(&candidate, &expected, "split/F64");
@@ -162,14 +167,14 @@ fn qualify_split_attention(timing: bool) {
         }
         assert!(read_f32(&active_partials).iter().all(|v| !v.is_nan()));
         assert!(
-            read_f32(&partials)[24 * splits * 258..]
+            read_f32(&partials)[g.query_heads * splits * 258..]
                 .iter()
                 .all(|v| v.is_nan())
         );
         check_guards(&output_storage);
         check_guards(&partial_storage);
         eprintln!(
-            "split_qsa correctness count={count} amplitude={amplitude} id_mode={id_mode} splits={splits} max_abs_f64={max_abs:.9e}"
+            "split_qsa correctness heads={heads} count={count} amplitude={amplitude} id_mode={id_mode} splits={splits} max_abs_f64={max_abs:.9e}"
         );
 
         if timing
@@ -247,12 +252,12 @@ fn oracle(
     ids: &[i32],
 ) -> Vec<f64> {
     let mut result = vec![0.0; g.query_width()];
-    for head in 0..24 {
+    for head in 0..g.query_heads {
         let valid: Vec<usize> = ids
             .iter()
             .copied()
             .filter(|&id| id >= 0 && (id as usize) < g.capacity)
-            .map(|id| (id as usize * 2 + head / 12) * 256)
+            .map(|id| (id as usize * g.kv_heads + head / (g.query_heads / g.kv_heads)) * 256)
             .collect();
         if valid.is_empty() {
             continue;

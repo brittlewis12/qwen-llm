@@ -14,7 +14,10 @@ pub(super) fn eligible(
 ) -> bool {
     enabled()
         && decode_reuse::batch_enabled()
-        && selected_value::geometry_qualified(g)
+        // The batched logits kernel covers exactly three groups of four
+        // heads per KV head; independent of prefill-selected eligibility.
+        && g.query_heads == 24
+        && g.supports_split_decode()
         && members.iter().zip(controls).all(|(w, &(_, n))| {
             w.split_decode_scratch.is_some() && split_decode::eligible(g, ids(g, n))
         })
@@ -27,6 +30,7 @@ struct Split {
     splits: u32,
     keys_per_split: u32,
     row_stride: u32,
+    heads_per_kv: u32,
 }
 pub(in crate::qwen4exp_qsa) fn encode(
     ctx: &MetalContext,
@@ -48,6 +52,7 @@ pub(in crate::qwen4exp_qsa) fn encode(
                 splits: s as u32,
                 keys_per_split: n.div_ceil(s).max(1) as u32,
                 row_stride: g.output_width() as u32,
+                heads_per_kv: (g.query_heads / g.kv_heads) as u32,
             }
         })
         .collect();

@@ -470,3 +470,127 @@ fn product_split_decode_shared_prefix() {
         );
     }
 }
+
+// Real teacher-forced corpus replay against the preceding decode routes.
+// Only compact metrics are retained; the reference rows live in RAM.
+fn qwen4_decode_gate_corpus(lever: &str) {
+    let model = std::env::var_os("FLASH_PREFILL_MODEL").expect("Qwen4 model path");
+    let corpus = std::env::var_os("QWEN_QWEN4_REPLAY_IDS").expect("forced IDs");
+    let ids: Vec<u32> = std::fs::read_to_string(corpus)
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(ids.len() > 256);
+    let ctx = MetalContext::new().unwrap();
+    let gguf = GgufFile::open(model).unwrap();
+    let config = Qwen4ExpConfig::from_gguf(&gguf).unwrap();
+    assert_eq!(config.attention.query_heads, 16);
+    let capacity = Qwen4ExpSessionCapacity::for_forward_limit(&config, ids.len()).unwrap();
+    let mut model = Qwen4ExpLoadedModel::load_with_decode_options(
+        &ctx,
+        &gguf,
+        capacity,
+        None,
+        Qwen4ExpDecodeOptions::default(),
+    )
+    .unwrap();
+    let mut runner = model.create_runner(&ctx).unwrap();
+    let empty = runner.workspace.checkpoint_for_tests();
+    let mut rows = Vec::with_capacity(ids.len() - 1);
+    let (mut exact, mut same_top1, mut delta, mut kl, mut max_abs) = (0, 0, 0.0, 0.0, 0.0f64);
+    let lz = |v: &[f32]| {
+        let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        m + v
+            .iter()
+            .map(|&x| (f64::from(x) - m).exp())
+            .sum::<f64>()
+            .ln()
+    };
+    let top = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0
+    };
+    for candidate in [false, true] {
+        runner.reset().unwrap();
+        runner.workspace.restore_checkpoint_for_tests(&empty);
+        runner
+            .workspace
+            .configure_guarded_topk(&ctx, lever != "topk" || candidate)
+            .unwrap();
+        runner
+            .workspace
+            .configure_hc_up_mix(&ctx, lever == "hc" && candidate)
+            .unwrap();
+        let split = match lever {
+            "topk" => false,
+            "split" => candidate,
+            _ => true,
+        };
+        let ((), records) = with_probe(split, || {
+            for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
+                let logits = runner.forward_token(token).unwrap();
+                let row = logits.as_slice();
+                assert!(row.iter().all(|x| x.is_finite()));
+                if !candidate {
+                    rows.push(row.to_vec());
+                    continue;
+                }
+                let reference = &rows[p];
+                let equal = bytemuck::cast_slice::<f32, u8>(row)
+                    == bytemuck::cast_slice::<f32, u8>(reference);
+                exact += usize::from(equal);
+                same_top1 += usize::from(top(row) == top(reference));
+                if !equal {
+                    let (za, zb) = (lz(reference), lz(row));
+                    let target = ids[p + 1] as usize;
+                    delta += zb - f64::from(row[target]) - za + f64::from(reference[target]);
+                    kl += reference
+                        .iter()
+                        .zip(row)
+                        .map(|(&a, &b)| {
+                            (f64::from(a) - za).exp() * (f64::from(a) - za - f64::from(b) + zb)
+                        })
+                        .sum::<f64>();
+                    let error = crate::compare::report_max_abs_diff_f64(reference, row);
+                    assert!(error.is_finite());
+                    max_abs = max_abs.max(error);
+                }
+            }
+        });
+        if lever == "split" {
+            assert!(!records.is_empty());
+            assert!(records.iter().all(|row| row.split == candidate));
+        }
+        eprintln!(
+            "decode_gate_corpus lever={lever} candidate={candidate} split_steps={}",
+            records.len()
+        );
+    }
+    let targets = rows.len();
+    eprintln!(
+        "decode_gate_corpus lever={lever} targets={targets} exact={exact} top1={same_top1} dNLL={:.9} mean_KL={:.9} max_abs={max_abs:.9}",
+        delta / targets as f64,
+        kl / targets as f64
+    );
+    if lever == "topk" {
+        assert_eq!(exact, targets);
+    } else {
+        assert!((delta / targets as f64).abs() <= 0.005 && kl / targets as f64 <= 0.01);
+    }
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced decode witness"]
+fn qwen4_decode_gate_topk_corpus() {
+    qwen4_decode_gate_corpus("topk");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced decode witness"]
+fn qwen4_decode_gate_split_corpus() {
+    qwen4_decode_gate_corpus("split");
+}

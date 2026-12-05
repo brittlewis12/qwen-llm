@@ -408,16 +408,15 @@ pub struct QwenSparseAttentionWorkspaceByteEstimate {
 }
 
 impl QwenSparseAttentionMetalGeometry {
-    /// The released 24/2/256 geometry whose decode attention has a split
-    /// value-accumulation kernel.
+    /// Decode split value groups have four SIMDgroups per KV head, each
+    /// accumulating one to three query heads, with 256-dimensional values.
     pub(crate) fn supports_split_decode(self) -> bool {
-        (
-            self.query_heads,
-            self.kv_heads,
-            self.head_dim,
-            self.token_budget,
-            self.ratio,
-        ) == (24, 2, 256, 2048, 4)
+        self.kv_heads == 2
+            && self.head_dim == MAIN_HEAD_DIM
+            && (8..=24).contains(&self.query_heads)
+            && self.query_heads.is_multiple_of(8)
+            && self.token_budget == 2048
+            && self.ratio == 4
     }
 
     /// The selected packed decode kernel needs head dim 256 and a GQA group

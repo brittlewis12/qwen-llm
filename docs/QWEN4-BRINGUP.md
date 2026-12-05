@@ -266,8 +266,13 @@ semantics").
   its serial run by KL up to 7.16 on v2 while mean NLL moves by 0.012 nats,
   so no logit-level bound on a sensitive corpus can tell amplification from
   a bug. The perturbation control runs per judged corpus, with injection
-  points, seeds, metrics and the 3x multiplier unchanged. A precision-change
-  path then passes only if all of these hold:
+  points, seeds, metrics and the 3x multiplier unchanged. It rounds at every
+  staging point the path has, in the precision the path uses there (packed
+  prefill casts its two wide-chunk PLE projections to BF16 and stages the
+  rest in F16; a control that rounded only to F16 left packed's PLE state
+  84-192 times above it, while serial with the actual BF16 casts matched
+  packed to 7e-6). A precision-change path then passes only if all of these
+  hold:
   - layer-local swap equivalence: for every mixer type (GDN, QSA, MoE, PLE),
     at every chunk-boundary position and the EOS position, the same inputs
     and state give at most 5e-4 relative RMS (twice the measured per-layer

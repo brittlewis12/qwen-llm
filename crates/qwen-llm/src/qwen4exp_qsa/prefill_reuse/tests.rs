@@ -61,12 +61,14 @@ fn size(x: usize, y: usize, z: usize) -> MTLSize {
         depth: z,
     }
 }
-fn attention(ctx: &MetalContext) {
+fn attention(ctx: &MetalContext, heads: usize) {
     const Q: usize = 32;
     for start in [2051usize, 32768, 131072] {
         let c = start + Q + 5;
         let mut seed = 0x12345678fedcba98;
-        let q: Vec<f32> = (0..256 * 24 * Q).map(|_| next(&mut seed) * 0.5).collect();
+        let q: Vec<f32> = (0..256 * heads * Q)
+            .map(|_| next(&mut seed) * 0.5)
+            .collect();
         let k: Vec<half::f16> = (0..256 * 2 * c)
             .map(|_| half::f16::from_f32(next(&mut seed)))
             .collect();
@@ -84,7 +86,7 @@ fn attention(ctx: &MetalContext) {
             ctx,
             bytemuck::cast_slice(&q),
             GgmlType::F32,
-            vec![256, 24, Q as u64],
+            vec![256, heads as u64, Q as u64],
         );
         let kt = guarded(
             ctx,
@@ -114,16 +116,16 @@ fn attention(ctx: &MetalContext) {
             .map(|_| {
                 guarded(
                     ctx,
-                    bytemuck::cast_slice(&vec![0x7fc00001u32; 2051 * 24 * Q]),
+                    bytemuck::cast_slice(&vec![0x7fc00001u32; 2051 * heads * Q]),
                     GgmlType::F32,
-                    vec![2051, 24, Q as u64],
+                    vec![2051, heads as u64, Q as u64],
                 )
             })
             .collect();
         let a = AttentionArgs {
             start: start as u32,
             count: Q as u32,
-            qh: 24,
+            qh: heads as u32,
             kvh: 2,
             dim: 256,
             budget: 512,
@@ -146,7 +148,10 @@ fn attention(ctx: &MetalContext) {
             for (b, t) in [&qt, &kt, &it, &ct, &st, &outs[i]].iter().enumerate() {
                 enc.set_tensor((b + 1) as usize, t);
             }
-            enc.dispatch(size(3 * 2051usize.div_ceil(32), 2, Q), size(128, 1, 1));
+            enc.dispatch(
+                size(heads / 8 * 2051usize.div_ceil(32), 2, Q),
+                size(128, 1, 1),
+            );
         }
         enc.end();
         cmd.commit();
@@ -161,9 +166,14 @@ fn attention(ctx: &MetalContext) {
         for t in &outs {
             guards(t);
         }
-        eprintln!("logits depth{start}: all bits/guards match");
+        eprintln!("logits heads{heads} depth{start}: all bits/guards match");
+        if heads == 16 {
+            continue;
+        }
         let gates: Vec<f32> = (0..12288 * Q).map(|_| next(&mut seed) * 0.5).collect();
-        let masses: Vec<f32> = (0..2051 * 24 * Q).map(|_| next(&mut seed).abs()).collect();
+        let masses: Vec<f32> = (0..2051 * heads * Q)
+            .map(|_| next(&mut seed).abs())
+            .collect();
         let den: Vec<f32> = (0..24 * Q)
             .map(|i| if i % 37 == 0 { 0.0 } else { 1024.0 })
             .collect();
@@ -177,7 +187,7 @@ fn attention(ctx: &MetalContext) {
             ctx,
             bytemuck::cast_slice(&masses),
             GgmlType::F32,
-            vec![2051, 24, Q as u64],
+            vec![2051, heads as u64, Q as u64],
         );
         let dt = guarded(
             ctx,
@@ -275,5 +285,6 @@ fn reused_attention_matches_incumbent_bits_and_guards_at_depth() {
         assert!(!pipelines.uses_vector(31, start));
         assert!(!pipelines.uses_split(31, start));
     }
-    attention(&ctx);
+    attention(&ctx, 24);
+    attention(&ctx, 16);
 }

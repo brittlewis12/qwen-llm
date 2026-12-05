@@ -191,18 +191,34 @@ pub(super) fn selector_pipeline(
     )
 }
 
+crate::env_flag!(
+    /// Reuse original F32 queries across selected keys in full N32 GQA8
+    /// Qwen4 prefill bands from the selection frontier. Exact F32/F16
+    /// logits; set 0 for the incumbent GQA4 logits. The global reuse flag
+    /// and SIMD capability check still apply; Flash-Next stays unchanged.
+    default_on qwen4_logits_reuse_enabled,
+    "QWEN_FN_QSA_PREFILL_GQA8_LOGITS"
+);
+
+fn gqa8_logits_geometry(g: QwenSparseAttentionMetalGeometry) -> bool {
+    (
+        g.query_heads,
+        g.kv_heads,
+        g.head_dim,
+        g.token_budget,
+        g.ratio,
+    ) == (16, 2, 256, 2048, 4)
+}
+
 pub(super) fn logits_pipeline(
     ctx: &MetalContext,
     g: QwenSparseAttentionMetalGeometry,
     start: usize,
     count: usize,
 ) -> Result<Option<Pipeline>, MetalError> {
-    if !logits_reuse_enabled()
-        || !simd_available(ctx)
-        || !selected_value::geometry_qualified(g)
-        || count != 32
-        || start < 32768
-    {
+    let qualified = (selected_value::geometry_qualified(g) && start >= 32768)
+        || (gqa8_logits_geometry(g) && qwen4_logits_reuse_enabled() && start >= 2051);
+    if !logits_reuse_enabled() || !simd_available(ctx) || !qualified || count != 32 {
         return Ok(None);
     }
     optional(

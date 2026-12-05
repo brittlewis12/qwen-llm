@@ -1746,6 +1746,14 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
             )
         };
         let start_position = g.output_width();
+        let logits_kernel = if prefill_reuse::logits_pipeline(ctx, g, start_position, query_count)
+            .unwrap()
+            .is_some()
+        {
+            "kernel_qwen4exp_qsa_logits_reuse4_f32"
+        } else {
+            "kernel_qwen4exp_qsa_attention_logits_packed_gqa4_f16"
+        };
         let packed = fixture.scratch.views(query_count).unwrap();
         for _ in 0..repetitions {
             let reference_logits = MetalTensor::zeros_f32(
@@ -1869,7 +1877,7 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
                 "kernel_qwen4exp_qsa_index_scores_packed_4x128_f16",
                 "kernel_deepseek_v4_select_top_k_radix4_ids_f32",
                 "kernel_qwen4exp_qsa_expand_ids_packed_i32",
-                "kernel_qwen4exp_qsa_attention_logits_packed_gqa4_f16",
+                logits_kernel,
             ];
             if product_value {
                 expected_kernels.push(selected_value::SOFTMAX);
@@ -1897,7 +1905,7 @@ fn selected_attention_packet_matches_geometry(ctx: &MetalContext, heads: usize) 
             assert_dispatch_shape(
                 &census,
                 "qwen4exp.qsa.selected_attention.packet",
-                "kernel_qwen4exp_qsa_attention_logits_packed_gqa4_f16",
+                logits_kernel,
                 [
                     ((g.query_heads / g.kv_heads / PACKED_ATTENTION_HEADS_PER_TG)
                         * g.output_width().div_ceil(32)) as u64,

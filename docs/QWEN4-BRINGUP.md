@@ -425,6 +425,26 @@ semantics").
     of ten are frozen before any capture.
   If v4 passes and the planted bugs still fail by ten times, P1 serial passes
   with v2 and v3 kept as documented findings.
+- Serial verdict under the sensitivity floor, 2026-12-05: REFUSED, under the
+  rule above that this was the last serial amendment. Recorded:
+  - the planted bugs, re-verified under the v3 floor: all ten fail on their
+    expected criteria by 105 times to infinitely, with the same ratios as
+    without the floor; clean v3 passes;
+  - v3 (reported, not gated) passes under its floor: 31 of 216,447 points
+    use a floor, none is unmeasurable, the F32-pooling control sets none;
+  - v4 (judged) fails: HC stream relative RMS 1.03 times its effective bound
+    (layer 39, step 832), result norm 1.05 (step 832), router logits 1.22
+    (layer 23, step 3272), indexer scores 1.30 (layer 27, step 1826), and
+    three indexer points unmeasurable (floor above ten times the bound); 211
+    of 199,447 points use a floor. Everything else passes well inside its
+    bound: KL worst 0.29 and mean 0.08 times, logits 0.52, top-1 88 of 88,
+    PLE exact, all 122 MoE decision flips within the near-tie delta.
+  The margins are small and the failing points are isolated, consistent
+  with an eight-member ensemble underestimating tail sensitivity, but the
+  rule fixed before the run does not pass them, and no further amendment is
+  made in P1. Whether to use the serial path on the strength of the rest of
+  the evidence, or to certify it under a new, separately registered method,
+  is a decision outside this gate.
 - Planted bugs: before any corpus is judged, each of these must fail the gate
   by at least ten times its bound: PLE dropped, two HC streams swapped, PLE
   history off by one, history carried across EOS, a wrong rope section, the

@@ -57,7 +57,6 @@ pub(super) struct Prepared {
 #[derive(Clone)]
 pub(super) struct Qwen4Serve {
     tokenizer: std::sync::Arc<Tokenizer>,
-    policy: super::partition_qwen4::Qwen4Policy,
 }
 
 impl Prepared {
@@ -117,7 +116,6 @@ impl Prepared {
                 tokenizer: std::sync::Arc::new(
                     Tokenizer::from_gguf(gguf).context("load Qwen4 tokenizer")?,
                 ),
-                policy: super::partition_qwen4::Qwen4Policy::from_env()?,
             })
         } else {
             None
@@ -486,7 +484,6 @@ impl GenerationBackend for FlashNextBackend {
                 sampling: self.release_sampling,
                 limits: self.output_limits(),
                 tokenizer: std::sync::Arc::clone(&qwen4.tokenizer),
-                policy: qwen4.policy,
             };
         }
         super::request_profile::RequestProfile::FlashNext {

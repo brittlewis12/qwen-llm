@@ -1231,9 +1231,6 @@ fn handle_responses(
                     super::events::envelope_echo(request),
                 )?;
                 response.set_allowed_tools(request.allowed_tools.clone());
-                if output_protocol.passes_undeclared() {
-                    response.set_pass_undeclared(declared_tool_names(request));
-                }
                 let mut partition =
                     OutputPartition::with_headroom(output_protocol, backend.output_headroom());
                 let mut events = Vec::new();
@@ -1244,21 +1241,17 @@ fn handle_responses(
                     }
                 }
                 drop(sink);
-                let incomplete = match partition.finish_with_status(outcome.end, &mut events) {
-                    Ok(incomplete) => incomplete,
-                    Err(error) => {
-                        note_server_failure(backend, &error);
-                        return write_serve_error(&mut writer, &error);
-                    }
-                };
+                if let Err(error) = partition.finish(outcome.end, &mut events) {
+                    note_server_failure(backend, &error);
+                    return write_serve_error(&mut writer, &error);
+                }
                 for event in events.drain(..) {
                     response.on_partition(&event)?;
                 }
-                let envelope = response.finish_with(
+                let envelope = response.finish(
                     response_stop_reason(outcome.end),
                     outcome.usage,
                     ServeStats::echo_for(outcome.stats.as_ref(), request).as_ref(),
-                    incomplete.as_ref(),
                 )?;
                 write_json_response(&mut writer, 200, &envelope)
             }
@@ -1292,9 +1285,6 @@ fn handle_responses(
             super::events::envelope_echo(request),
         )?;
         response.set_allowed_tools(request.allowed_tools.clone());
-        if output_protocol.passes_undeclared() {
-            response.set_pass_undeclared(declared_tool_names(request));
-        }
         let mut sink = StreamingSink {
             stream: &mut response,
             partition: OutputPartition::with_headroom(output_protocol, backend.output_headroom()),
@@ -1317,22 +1307,18 @@ fn handle_responses(
                     );
                 }
                 let mut events = Vec::new();
-                let incomplete = match partition.finish_with_status(outcome.end, &mut events) {
-                    Ok(incomplete) => incomplete,
-                    Err(error) => {
-                        note_server_failure(backend, &error);
-                        response.fail(&error)?;
-                        return sse.done();
-                    }
-                };
+                if let Err(error) = partition.finish(outcome.end, &mut events) {
+                    note_server_failure(backend, &error);
+                    response.fail(&error)?;
+                    return sse.done();
+                }
                 for event in &events {
                     response.on_partition(event)?;
                 }
-                response.finish_with(
+                response.finish(
                     response_stop_reason(outcome.end),
                     outcome.usage,
                     ServeStats::echo_for(outcome.stats.as_ref(), request).as_ref(),
-                    incomplete.as_ref(),
                 )?;
                 sse.done()
             }
@@ -1368,16 +1354,6 @@ fn note_server_failure(backend: &mut dyn GenerationBackend, error: &ServeError) 
     if error.status >= 500 {
         backend.request_failed_on_server();
     }
-}
-
-/// The request's declared function names.
-fn declared_tool_names(request: &ServeRequest) -> Vec<String> {
-    request
-        .model_request
-        .tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect()
 }
 
 fn response_stop_reason(end: GenerationEnd) -> StopReason {

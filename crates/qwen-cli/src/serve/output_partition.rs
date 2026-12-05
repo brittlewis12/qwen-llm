@@ -125,14 +125,6 @@ impl OutputProtocol {
     pub(crate) fn frames_by_id(&self) -> bool {
         matches!(self, Self::Qwen4(_))
     }
-
-    /// Calls to functions the request did not declare are delivered (the
-    /// partition logs them) rather than suppressed with the other
-    /// non-executable names.
-    pub(crate) fn passes_undeclared(&self) -> bool {
-        matches!(self, Self::Qwen4(output)
-            if output.0.policy.undeclared_function == super::partition_qwen4::UndeclaredPolicy::Pass)
-    }
 }
 
 pub(crate) enum OutputPartition {
@@ -253,29 +245,8 @@ impl OutputPartition {
         end: GenerationEnd,
         events: &mut Vec<PartitionEvent>,
     ) -> Result<(), ServeError> {
-        self.finish_with_status(end, events).map(|_| ())
-    }
-
-    /// [`Self::finish`], also reporting why the response is `incomplete` when
-    /// the family's output decided that beyond the token budget (Qwen4).
-    pub(crate) fn finish_with_status(
-        self,
-        end: GenerationEnd,
-        events: &mut Vec<PartitionEvent>,
-    ) -> Result<Option<super::partition_qwen4::Incomplete>, ServeError> {
-        if let Self::Qwen4(partition) = self {
-            return partition.finish(end, events);
-        }
-        self.finish_text(end, events).map(|()| None)
-    }
-
-    fn finish_text(
-        self,
-        end: GenerationEnd,
-        events: &mut Vec<PartitionEvent>,
-    ) -> Result<(), ServeError> {
         match self {
-            Self::Qwen4(_) => unreachable!("Qwen4 finishes through finish_with_status"),
+            Self::Qwen4(partition) => partition.finish(end, events),
             Self::Raw(mut utf8) => {
                 let text = utf8.finish();
                 if !text.is_empty() {

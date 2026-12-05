@@ -1498,28 +1498,21 @@ last user turn. Prompt ids are exact: nothing is recovered by encoding text.
 
 **Output.** Generated ids travel with their pieces (including across the owner
 and HTTP worker bridge) into `qwen4_chat::ResponseParser`; the text-level
-partition is not used. Framing follows control ids only. A function call is
-committed at its `</tool_call>` id and never before. Whitespace at a channel's
-tail is held and dropped at a boundary (a call, the end of reasoning, the end
-of output); a whitespace-only channel never opens an item. A budget cut inside
-a call keeps the earlier items, drops the call and ends `incomplete` with
-`max_output_tokens`. A stop id inside a call or a think block ends `incomplete`
-with reason `incomplete_tool_call` / `incomplete_reasoning` and an `error`
-output item (`code`, `message`); earlier items are kept. The call byte ceiling
-passed to the parser is the request's `OutputByteCeiling`.
-
-**Policy switches** (environment, read at startup, each defaulting to the
-conservative choice; an unknown value is a startup error):
-
-| Switch | Default | Alternative |
-|---|---|---|
-| `QWEN_QWEN4_MALFORMED_CALL` (a closed call whose markup is wrong) | `incomplete`: end the response `incomplete` with an error item (`malformed_tool_call`), keep earlier items | `skip`: drop that call, log it, continue |
-| `QWEN_QWEN4_AFTER_CALL_TEXT` (non-whitespace text after a call) | `diagnostic`: log it, never deliver it as content | `incomplete`: also end `incomplete` (`text_after_tool_call`) |
-| `QWEN_QWEN4_DUPLICATE_KEYS` (a parameter key written twice) | `malformed`: treat the call as malformed | `last`: accept, last value at the first position (the official parser's rule) |
-| `QWEN_QWEN4_UNDECLARED_FUNCTION` (a call to a name the request did not declare) | `pass`: deliver it, `declared=false` in the logs | `refuse`: treat as malformed |
-
-Delivering text after a call as content is not offered: the response object
-orders reasoning, message and calls, so a message after a call has no slot.
+partition is not used, and framing follows control ids only. Tool calls follow
+the Qwen3.x convention: the span from the first `<tool_call>` to the end of the
+output is judged whole when the output ends, any deviation yields zero calls
+and the entire span stays visible text (no salvage), and calls outside the
+request's tools are suppressed by the response stream as for every family. A
+budget or stop cut inside a call is the same deviation: the partial span is
+visible text and the status follows the stop reason (`incomplete` for the
+budget). Where the id-framed parser differs from the text parser: a repeated
+parameter key keeps the last value and the call stays valid; calls may follow
+each other directly (the Qwen4 encoder's own form) or with whitespace between;
+non-whitespace text between or after calls is a deviation. Argument values are
+coerced by the request's tool schema (strings stay strings). Whitespace at a
+channel's tail is held and dropped at a boundary (a call, the end of reasoning,
+the end of output), and a whitespace-only channel never opens an item. The
+tool span is bounded by the request's `OutputByteCeiling`.
 
 **Prefill, memory and concurrency.** Packed prefill, batched decode and the
 causal executor are refused by the engine for this file's dtypes (IQ4_NL token
@@ -1551,9 +1544,7 @@ of 141 and 110 of 128.
 Limits: a mid-conversation system or developer item is refused by the shared
 item parser (head only); there is no Qwen4 drafter; the owner scheduler is not
 used (see above); `x_qwen.template_style` is refused (Qwen4 defines no house
-departures from its encoder); a sampling request with `x_qwen.top_k: 0` on the
-GPU sampler returned a 500 (`gpu_sampler: all logits are negative infinity`) in
-one measured case and is not investigated here.
+departures from its encoder).
 
 ## Wire subset (Open Responses)
 

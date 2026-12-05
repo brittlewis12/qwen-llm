@@ -71,7 +71,6 @@ pub(crate) enum RequestProfile {
         sampling: SamplingDefaults,
         limits: OutputLimits,
         tokenizer: Arc<qwen_llm::tokenizer::Tokenizer>,
-        policy: super::partition_qwen4::Qwen4Policy,
     },
     DeepSeekV4 {
         style: TemplateStyle,
@@ -398,10 +397,7 @@ impl RequestProfile {
                 tool_byte_ceiling: Some(ceiling(limits)?),
             },
             Self::Qwen4 {
-                limits,
-                tokenizer,
-                policy,
-                ..
+                limits, tokenizer, ..
             } => {
                 let effort = super::render_qwen4::effort_of(request);
                 OutputProtocol::Qwen4(super::partition_qwen4::Qwen4Output(Arc::new(
@@ -410,13 +406,6 @@ impl RequestProfile {
                         start: crate::qwen4_run::start_for(effort),
                         tools: super::render_qwen4::tools(request)?,
                         call_ceiling: ceiling(limits)?,
-                        policy: *policy,
-                        declared: request
-                            .model_request
-                            .tools
-                            .iter()
-                            .map(|tool| tool.name.clone())
-                            .collect(),
                     },
                 )))
             }

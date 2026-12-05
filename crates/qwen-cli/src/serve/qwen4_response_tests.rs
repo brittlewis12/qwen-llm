@@ -4,7 +4,7 @@ use super::events::{CollectEvents, ResponseStream, StopReason, Usage};
 use super::items::{ServeRequest, parse_request};
 use super::output_memory::OutputByteCeiling;
 use super::output_partition::{GenerationEnd, OutputPartition, OutputProtocol};
-use super::partition_qwen4::{Qwen4Output, Qwen4OutputConfig, Qwen4Policy};
+use super::partition_qwen4::{Qwen4Output, Qwen4OutputConfig};
 use qwen_llm::qwen4_chat::{
     IM_END_ID, ResponseStart, THINK_CLOSE_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID, TokenBytes,
     Tools,
@@ -58,8 +58,6 @@ fn protocol(start: ResponseStart, request: &ServeRequest) -> OutputProtocol {
             "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}])))
         .unwrap(),
         call_ceiling: OutputByteCeiling::from_bytes(4096).unwrap(),
-        policy: Qwen4Policy::default(),
-        declared: request.model_request.tools.iter().map(|t| t.name.clone()).collect(),
     })))
 }
 
@@ -82,9 +80,6 @@ fn respond(
     )
     .unwrap();
     response.set_allowed_tools(request.allowed_tools.clone());
-    if protocol.passes_undeclared() {
-        response.set_pass_undeclared(vec!["get_weather".into()]);
-    }
     let mut partition = OutputPartition::new(protocol);
     let mut events = Vec::new();
     for &id in generated {
@@ -93,7 +88,7 @@ fn respond(
             response.on_partition(&event).unwrap();
         }
     }
-    let incomplete = partition.finish_with_status(end, &mut events).unwrap();
+    partition.finish(end, &mut events).unwrap();
     for event in events.drain(..) {
         response.on_partition(&event).unwrap();
     }
@@ -101,9 +96,7 @@ fn respond(
         GenerationEnd::StopToken(_) => StopReason::Eos,
         GenerationEnd::TokenLimit => StopReason::TokenLimit,
     };
-    let envelope = response
-        .finish_with(reason, Usage::default(), None, incomplete.as_ref())
-        .unwrap();
+    let envelope = response.finish(reason, Usage::default(), None).unwrap();
     (writer.0, envelope)
 }
 
@@ -175,36 +168,41 @@ fn a_whitespace_only_message_is_never_opened() {
     );
 }
 
+/// The text of the message item, if any.
+fn message_text(envelope: &Value) -> Option<String> {
+    envelope["output"]
+        .as_array()?
+        .iter()
+        .find(|item| item["type"] == "message")
+        .map(|item| item["content"][0]["text"].as_str().unwrap().to_owned())
+}
+
 #[test]
-fn a_stop_inside_a_call_is_incomplete_with_an_error_item_and_earlier_items_kept() {
+fn a_stop_inside_a_call_is_completed_with_the_partial_span_as_visible_text() {
     let mut generated = ids("Looking up. ");
     let mut open = call("get_weather", &[("city", "Paris")]);
     open.pop();
     generated.extend(open);
-    let (events, envelope) = respond(
+    let (_, envelope) = respond(
         ResponseStart::Content,
         &generated,
         GenerationEnd::StopToken(IM_END_ID),
     );
-    assert_eq!(envelope["status"], "incomplete");
-    assert_eq!(
-        envelope["incomplete_details"]["reason"],
-        "incomplete_tool_call"
-    );
+    // As for the Qwen3.x text path: no salvage, the span is text, the status is the stop's.
+    assert_eq!(envelope["status"], "completed");
     assert_eq!(
         kinds(&envelope),
-        vec![
-            ("message".into(), "completed".into()),
-            ("error".into(), "incomplete".into())
-        ]
+        vec![("message".into(), "completed".into())]
     );
-    assert_eq!(envelope["output"][0]["content"][0]["text"], "Looking up.");
-    assert_eq!(envelope["output"][1]["code"], "qwen4_incomplete_tool_call");
-    assert_eq!(events.last().unwrap().0, "response.incomplete");
+    let text = message_text(&envelope).unwrap();
+    assert!(
+        text.starts_with("Looking up. <tool_call>\n<function=get_weather>"),
+        "{text}"
+    );
 }
 
 #[test]
-fn a_token_budget_inside_a_call_keeps_the_text_and_drops_the_call() {
+fn a_token_budget_inside_a_call_is_incomplete_with_the_partial_span_as_visible_text() {
     let mut generated = ids("Looking up.");
     let mut open = call("get_weather", &[("city", "Paris")]);
     open.truncate(open.len() / 2);
@@ -219,48 +217,49 @@ fn a_token_budget_inside_a_call_keeps_the_text_and_drops_the_call() {
         envelope["incomplete_details"]["reason"],
         "max_output_tokens"
     );
-    // The message ended where the call began; no call item, no error item.
     assert_eq!(
         kinds(&envelope),
         vec![("message".into(), "incomplete".into())]
     );
+    assert!(
+        message_text(&envelope)
+            .unwrap()
+            .starts_with("Looking up.<tool_call>")
+    );
 }
 
 #[test]
-fn a_malformed_call_ends_the_response_incomplete_and_a_later_call_is_not_delivered() {
+fn a_malformed_call_leaves_the_whole_emission_visible_and_adds_no_call_or_error_item() {
     let mut generated = call("get_weather", &[("city", "Paris")]);
     generated.push(TOOL_CALL_OPEN_ID);
     generated.extend(ids("\nbroken\n"));
     generated.push(TOOL_CALL_CLOSE_ID);
-    generated.extend(call("get_weather", &[("city", "Rome")]));
     let (_, envelope) = respond(
         ResponseStart::Content,
         &generated,
         GenerationEnd::StopToken(IM_END_ID),
     );
-    assert_eq!(envelope["status"], "incomplete");
-    assert_eq!(
-        envelope["incomplete_details"]["reason"],
-        "malformed_tool_call"
-    );
+    assert_eq!(envelope["status"], "completed");
     assert_eq!(
         kinds(&envelope),
-        vec![
-            ("function_call".into(), "completed".into()),
-            ("error".into(), "incomplete".into())
-        ]
+        vec![("message".into(), "completed".into())]
+    );
+    let text = message_text(&envelope).unwrap();
+    assert!(
+        text.contains("<function=get_weather>") && text.contains("broken"),
+        "{text}"
     );
 }
 
 #[test]
-fn an_undeclared_function_passes_through_and_a_declared_one_outside_allowed_tools_does_not() {
+fn a_call_outside_the_request_tools_is_suppressed_like_every_family() {
     let (_, envelope) = respond(
         ResponseStart::Content,
         &call("delete_everything", &[("path", "/")]),
         GenerationEnd::StopToken(IM_END_ID),
     );
-    assert_eq!(envelope["output"][0]["name"], "delete_everything");
-    // A declared tool the request's allowed_tools excludes is still suppressed.
+    assert!(kinds(&envelope).is_empty());
+    // And a declared tool that allowed_tools narrowing excludes.
     let mut request = request();
     request.allowed_tools.clear();
     let protocol = protocol(ResponseStart::Content, &request);
@@ -274,7 +273,6 @@ fn an_undeclared_function_passes_through_and_a_declared_one_outside_allowed_tool
     )
     .unwrap();
     response.set_allowed_tools(request.allowed_tools.clone());
-    response.set_pass_undeclared(vec!["get_weather".into()]);
     let mut partition = OutputPartition::new(protocol);
     let mut events = Vec::new();
     for id in call("get_weather", &[("city", "Paris")]) {

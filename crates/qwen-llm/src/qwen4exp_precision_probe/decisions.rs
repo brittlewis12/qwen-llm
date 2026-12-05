@@ -16,12 +16,13 @@ const HIDDEN: usize = 2048;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Kind {
     Moe(usize),
-    Qsa,
+    Qsa(usize),
 }
 
 #[derive(Clone)]
 struct Bank {
     tokens: usize,
+    layers: usize,
     block_capacity: usize,
     moe_scores: MetalTensor,
     moe_ids: MetalTensor,
@@ -31,6 +32,15 @@ struct Bank {
 
 impl Bank {
     fn new(model: &ReplayModel<'_>, tokens: usize) -> TestResult<Self> {
+        Self::with_layers(model, tokens, LAYERS)
+    }
+
+    fn full(model: &ReplayModel<'_>, tokens: usize) -> TestResult<Self> {
+        Self::with_layers(model, tokens, 40)
+    }
+
+    fn with_layers(model: &ReplayModel<'_>, tokens: usize, layers: usize) -> TestResult<Self> {
+        assert!(matches!(layers, 4 | 40));
         let ctx = model.ctx;
         let geometry = model
             .workspace
@@ -47,18 +57,19 @@ impl Bank {
             |width, layers| MetalTensor::zeros_i32(ctx, vec![width as u64, tokens as u64, layers]);
         Ok(Self {
             tokens,
+            layers,
             block_capacity,
-            moe_scores: f32_bank(EXPERTS, LAYERS as u64)?,
-            moe_ids: i32_bank(TOP_K, LAYERS as u64)?,
-            qsa_scores: f32_bank(block_capacity, 1)?,
-            qsa_ids: i32_bank(QSA_K, 1)?,
+            moe_scores: f32_bank(EXPERTS, layers as u64)?,
+            moe_ids: i32_bank(TOP_K, layers as u64)?,
+            qsa_scores: f32_bank(block_capacity, (layers / 4) as u64)?,
+            qsa_ids: i32_bank(QSA_K, (layers / 4) as u64)?,
         })
     }
 
     fn widths(&self, kind: Kind) -> (usize, usize, usize) {
         match kind {
             Kind::Moe(layer) => (layer, EXPERTS, TOP_K),
-            Kind::Qsa => (0, self.block_capacity, QSA_K),
+            Kind::Qsa(layer) => (layer / 4, self.block_capacity, QSA_K),
         }
     }
 
@@ -66,12 +77,12 @@ impl Bank {
         let (layer, width, k) = self.widths(kind);
         let (scores, ids) = match kind {
             Kind::Moe(_) => (&self.moe_scores, &self.moe_ids),
-            Kind::Qsa => (&self.qsa_scores, &self.qsa_ids),
+            Kind::Qsa(_) => (&self.qsa_scores, &self.qsa_ids),
         };
         let slot = layer * self.tokens + position;
         let scores = &read::<f32>(scores)[slot * width..(slot + 1) * width];
         let ids = &read::<i32>(ids)[slot * k..(slot + 1) * k];
-        let visible = if kind == Kind::Qsa {
+        let visible = if matches!(kind, Kind::Qsa(_)) {
             (position + 1) / 4
         } else {
             width
@@ -92,7 +103,7 @@ impl Bank {
         let (layer, width, k) = self.widths(kind);
         let (score_bank, id_bank) = match kind {
             Kind::Moe(_) => (&self.moe_scores, &self.moe_ids),
-            Kind::Qsa => (&self.qsa_scores, &self.qsa_ids),
+            Kind::Qsa(_) => (&self.qsa_scores, &self.qsa_ids),
         };
         assert_eq!(scores.n_elements() as usize, count * width);
         assert_eq!(ids.n_elements() as usize, count * k);
@@ -121,7 +132,7 @@ type Forces = BTreeMap<(Kind, usize), Vec<i32>>;
 struct Overrides {
     moe: MetalTensor,
     qsa: MetalTensor,
-    forces: Forces,
+    forces: Option<Forces>,
     tokens: usize,
 }
 
@@ -135,7 +146,10 @@ impl Overrides {
                     let start = (layer * tokens + pos) * TOP_K;
                     moe[start..start + TOP_K].copy_from_slice(ids);
                 }
-                Kind::Qsa => qsa[pos * QSA_K..(pos + 1) * QSA_K].copy_from_slice(ids),
+                Kind::Qsa(layer) => {
+                    assert_eq!(layer, QSA_LAYER);
+                    qsa[pos * QSA_K..(pos + 1) * QSA_K].copy_from_slice(ids);
+                }
             }
         }
         Ok(Self {
@@ -151,8 +165,27 @@ impl Overrides {
                 vec![qsa.len() as u64],
                 GgmlType::I32,
             )?,
-            forces: forces.clone(),
+            forces: Some(forces.clone()),
             tokens,
+        })
+    }
+
+    fn full(reference: &Bank) -> Self {
+        assert_eq!(reference.layers, 40);
+        Self {
+            moe: reference.moe_ids.clone(),
+            qsa: reference.qsa_ids.clone(),
+            forces: None,
+            tokens: reference.tokens,
+        }
+    }
+
+    fn applies(&self, kind: Kind, range: Range<usize>) -> bool {
+        self.forces.as_ref().is_none_or(|forces| {
+            forces
+                .range((kind, range.start)..(kind, range.end))
+                .next()
+                .is_some()
         })
     }
 }
@@ -162,7 +195,8 @@ struct Visit {
     range: Range<usize>,
     packed: bool,
     next: Cell<usize>,
-    qsa_seen: Cell<usize>,
+    qsa_seen: [Cell<usize>; 10],
+    capture: bool,
     inject: Option<Rc<Overrides>>,
 }
 thread_local! { static ACTIVE: RefCell<Option<Visit>> = const { RefCell::new(None) }; }
@@ -172,6 +206,17 @@ fn visit<R>(
     range: Range<usize>,
     packed: bool,
     inject: Option<Rc<Overrides>>,
+    execute: impl FnOnce() -> R,
+) -> R {
+    visit_mode(bank, range, packed, inject, true, execute)
+}
+
+fn visit_mode<R>(
+    bank: &Bank,
+    range: Range<usize>,
+    packed: bool,
+    inject: Option<Rc<Overrides>>,
+    capture: bool,
     execute: impl FnOnce() -> R,
 ) -> R {
     struct Clear;
@@ -187,7 +232,8 @@ fn visit<R>(
         range: range.clone(),
         packed,
         next: Cell::new(0),
-        qsa_seen: Cell::new(range.start.max(SELECTED_START)),
+        qsa_seen: std::array::from_fn(|_| Cell::new(range.start.max(SELECTED_START))),
+        capture,
         inject,
     };
     ACTIVE.with(|slot| assert!(slot.borrow_mut().replace(control).is_none()));
@@ -197,7 +243,9 @@ fn visit<R>(
         let slot = slot.borrow();
         let visit = slot.as_ref().unwrap();
         assert_eq!(visit.next.get(), 40);
-        assert_eq!(visit.qsa_seen.get(), range.end.max(SELECTED_START));
+        for seen in &visit.qsa_seen[..bank.layers / 4] {
+            assert_eq!(seen.get(), range.end.max(SELECTED_START));
+        }
     });
     value
 }
@@ -207,6 +255,7 @@ pub(crate) fn serial_moe(
     enc: &KernelEncoder,
     scores: &MetalTensor,
     ids: &MetalTensor,
+    weights: &MetalTensor,
 ) -> Result<(), MetalError> {
     ACTIVE.with(|slot| {
         let slot = slot.borrow();
@@ -215,12 +264,7 @@ pub(crate) fn serial_moe(
         };
         assert!(!v.packed);
         let layer = v.next.get();
-        v.next.set(layer + 1);
-        if layer < LAYERS {
-            v.bank
-                .copy(ctx, enc, Kind::Moe(layer), v.range.start, 1, scores, ids)?;
-        }
-        Ok(())
+        process_moe(ctx, enc, v, layer, 1, scores, ids, weights)
     })
 }
 
@@ -238,49 +282,62 @@ pub(crate) fn packed_moe(
         let Some(v) = slot.as_ref() else {
             return Ok(());
         };
-        let layer = layer as usize;
         assert!(v.packed);
-        assert_eq!(count, v.range.len());
-        assert_eq!(v.next.replace(layer + 1), layer);
-        if layer >= LAYERS {
-            return Ok(());
-        }
-        let kind = Kind::Moe(layer);
+        process_moe(ctx, enc, v, layer as usize, count, scores, ids, weights)
+    })
+}
+
+fn process_moe(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    v: &Visit,
+    layer: usize,
+    count: usize,
+    scores: &MetalTensor,
+    ids: &MetalTensor,
+    weights: &MetalTensor,
+) -> Result<(), MetalError> {
+    assert_eq!(count, v.range.len());
+    assert_eq!(v.next.replace(layer + 1), layer);
+    if layer >= v.bank.layers {
+        return Ok(());
+    }
+    let kind = Kind::Moe(layer);
+    if v.capture {
         v.bank
             .copy(ctx, enc, kind, v.range.start, count, scores, ids)?;
-        let Some(inject) = v.inject.as_ref().filter(|i| {
-            i.forces
-                .range((kind, v.range.start)..(kind, v.range.end))
-                .next()
-                .is_some()
-        }) else {
-            return Ok(());
-        };
-        let forced = inject.moe.view_subrange(
-            ((layer * inject.tokens + v.range.start) * TOP_K) as u64,
-            vec![(count * TOP_K) as u64],
-        );
-        let pso = ctx.pipeline("kernel_qwen4exp_diag_force_moe")?;
-        enc.set_pipeline(&pso);
-        enc.set_bytes(0, &[EXPERTS as u32, count as u32]);
-        enc.set_tensor(1, scores);
-        enc.set_tensor(2, &forced);
-        enc.set_tensor(3, ids);
-        enc.set_tensor(4, weights);
-        enc.dispatch(
-            MTLSize {
-                width: count.div_ceil(32),
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 32,
-                height: 1,
-                depth: 1,
-            },
-        );
-        Ok(())
-    })
+    }
+    let Some(inject) = v
+        .inject
+        .as_ref()
+        .filter(|i| i.applies(kind, v.range.clone()))
+    else {
+        return Ok(());
+    };
+    let forced = inject.moe.view_subrange(
+        ((layer * inject.tokens + v.range.start) * TOP_K) as u64,
+        vec![(count * TOP_K) as u64],
+    );
+    let pso = ctx.pipeline("kernel_qwen4exp_diag_force_moe")?;
+    enc.set_pipeline(&pso);
+    enc.set_bytes(0, &[EXPERTS as u32, count as u32]);
+    enc.set_tensor(1, scores);
+    enc.set_tensor(2, &forced);
+    enc.set_tensor(3, ids);
+    enc.set_tensor(4, weights);
+    enc.dispatch(
+        MTLSize {
+            width: count.div_ceil(32),
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 32,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
 }
 
 pub(crate) fn serial_qsa(
@@ -318,24 +375,34 @@ fn qsa(
 ) -> Result<(), MetalError> {
     ACTIVE.with(|slot| {
         let slot = slot.borrow();
-        let Some(v) = slot.as_ref().filter(|_| layer as usize == QSA_LAYER) else {
+        let layer = layer as usize;
+        let Some(v) = slot.as_ref().filter(|v| layer < v.bank.layers) else {
             return Ok(());
         };
+        assert_eq!(layer % 4, 3);
         assert_eq!(v.packed, packed);
-        assert_eq!(v.qsa_seen.replace(position + count), position);
-        v.bank
-            .copy(ctx, enc, Kind::Qsa, position, count, scores, ids)?;
+        assert_eq!(v.qsa_seen[layer / 4].replace(position + count), position);
+        let kind = Kind::Qsa(layer);
+        if v.capture {
+            v.bank.copy(ctx, enc, kind, position, count, scores, ids)?;
+        }
         if let Some(inject) = &v.inject {
-            for (&(_, pos), _) in inject
-                .forces
-                .range((Kind::Qsa, position)..(Kind::Qsa, position + count))
-            {
-                let forced = inject
-                    .qsa
-                    .view_subrange((pos * QSA_K) as u64, vec![QSA_K as u64]);
-                let output =
-                    ids.view_subrange(((pos - position) * QSA_K) as u64, vec![QSA_K as u64]);
-                encode_copy_offset_i32(ctx, enc, &forced, 0, &output, QSA_K)?;
+            let base = layer / 4 * inject.tokens;
+            if let Some(forces) = &inject.forces {
+                for (&(_, pos), _) in forces.range((kind, position)..(kind, position + count)) {
+                    let forced = inject
+                        .qsa
+                        .view_subrange(((base + pos) * QSA_K) as u64, vec![QSA_K as u64]);
+                    let output =
+                        ids.view_subrange(((pos - position) * QSA_K) as u64, vec![QSA_K as u64]);
+                    encode_copy_offset_i32(ctx, enc, &forced, 0, &output, QSA_K)?;
+                }
+            } else {
+                let forced = inject.qsa.view_subrange(
+                    ((base + position) * QSA_K) as u64,
+                    vec![(count * QSA_K) as u64],
+                );
+                encode_copy_offset_i32(ctx, enc, &forced, 0, ids, count * QSA_K)?;
             }
         }
         Ok(())
@@ -511,7 +578,11 @@ fn run_packed(
 
 fn flips(serial: &Bank, candidate: &Bank, kind: Kind) -> Vec<Value> {
     let mut events = Vec::new();
-    let start = if kind == Kind::Qsa { SELECTED_START } else { 0 };
+    let start = if matches!(kind, Kind::Qsa(_)) {
+        SELECTED_START
+    } else {
+        0
+    };
     for pos in start..serial.tokens {
         let (a, ai) = serial.row_values(kind, pos);
         let (b, bi) = candidate.row_values(kind, pos);
@@ -602,7 +673,7 @@ fn diagnose(membership_only: bool) -> TestResult<()> {
             Kind::Moe(0),
             Kind::Moe(1),
             Kind::Moe(2),
-            Kind::Qsa,
+            Kind::Qsa(QSA_LAYER),
             Kind::Moe(3),
         ];
         let mut target_events = vec![];
@@ -691,3 +762,6 @@ fn diagnose(membership_only: bool) -> TestResult<()> {
         Ok(())
     })
 }
+
+#[path = "qualification.rs"]
+mod qualification;

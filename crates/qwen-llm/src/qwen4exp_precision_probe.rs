@@ -22,6 +22,7 @@ thread_local! {
         projections: false, dense_attention: false,
     }) };
     static PLE_BFLOAT: RefCell<Option<PleBfloat>> = const { RefCell::new(None) };
+    static STOCHASTIC: Cell<Option<Stochastic>> = const { Cell::new(None) };
 }
 
 struct RestoreStaging(F16Staging);
@@ -54,6 +55,57 @@ pub(crate) fn f16_projections() -> bool {
 
 pub(crate) fn f16_dense_attention() -> bool {
     STAGING.get().dense_attention
+}
+
+#[derive(Clone, Copy)]
+struct Stochastic {
+    seed: u32,
+    position: u32,
+    chunk: u32,
+    ordinal: u32,
+}
+
+fn with_stochastic<R>(seed: u32, position: usize, chunk: usize, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            STOCHASTIC.set(None);
+        }
+    }
+    assert!(
+        STOCHASTIC
+            .replace(Some(Stochastic {
+                seed,
+                position: position.try_into().unwrap(),
+                chunk: chunk.try_into().unwrap(),
+                ordinal: 0,
+            }))
+            .is_none()
+    );
+    let _clear = Clear;
+    f()
+}
+
+pub(crate) fn stochastic_active() -> bool {
+    STOCHASTIC.get().is_some()
+}
+
+pub(crate) fn next_stochastic_seeds() -> [u32; 2] {
+    let mut s = STOCHASTIC
+        .get()
+        .expect("stochastic operand dispatch outside control");
+    let mix = |mut h: u32| {
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846ca68b);
+        h ^ (h >> 16)
+    };
+    let weight = mix(s.seed ^ mix(s.chunk) ^ mix(s.ordinal.wrapping_add(1)));
+    let activation = mix(weight ^ mix(s.position) ^ 0xe86a741d);
+    s.ordinal += 1;
+    STOCHASTIC.set(Some(s));
+    [weight, activation]
 }
 
 #[derive(Clone)]
@@ -100,11 +152,19 @@ pub(crate) fn bfloat_operand(
         };
         let n = operand.n_elements() as usize;
         assert_eq!(ple.rounded.n_elements() as usize, n);
-        let pipeline = ctx.pipeline("kernel_qwen4exp_bfloat_operand_probe")?;
+        let stochastic = stochastic_active();
+        let pipeline = ctx.pipeline(if stochastic {
+            "kernel_qwen4exp_bfloat_stochastic_probe"
+        } else {
+            "kernel_qwen4exp_bfloat_operand_probe"
+        })?;
         enc.set_pipeline(&pipeline);
         enc.set_bytes(0, &(n as u32));
         enc.set_tensor(1, operand);
         enc.set_tensor(2, &ple.rounded);
+        if stochastic {
+            enc.set_bytes(3, &next_stochastic_seeds()[1]);
+        }
         enc.dispatch(
             MTLSize {
                 width: n.div_ceil(256),

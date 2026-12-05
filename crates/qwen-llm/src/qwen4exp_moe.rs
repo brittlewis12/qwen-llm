@@ -1709,6 +1709,7 @@ fn encode_singleton_step(
         enc,
         buffers.router_logits,
         buffers.topk_ids,
+        buffers.topk_weights,
     )?;
     #[cfg(test)]
     crate::qwen4exp_precision_probe::seam::serial_route(

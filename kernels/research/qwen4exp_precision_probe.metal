@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "qwen4exp_stochastic_round.h"
 
 // PLE packed staging uses BF16 for activations in its wide BF16 GEMM.
 kernel void kernel_qwen4exp_bfloat_operand_probe(
@@ -22,6 +23,11 @@ kernel void kernel_qwen4exp_diag_force_moe(
     const uint experts = shape.x;
     const uint rows = shape.y;
     if (row >= rows || forced[row * 8] < 0) return;
+    bool same = true;
+    for (uint k = 0; k < 8; ++k)
+        same = same && ids[row * 8 + k] == forced[row * 8 + k];
+    // Preserve the incumbent routing masses bitwise for already matched rows.
+    if (same) return;
     float peak = -INFINITY;
     float masses[8];
     for (uint k = 0; k < 8; ++k) {
@@ -37,5 +43,26 @@ kernel void kernel_qwen4exp_diag_force_moe(
     }
     for (uint k = 0; k < 8; ++k) {
         weights[row * 8 + k] = masses[k] / sum;
+    }
+}
+
+kernel void kernel_qwen4exp_bfloat_stochastic_probe(
+    constant uint & n [[buffer(0)]],
+    device const float * input [[buffer(1)]],
+    device float * output [[buffer(2)]],
+    constant uint & seed [[buffer(3)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index < n) output[index] = q4_stochastic_bfloat(input[index], seed, index);
+}
+
+kernel void kernel_qwen4exp_rounding_fixture(
+    constant uint & n [[buffer(0)]],
+    device const float * input [[buffer(1)]],
+    device float * f16_output [[buffer(2)]],
+    device float * bf16_output [[buffer(3)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index < n) {
+        f16_output[index] = q4_stochastic_half(input[index], 11u, index);
+        bf16_output[index] = q4_stochastic_bfloat(input[index], 23u, index);
     }
 }

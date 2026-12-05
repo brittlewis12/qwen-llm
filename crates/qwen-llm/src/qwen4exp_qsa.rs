@@ -5837,7 +5837,11 @@ fn encode_attention_logits_tensors(
     let kernel = "kernel_qwen4exp_qsa_attention_logits_f16";
     #[cfg(test)]
     let kernel = if crate::qwen4exp_precision_probe::f16_dense_attention() {
-        "kernel_qwen4exp_qsa_logits_f16_operands_probe"
+        if crate::qwen4exp_precision_probe::stochastic_active() {
+            "kernel_qwen4exp_qsa_logits_stochastic_operands_probe"
+        } else {
+            "kernel_qwen4exp_qsa_logits_f16_operands_probe"
+        }
     } else {
         kernel
     };
@@ -5848,6 +5852,11 @@ fn encode_attention_logits_tensors(
     enc.set_tensor(2, key_cache);
     enc.set_tensor(3, token_ids);
     enc.set_tensor(4, logits);
+    #[cfg(test)]
+    if kernel == "kernel_qwen4exp_qsa_logits_stochastic_operands_probe" {
+        enc.set_bytes(5, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
+    }
+
     let pairs = id_count * g.query_heads;
     enc.dispatch(
         MTLSize {
@@ -5900,7 +5909,11 @@ fn encode_attention_softmax_value_tensors(
     let kernel = "kernel_qwen4exp_qsa_attention_softmax_value_f16";
     #[cfg(test)]
     let kernel = if crate::qwen4exp_precision_probe::f16_dense_attention() {
-        "kernel_qwen4exp_qsa_softmax_value_f16_operands_probe"
+        if crate::qwen4exp_precision_probe::stochastic_active() {
+            "kernel_qwen4exp_qsa_softmax_value_stochastic_operands_probe"
+        } else {
+            "kernel_qwen4exp_qsa_softmax_value_f16_operands_probe"
+        }
     } else {
         kernel
     };
@@ -5912,6 +5925,11 @@ fn encode_attention_softmax_value_tensors(
     enc.set_tensor(3, token_ids);
     enc.set_tensor(4, logits);
     enc.set_tensor(5, attention);
+    #[cfg(test)]
+    if kernel == "kernel_qwen4exp_qsa_softmax_value_stochastic_operands_probe" {
+        enc.set_bytes(6, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
+    }
+
     enc.set_threadgroup_memory(0, ATTENTION_SCRATCH_BYTES);
     enc.dispatch(
         MTLSize {

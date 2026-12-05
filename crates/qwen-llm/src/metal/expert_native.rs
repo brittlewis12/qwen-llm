@@ -496,10 +496,24 @@ fn bank_pipeline(
         )
     })?;
     #[cfg(test)]
-    let pipeline = if crate::qwen4exp_precision_probe::f16_projections()
-        && pipeline == "kernel_expert_native_q5_K_f32_split"
-    {
-        "kernel_expert_native_q5_K_f16_operands_probe".into()
+    let pipeline = if crate::qwen4exp_precision_probe::f16_projections() {
+        let stochastic = crate::qwen4exp_precision_probe::stochastic_active();
+        match (pipeline.as_str(), stochastic) {
+            ("kernel_expert_native_q5_K_f32_split", true) => {
+                "kernel_expert_native_q5_K_stochastic_operands_probe".into()
+            }
+            ("kernel_expert_native_q5_K_f32_split", false) => {
+                "kernel_expert_native_q5_K_f16_operands_probe".into()
+            }
+            ("kernel_expert_native_q4_K_f32", true) => {
+                "kernel_expert_native_q4_K_stochastic_operands_probe".into()
+            }
+            ("kernel_expert_native_q6_K_f32", true) => {
+                "kernel_expert_native_q6_K_stochastic_operands_probe".into()
+            }
+            (_, true) => panic!("unqualified stochastic routed bank {pipeline}"),
+            (_, false) => pipeline,
+        }
     } else {
         pipeline
     };
@@ -659,6 +673,13 @@ fn dispatch_threads(
         enc.set_tensor(3, ids);
         enc.set_tensor(4, status);
         enc.set_tensor(5, output);
+        #[cfg(test)]
+        if matches!(bank.dtype, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
+            && crate::qwen4exp_precision_probe::f16_projections()
+            && crate::qwen4exp_precision_probe::stochastic_active()
+        {
+            enc.set_bytes(6, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
+        }
         enc.dispatch(grid, threads);
     };
     #[cfg(feature = "perf-ablations")]

@@ -33,12 +33,14 @@ namespace llama_oracle {
 struct capture_request {
     std::string base;
     int32_t layer = -1;  // -1: match any layer (or unlayered tensor); >= 0: exact layer
+    bool every_step = false;  // true: capture at all steps 0..count-1 even when --steps is set
 };
 
 struct expected_record {
     std::string base;
     int32_t layer = -1;  // -1: unlayered tensor (or any layer if any_layer is true)
     bool any_layer = false;
+    bool every_step = false;
     int32_t ggml_type = -1;  // -1: any supported type (F32, F16, I32)
     std::array<int64_t, 4> ne = {-1, -1, -1, -1};  // -1: any positive dim
     bool require_ne0_ge_pos_plus_1 = false;
@@ -56,11 +58,12 @@ struct family_config {
     bool enable_ple_rows_hook = false;
 
     // Optional family hook called after model load and context param setup.
-    // May populate requests (for --capture-default) and strict expectations.
+    // May populate requests (for --capture-default / --capture-decisions) and strict expectations.
     std::function<void(
         const llama_model * model,
         const llama_context_params & cp,
         bool use_default_captures,
+        bool use_decision_captures,
         std::vector<capture_request> & requests,
         std::vector<expected_record> & expectations)> configure_captures;
 };
@@ -164,8 +167,11 @@ struct capture_state {
     std::vector<capture_request> requests;
     std::set<std::string> any_layer_names;
     std::set<std::pair<std::string, int32_t>> exact_layer_names;
+    std::set<std::string> every_step_any_names;
+    std::set<std::pair<std::string, int32_t>> every_step_exact_names;
     bool enable_ple_rows_hook = false;
     bool want_ple_rows = false;
+    bool want_ple_rows_every_step = false;
     std::set<uint32_t> steps;  // empty: every step
     std::ofstream out;
     uint32_t step = 0;
@@ -181,20 +187,26 @@ struct capture_state {
     void index_requests() {
         any_layer_names.clear();
         exact_layer_names.clear();
+        every_step_any_names.clear();
+        every_step_exact_names.clear();
         want_ple_rows = false;
+        want_ple_rows_every_step = false;
         for (const auto & req : requests) {
             if (req.layer < 0) {
                 any_layer_names.insert(req.base);
+                if (req.every_step) every_step_any_names.insert(req.base);
             } else {
                 exact_layer_names.insert({req.base, req.layer});
+                if (req.every_step) every_step_exact_names.insert({req.base, req.layer});
             }
             if (req.base == "ple_rows" && req.layer < 0) {
                 want_ple_rows = true;
+                if (req.every_step) want_ple_rows_every_step = true;
             }
         }
     }
 
-    bool step_selected() const {
+    bool chunk_has_filtered_step() const {
         if (steps.empty()) return true;
         for (uint32_t k = 0; k < chunk_len; ++k) {
             if (steps.count(step + k) != 0) return true;
@@ -202,8 +214,22 @@ struct capture_state {
         return false;
     }
 
+    bool is_every_step(const std::string & base, int32_t layer) const {
+        return every_step_any_names.count(base) != 0 || every_step_exact_names.count({base, layer}) != 0;
+    }
+
     bool wants_exact(const std::string & base, int32_t layer) const {
         return any_layer_names.count(base) != 0 || exact_layer_names.count({base, layer}) != 0;
+    }
+
+    bool wants_now(const std::string & base, int32_t layer) const {
+        if (!wants_exact(base, layer)) return false;
+        return is_every_step(base, layer) || chunk_has_filtered_step();
+    }
+
+    bool wants_ple_rows_now() const {
+        if (!enable_ple_rows_hook || !want_ple_rows) return false;
+        return want_ple_rows_every_step || chunk_has_filtered_step();
     }
 
     bool write_slice_record(
@@ -272,10 +298,11 @@ struct capture_state {
             error = std::string("batched capture byte size not divisible by chunk_len for ") + base;
             return false;
         }
+        const bool all_steps_for_rec = is_every_step(base, layer);
         const size_t slice_nbytes = bytes.size() / chunk_len;
         for (uint32_t k = 0; k < chunk_len; ++k) {
             const uint32_t rec_step = step + k;
-            if (!steps.empty() && steps.count(rec_step) == 0) continue;
+            if (!all_steps_for_rec && !steps.empty() && steps.count(rec_step) == 0) continue;
             if (!write_slice_record(rec_step, base, layer, tensor->type, slice_ne,
                                     bytes.data() + static_cast<size_t>(k) * slice_nbytes, slice_nbytes)) {
                 return false;
@@ -305,10 +332,9 @@ inline const ggml_tensor * find_ple_rows_input(const ggml_tensor * ple_embd) {
 
 inline bool capture_tensor(ggml_tensor * tensor, bool ask, void * user_data) {
     auto & state = *static_cast<capture_state *>(user_data);
-    if (!state.step_selected()) return !ask;
     const auto [base, layer] = split_name(tensor->name);
-    const bool want_self = state.wants_exact(base, layer);
-    const bool want_rows = state.enable_ple_rows_hook && state.want_ple_rows && base == "ple_embd" && layer == -1;
+    const bool want_self = state.wants_now(base, layer);
+    const bool want_rows = (base == "ple_embd" && layer == -1) && state.wants_ple_rows_now();
     const bool wanted = want_self || want_rows;
     if (ask) return wanted;
     if (!wanted) return true;
@@ -333,18 +359,20 @@ inline void validate_captures(
     uint32_t count) {
     if (state.requests.empty()) return;
 
-    std::vector<uint32_t> expected_steps;
+    std::vector<uint32_t> all_steps(count);
+    for (uint32_t s = 0; s < count; ++s) all_steps[s] = s;
+    std::vector<uint32_t> filtered_steps;
     if (state.steps.empty()) {
-        expected_steps.reserve(count);
-        for (uint32_t s = 0; s < count; ++s) expected_steps.push_back(s);
+        filtered_steps = all_steps;
     } else {
-        expected_steps.assign(state.steps.begin(), state.steps.end());
+        filtered_steps.assign(state.steps.begin(), state.steps.end());
     }
 
     // Check every requested capture produced records on every expected step.
     for (const auto & req : state.requests) {
+        const auto & req_steps = req.every_step ? all_steps : filtered_steps;
         if (req.layer >= 0) {
-            for (const uint32_t s : expected_steps) {
+            for (const uint32_t s : req_steps) {
                 if (state.seen.find({s, req.layer, req.base}) == state.seen.end()) {
                     throw std::runtime_error(
                         "missing requested capture record: " + format_record_key(s, req.layer, req.base));
@@ -354,7 +382,7 @@ inline void validate_captures(
             // Unlayered request: must appear on every expected step, with a consistent layer set.
             std::set<std::pair<int32_t, size_t>> first_layers;
             bool have_first = false;
-            for (const uint32_t s : expected_steps) {
+            for (const uint32_t s : req_steps) {
                 std::set<std::pair<int32_t, size_t>> step_layers;
                 for (const auto & [key, metas] : state.seen) {
                     if (std::get<0>(key) == s && std::get<2>(key) == req.base) {
@@ -379,38 +407,72 @@ inline void validate_captures(
 
     // Check strict per-(step, layer, name, shape, dtype) expectations.
     for (const auto & exp : expectations) {
-        for (const uint32_t s : expected_steps) {
+        const auto & exp_steps = exp.every_step ? all_steps : filtered_steps;
+        for (const uint32_t s : exp_steps) {
             bool matched_any = false;
-            for (const auto & [key, metas] : state.seen) {
-                if (std::get<0>(key) != s || std::get<2>(key) != exp.base) continue;
-                const int32_t layer = std::get<1>(key);
-                if (!exp.any_layer && layer != exp.layer) continue;
-                matched_any = true;
-                for (const auto & meta : metas) {
-                    if (exp.ggml_type >= 0 && meta.ggml_type != exp.ggml_type) {
-                        throw std::runtime_error(
-                            "capture dtype mismatch for " + format_record_key(s, layer, exp.base) +
-                            ": expected ggml_type=" + std::to_string(exp.ggml_type) +
-                            " got " + std::to_string(meta.ggml_type));
-                    }
-                    for (int d = 0; d < 4; ++d) {
-                        if (exp.ne[d] >= 0 && meta.ne[d] != exp.ne[d]) {
+            if (!exp.any_layer) {
+                const auto it = state.seen.find({s, exp.layer, exp.base});
+                if (it != state.seen.end()) {
+                    matched_any = true;
+                    for (const auto & meta : it->second) {
+                        if (exp.ggml_type >= 0 && meta.ggml_type != exp.ggml_type) {
                             throw std::runtime_error(
-                                "capture shape mismatch for " + format_record_key(s, layer, exp.base) +
-                                ": expected " + format_shape(exp.ne) +
-                                " got " + format_shape(meta.ne));
+                                "capture dtype mismatch for " + format_record_key(s, exp.layer, exp.base) +
+                                ": expected ggml_type=" + std::to_string(exp.ggml_type) +
+                                " got " + std::to_string(meta.ggml_type));
                         }
-                        if (meta.ne[d] <= 0) {
+                        for (int d = 0; d < 4; ++d) {
+                            if (exp.ne[d] >= 0 && meta.ne[d] != exp.ne[d]) {
+                                throw std::runtime_error(
+                                    "capture shape mismatch for " + format_record_key(s, exp.layer, exp.base) +
+                                    ": expected " + format_shape(exp.ne) +
+                                    " got " + format_shape(meta.ne));
+                            }
+                            if (meta.ne[d] <= 0) {
+                                throw std::runtime_error(
+                                    "non-positive capture dimension for " + format_record_key(s, exp.layer, exp.base) +
+                                    ": " + format_shape(meta.ne));
+                            }
+                        }
+                        if (exp.require_ne0_ge_pos_plus_1 && meta.ne[0] < static_cast<int64_t>(s + 1)) {
                             throw std::runtime_error(
-                                "non-positive capture dimension for " + format_record_key(s, layer, exp.base) +
-                                ": " + format_shape(meta.ne));
+                                "capture width too small for " + format_record_key(s, exp.layer, exp.base) +
+                                ": ne[0]=" + std::to_string(meta.ne[0]) +
+                                " < step+1=" + std::to_string(s + 1));
                         }
                     }
-                    if (exp.require_ne0_ge_pos_plus_1 && meta.ne[0] < static_cast<int64_t>(s + 1)) {
-                        throw std::runtime_error(
-                            "capture width too small for " + format_record_key(s, layer, exp.base) +
-                            ": ne[0]=" + std::to_string(meta.ne[0]) +
-                            " < step+1=" + std::to_string(s + 1));
+                }
+            } else {
+                for (const auto & [key, metas] : state.seen) {
+                    if (std::get<0>(key) != s || std::get<2>(key) != exp.base) continue;
+                    const int32_t layer = std::get<1>(key);
+                    matched_any = true;
+                    for (const auto & meta : metas) {
+                        if (exp.ggml_type >= 0 && meta.ggml_type != exp.ggml_type) {
+                            throw std::runtime_error(
+                                "capture dtype mismatch for " + format_record_key(s, layer, exp.base) +
+                                ": expected ggml_type=" + std::to_string(exp.ggml_type) +
+                                " got " + std::to_string(meta.ggml_type));
+                        }
+                        for (int d = 0; d < 4; ++d) {
+                            if (exp.ne[d] >= 0 && meta.ne[d] != exp.ne[d]) {
+                                throw std::runtime_error(
+                                    "capture shape mismatch for " + format_record_key(s, layer, exp.base) +
+                                    ": expected " + format_shape(exp.ne) +
+                                    " got " + format_shape(meta.ne));
+                            }
+                            if (meta.ne[d] <= 0) {
+                                throw std::runtime_error(
+                                    "non-positive capture dimension for " + format_record_key(s, layer, exp.base) +
+                                    ": " + format_shape(meta.ne));
+                            }
+                        }
+                        if (exp.require_ne0_ge_pos_plus_1 && meta.ne[0] < static_cast<int64_t>(s + 1)) {
+                            throw std::runtime_error(
+                                "capture width too small for " + format_record_key(s, layer, exp.base) +
+                                ": ne[0]=" + std::to_string(meta.ne[0]) +
+                                " < step+1=" + std::to_string(s + 1));
+                        }
                     }
                 }
             }
@@ -454,11 +516,13 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
         std::string captures;
         std::string capture_extra;
         bool use_default_captures = false;
+        bool use_decision_captures = false;
         std::string steps;
         std::string logit_steps_spec;
         std::string backend = "metal";
         std::string tokens_file;
         uint32_t n_threads = 4;
+        uint32_t n_ctx_override = 0;
         bool batched = false;
         uint32_t batch_size = 0;  // 0 = serial (n_batch = n_ubatch = 1); >0 = chunked batched prefill
 
@@ -468,6 +532,8 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             if (flag == "--capture-default") {
                 use_default_captures = true;
                 captures = cfg.default_captures ? cfg.default_captures : "";
+            } else if (flag == "--capture-decisions") {
+                use_decision_captures = true;
             } else if (flag == "--capture-checkpoint" && cfg.checkpoint_extra != nullptr) {
                 use_default_captures = false;
                 captures = std::string(cfg.default_captures ? cfg.default_captures : "") + "," + cfg.checkpoint_extra;
@@ -476,6 +542,10 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             } else if (flag == "--batch-size" && !args.empty()) {
                 batch_size = parse_u32(args[0]);
                 if (batch_size == 0) throw std::runtime_error("--batch-size must be >= 1");
+                args.erase(args.begin());
+            } else if (flag == "--n-ctx" && !args.empty()) {
+                n_ctx_override = parse_u32(args[0]);
+                if (n_ctx_override == 0) throw std::runtime_error("--n-ctx must be >= 1");
                 args.erase(args.begin());
             } else if (flag == "--capture" && !args.empty()) {
                 use_default_captures = false;
@@ -513,10 +583,10 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
         if (args.size() < min_positional) {
             std::ostringstream usage;
             usage << "usage: " << cfg.binary_name
-                  << " [--batch | --batch-size N] [--backend metal|cpu] [--threads N]"
+                  << " [--batch | --batch-size N] [--n-ctx N] [--backend metal|cpu] [--threads N]"
                   << " [--capture NAME,... | --capture-default";
             if (cfg.checkpoint_extra != nullptr) usage << " | --capture-checkpoint";
-            usage << "] [--capture-extra NAME,...] [--steps SPEC] [--logit-steps SPEC]"
+            usage << "] [--capture-decisions] [--capture-extra NAME,...] [--steps SPEC] [--logit-steps SPEC]"
                   << " [--tokens-file PATH] MODEL OUTPUT [ID...] (1.."
                   << cfg.max_tokens << " IDs)";
             throw std::runtime_error(usage.str());
@@ -559,7 +629,11 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
             logit_steps = parse_step_spec(logit_steps_spec, count, "--logit-steps");
             if (logit_steps.empty()) throw std::runtime_error("--logit-steps produced an empty step set");
         }
-        const bool any_capture_requested = use_default_captures || !state->requests.empty() || !capture_extra.empty();
+        const bool any_capture_requested =
+            use_default_captures || use_decision_captures || !state->requests.empty() || !capture_extra.empty();
+        if (use_decision_captures && !cfg.configure_captures) {
+            throw std::runtime_error("--capture-decisions is not supported for this model family");
+        }
         if (!steps.empty() && !any_capture_requested) {
             throw std::runtime_error("--steps requires a capture set");
         }
@@ -594,9 +668,22 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
 
         const uint32_t effective_batch = batched ? count : (batch_size > 0 ? batch_size : 1u);
         auto cp = llama_context_default_params();
-        cp.n_ctx = std::max(256u, (count + 255u) / 256u * 256u);
-        if (effective_batch > cp.n_ctx) {
-            cp.n_ctx = (effective_batch + 255u) / 256u * 256u;
+        const uint32_t min_n_ctx = std::max(256u, (count + 255u) / 256u * 256u);
+        if (n_ctx_override > 0) {
+            if (n_ctx_override < count) {
+                throw std::runtime_error(
+                    "--n-ctx (" + std::to_string(n_ctx_override) + ") < token count (" + std::to_string(count) + ")");
+            }
+            if (n_ctx_override < effective_batch) {
+                throw std::runtime_error(
+                    "--n-ctx (" + std::to_string(n_ctx_override) + ") < batch size (" + std::to_string(effective_batch) + ")");
+            }
+            cp.n_ctx = n_ctx_override;
+        } else {
+            cp.n_ctx = min_n_ctx;
+            if (effective_batch > cp.n_ctx) {
+                cp.n_ctx = (effective_batch + 255u) / 256u * 256u;
+            }
         }
         // --batch: one llama_decode over every ID; --batch-size N: chunked decode with n_batch = n_ubatch = N.
         cp.n_batch = effective_batch;
@@ -615,13 +702,14 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
         if (cfg.configure_captures && any_capture_requested) {
             for (const auto & item : split_list(capture_extra)) {
                 const auto [base, layer] = split_name(item.c_str());
-                state->requests.push_back({base, layer});
+                state->requests.push_back({base, layer, false});
             }
-            cfg.configure_captures(model.get(), cp, use_default_captures, state->requests, expectations);
+            cfg.configure_captures(
+                model.get(), cp, use_default_captures, use_decision_captures, state->requests, expectations);
         } else if (!capture_extra.empty()) {
             for (const auto & item : split_list(capture_extra)) {
                 const auto [base, layer] = split_name(item.c_str());
-                state->requests.push_back({base, layer});
+                state->requests.push_back({base, layer, false});
             }
         }
         state->index_requests();
@@ -753,6 +841,9 @@ inline int run(const family_config & cfg, int argc, char ** argv) {
                 first_cs = false;
             }
             manifest << "]";
+        }
+        if (use_decision_captures) {
+            manifest << ",\n  \"decision_captures_every_step\": true";
         }
         manifest << ",\n  \"capture_records\": {";
         bool first = true;

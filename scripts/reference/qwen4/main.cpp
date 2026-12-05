@@ -30,6 +30,7 @@ void configure_qwen4_captures(
     const llama_model * model,
     const llama_context_params & cp,
     bool use_default_captures,
+    bool use_decision_captures,
     std::vector<llama_oracle::capture_request> & requests,
     std::vector<llama_oracle::expected_record> & expectations) {
     const std::string arch = meta_string(model, "general.architecture");
@@ -40,6 +41,8 @@ void configure_qwen4_captures(
     const int32_t n_layer = llama_model_n_layer(model);
     const int64_t n_embd = llama_model_n_embd(model);
     const int64_t hc = meta_i64(model, "qwen4exp.hyper_connection.count", 4);
+    const int64_t n_expert = meta_i64(model, "qwen4exp.expert_count", 256);
+    const int64_t n_expert_used = meta_i64(model, "qwen4exp.expert_used_count", 8);
     const int64_t full_attn_interval = meta_i64(model, "qwen4exp.full_attention_interval", 4);
     const int64_t ple_ngram_size = meta_i64(model, "qwen4exp.ple.ngram_size", 3);
     const int64_t ple_heads_per_ngram = meta_i64(model, "qwen4exp.ple.heads_per_ngram", 8);
@@ -54,6 +57,16 @@ void configure_qwen4_captures(
         }
     }
 
+    auto upsert_request = [&](const std::string & base, int32_t layer, bool every_step) {
+        for (auto & r : requests) {
+            if (r.base == base && r.layer == layer) {
+                r.every_step = r.every_step || every_step;
+                return;
+            }
+        }
+        requests.push_back({base, layer, every_step});
+    };
+
     if (use_default_captures) {
         const auto extra = requests;
         requests.clear();
@@ -63,33 +76,49 @@ void configure_qwen4_captures(
         l_last_layers.erase(std::unique(l_last_layers.begin(), l_last_layers.end()), l_last_layers.end());
         for (int32_t il : l_last_layers) {
             if (il >= 0 && il < n_layer) {
-                requests.push_back({"l_last", il});
+                upsert_request("l_last", il, false);
             }
         }
         // PLE graph input row IDs (synthetic record from llm_graph_input_qwen4exp_ple::rows) and PLE intermediates.
-        requests.push_back({"ple_rows", -1});
-        requests.push_back({"ple_embd", -1});
-        requests.push_back({"ple_gate", 1});
-        requests.push_back({"ple_gated_value", 1});
-        requests.push_back({"ple_conv_out", 1});
+        upsert_request("ple_rows", -1, false);
+        upsert_request("ple_embd", -1, false);
+        upsert_request("ple_gate", 1, false);
+        upsert_request("ple_gated_value", 1, false);
+        upsert_request("ple_conv_out", 1, false);
         // QSA sparse-attention selections for every QSA layer.
         for (int32_t il : qsa_layers) {
-            requests.push_back({"indexer_top_k", il});
-            requests.push_back({"indexer_sel", il});
+            upsert_request("indexer_top_k", il, false);
+            upsert_request("indexer_sel", il, false);
         }
-        requests.push_back({"result_norm", -1});
-        requests.insert(requests.end(), extra.begin(), extra.end());
+        upsert_request("result_norm", -1, false);
+        for (const auto & r : extra) {
+            upsert_request(r.base, r.layer, r.every_step);
+        }
+    }
+
+    if (use_decision_captures) {
+        // Every MoE layer (0..n_layer-1) and every QSA layer at EVERY step 0..count-1.
+        for (int32_t il = 0; il < n_layer; ++il) {
+            upsert_request("ffn_moe_logits", il, true);
+            upsert_request("ffn_moe_topk", il, true);
+            upsert_request("ffn_moe_weights", il, true);
+        }
+        for (int32_t il : qsa_layers) {
+            upsert_request("indexer_score", il, true);
+            upsert_request("indexer_top_k", il, true);
+        }
     }
 
     const int32_t sel_type = (cp.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED)
         ? static_cast<int32_t>(GGML_TYPE_F16)
         : static_cast<int32_t>(GGML_TYPE_F32);
 
-    auto add_expectation_for = [&](const std::string & base, int32_t layer) {
+    auto add_expectation_for = [&](const std::string & base, int32_t layer, bool every_step) {
         llama_oracle::expected_record exp;
         exp.base = base;
         exp.layer = layer;
         exp.any_layer = (layer < 0);
+        exp.every_step = every_step;
         if (base == "l_last") {
             exp.ggml_type = static_cast<int32_t>(GGML_TYPE_F32);
             exp.ne = {n_embd, hc, 1, 1};
@@ -109,6 +138,15 @@ void configure_qwen4_captures(
         } else if (base == "ple_gated_value" || base == "ple_conv_out") {
             exp.ggml_type = static_cast<int32_t>(GGML_TYPE_F32);
             exp.ne = {n_embd, hc, 1, 1};
+        } else if (base == "ffn_moe_logits") {
+            exp.ggml_type = static_cast<int32_t>(GGML_TYPE_F32);
+            exp.ne = {n_expert, 1, 1, 1};
+        } else if (base == "ffn_moe_topk") {
+            exp.ggml_type = static_cast<int32_t>(GGML_TYPE_I32);
+            exp.ne = {n_expert_used, 1, 1, 1};
+        } else if (base == "ffn_moe_weights") {
+            exp.ggml_type = static_cast<int32_t>(GGML_TYPE_F32);
+            exp.ne = {1, n_expert_used, 1, 1};
         } else if (base == "indexer_top_k") {
             exp.ggml_type = static_cast<int32_t>(GGML_TYPE_I32);
             exp.ne = {-1, 1, 1, 1};
@@ -133,10 +171,14 @@ void configure_qwen4_captures(
     for (const auto & req : requests) {
         if ((req.base == "indexer_top_k" || req.base == "indexer_sel" || req.base == "indexer_score") && req.layer < 0) {
             for (int32_t il : qsa_layers) {
-                add_expectation_for(req.base, il);
+                add_expectation_for(req.base, il, req.every_step);
+            }
+        } else if ((req.base == "ffn_moe_logits" || req.base == "ffn_moe_topk" || req.base == "ffn_moe_weights") && req.layer < 0) {
+            for (int32_t il = 0; il < n_layer; ++il) {
+                add_expectation_for(req.base, il, req.every_step);
             }
         } else {
-            add_expectation_for(req.base, req.layer);
+            add_expectation_for(req.base, req.layer, req.every_step);
         }
     }
 }

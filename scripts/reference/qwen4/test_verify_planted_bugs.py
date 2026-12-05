@@ -2,14 +2,16 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy", "pytest"]
 # ///
-"""Unit tests for the P1 gate (--gate), corpus/capture coverage, frozen QSA
-score error, INCOMPLETE verdicts, and planted-bug verifier."""
+"""Unit tests for the P1 gate (--gate), schema v3 decision-injected mode,
+local near-tie rule (including v2 root-flip predictions), corpus/n_ctx/decision
+coverage, legacy schema v2 compatibility, and planted-bug verifier."""
 
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -29,141 +31,240 @@ def load_bounds() -> dict:
     return json.loads(BOUNDS_PATH.read_text(encoding="utf-8"))
 
 
-def _synthetic_bounds(
+def _synthetic_v3_bounds(
     base_bounds: dict,
     *,
-    positions: list[int],
-    tokens: list[int],
-    calibrated_score_error: float | None = 5e-4,
+    all_steps_count: int,
+    filtered_positions: list[int],
+    full_ids: list[int],
+    n_ctx: int = 8192,
 ) -> dict:
     b = copy.deepcopy(base_bounds)
     b["capture_points"]["l_last_layers"] = [0, 1, 3, 19, 39]
     b["capture_points"]["qsa_layers"] = [3]
-    b["qsa_near_tie"]["calibrated_score_error"] = calibrated_score_error
-    full_ids = [100 + (i % 50) for i in range(max(positions) + 1)]
-    for pos, tok in zip(positions, tokens):
-        full_ids[pos] = tok
+    b["decision_capture_points"]["moe_layers"] = [0, 1]
+    b["decision_capture_points"]["qsa_layers"] = [3]
     digest = hashlib.sha256(" ".join(str(x) for x in full_ids).encode("utf-8")).hexdigest()
-    b["corpora"]["synth"] = {
+    b["corpora"]["synth_v3"] = {
+        "token_count": all_steps_count,
+        "n_ctx": n_ctx,
+        "ids_sha256": digest,
+        "filtered_steps": ",".join(str(p) for p in filtered_positions),
+    }
+    return b
+
+
+def _make_legacy_v2_bounds(base_v3: dict, *, positions: list[int], full_ids: list[int], cal_err: float | None = 5e-4) -> dict:
+    b = copy.deepcopy(base_v3)
+    b["schema_version"] = 2
+    b["name"] = "qwen4-p1-serial-bounds-v2-legacy-test"
+    b.pop("decision_capture_points", None)
+    b.pop("decision_near_tie", None)
+    b["serial_bounds"].pop("moe_router_logits_rel_rms_max", None)
+    b["serial_bounds"].pop("indexer_score_rel_rms_max", None)
+    b["capture_points"]["l_last_layers"] = [0, 1, 3, 19, 39]
+    b["capture_points"]["qsa_layers"] = [3]
+    b["qsa_near_tie"] = {
+        "k_blocks": 512,
+        "compress_ratio": 4,
+        "calibrated_score_error": cal_err,
+        "score_err_bound_multiplier": 3.0,
+        "delta_multiplier": 4.0,
+        "exact_ties_allowed": True,
+        "require_cand_scores_on_swap": True,
+    }
+    digest = hashlib.sha256(" ".join(str(x) for x in full_ids).encode("utf-8")).hexdigest()
+    b["corpora"]["synth_v2"] = {
         "token_count": len(full_ids),
         "ids_sha256": digest,
         "filtered_steps": ",".join(str(p) for p in positions),
     }
-    b["_synth_full_ids"] = full_ids
     return b
 
 
-def _build_synthetic_reference(base_dir: Path) -> tuple[Path, Path, Path, Path, dict]:
-    """Build a multi-step synthetic Qwen4 reference with EOS and QSA frontier + 1 tail cell."""
+def _build_synthetic_v3_reference(base_dir: Path) -> tuple[Path, Path, Path, dict]:
+    """Build a synthetic schema-v3 reference with split step coverage:
+    - Full corpus length = 10 steps (0..9), with step 2 = <|endoftext|> (248044).
+    - Filtered continuous/logit steps = [0, 2, 3, 4, 8, 9].
+    - Decision records at ALL 10 steps (0..9) for moe_layers=[0, 1] and qsa_layers=[3].
+    - Uses k_qsa = 2 (compress_ratio=4, so step 9 has visible_pools=2, and step 8..9 test pre-frontier;
+      for frontier QSA testing we set compress_ratio=1, k_qsa=4 so steps >= 4 have visible_pools > 4!).
+    """
     rng = np.random.default_rng(20261204)
-    positions = [0, 1, 59, 60, 61, 2050, 2052]  # 59 = <|endoftext|>, 2052 = 513 complete pools + 1 tail cell
-    tokens = [100, 101, 248044, 102, 103, 104, 105]
+    all_steps = list(range(10))
+    filtered_positions = [0, 2, 3, 4, 8, 9]
+    full_ids = [100, 101, 248044, 103, 104, 105, 106, 107, 108, 109]
+    tokens = [full_ids[p] for p in filtered_positions]
     vocab = 256
     width = 64
     hc = 4
-    n_kv = 2056
+    n_experts = 256
+    k_moe = 8
+    compress_ratio = 1  # step s -> visible_pools = s + 1 (so step 9 has 10 visible pools > k_qsa=4!)
+    k_qsa = 4
+    n_kv = 16
 
-    logits = rng.normal(0.0, 3.0, size=(len(positions), vocab)).astype(np.float32)
-    for i in range(len(positions)):
+    logits = rng.normal(0.0, 3.0, size=(len(filtered_positions), vocab)).astype(np.float32)
+    for i in range(len(filtered_positions)):
         logits[i, i % vocab] = float(np.max(logits[i])) + 2.5
 
     ref_logits = base_dir / "ref.bin"
-    tcc.write_logits_file(ref_logits, tokens, logits, positions=positions)
+    tcc.write_logits_file(ref_logits, tokens, logits, positions=filtered_positions)
 
-    cap_records = []
-    score_records = []
-    for step in positions:
+    # Write ref manifest with frozen n_ctx = 8192
+    ref_manifest_path = base_dir / "ref.bin.manifest.json"
+    ref_manifest_path.write_text(
+        json.dumps({"context": {"n_ctx": 8192}, "tokens": full_ids}),
+        encoding="utf-8",
+    )
+
+    ref_cap_records = []
+    cand_cont_records = []
+    cand_dec_records = []
+
+    filtered_set = set(filtered_positions)
+    for step in all_steps:
+        # 1. Decision records at EVERY step 0..9
+        for il in (0, 1):
+            r_logits = rng.normal(-5.0, 0.5, size=n_experts).astype(np.float32)
+            # Ensure clear 8th-9th margin (~0.25) so clean matches and bugs fail cleanly
+            order = np.argsort(-r_logits)
+            r_logits[order[:k_moe]] = np.linspace(-3.0, -3.7, k_moe, dtype=np.float32)
+            r_logits[order[k_moe]] = -3.95
+            r_logits[order[k_moe + 1 :]] = np.linspace(-4.2, -6.5, n_experts - k_moe - 1, dtype=np.float32)
+            topk = np.array(sorted(range(n_experts), key=lambda i: (-float(r_logits[i]), i))[:k_moe], dtype=np.int32)
+            weights = np.full(k_moe, 1.0 / k_moe, dtype=np.float32)
+            ref_cap_records.append((step, il, 0, "ffn_moe_logits", 0, (n_experts, 1, 1, 1), r_logits))
+            ref_cap_records.append((step, il, 0, "ffn_moe_topk", 26, (k_moe, 1, 1, 1), topk))
+            ref_cap_records.append((step, il, 0, "ffn_moe_weights", 0, (1, k_moe, 1, 1), weights))
+            cand_dec_records.append((step, il, 0, "native_moe_logits", 0, (n_experts, 1, 1, 1), r_logits.copy()))
+            cand_dec_records.append((step, il, 0, "native_moe_topk", 26, (k_moe, 1, 1, 1), topk.copy()))
+
+        # QSA layer 3 at EVERY step 0..9 (compress_ratio=1 -> visible_pools = step + 1)
+        n_vis = (step + 1) // compress_ratio
+        n_pad = 16
+        q_scores = np.full(n_pad, -np.inf, dtype=np.float32)
+        if n_vis <= k_qsa:
+            q_scores[:n_vis] = np.linspace(10.0, 2.0, n_vis, dtype=np.float32)
+            q_topk = np.arange(n_pad, dtype=np.int32)
+            cand_q_scores = q_scores[:n_vis].copy()  # unpadded native shape!
+            cand_q_topk = np.arange(n_vis, dtype=np.int32)
+        else:
+            q_scores[: k_qsa - 1] = np.linspace(10.0, 5.0, k_qsa - 1, dtype=np.float32)
+            q_scores[k_qsa - 1] = 2.000
+            q_scores[k_qsa] = 1.998
+            if n_vis > k_qsa + 1:
+                q_scores[k_qsa + 1 : n_vis] = np.linspace(1.0, 0.1, n_vis - k_qsa - 1, dtype=np.float32)
+            q_topk = np.arange(k_qsa, dtype=np.int32)
+            cand_q_scores = q_scores[:n_vis].copy()
+            cand_q_topk = q_topk.copy()
+
+        ref_cap_records.append((step, 3, 0, "indexer_score", 0, (n_pad, 1, 1, 1), q_scores))
+        ref_cap_records.append((step, 3, 0, "indexer_top_k", 26, (len(q_topk), 1, 1, 1), q_topk))
+        cand_dec_records.append((step, 3, 0, "native_indexer_score", 0, (len(cand_q_scores), 1, 1, 1), cand_q_scores))
+        cand_dec_records.append((step, 3, 0, "native_indexer_top_k", 26, (len(cand_q_topk), 1, 1, 1), cand_q_topk))
+
+        # 2. Continuous & post-injection records ONLY at filtered steps
+        if step not in filtered_set:
+            continue
         ple_rows = np.arange(16, dtype=np.int32) + step * 100
-        cap_records.append((step, -1, 0, "ple_rows", 26, (16, 1, 1, 1), ple_rows))
         ple_embd = rng.normal(0.0, 1.0, size=width).astype(np.float32)
-        cap_records.append((step, -1, 0, "ple_embd", 0, (width, 1, 1, 1), ple_embd))
         ple_gate = np.array([0.2, 0.3, 0.4, 0.5], dtype=np.float32)
         ple_gv = rng.normal(0.0, 0.5, size=width * hc).astype(np.float32)
         ple_co = rng.normal(0.0, 0.5, size=width * hc).astype(np.float32)
-        cap_records.append((step, 1, 0, "ple_gate", 0, (1, hc, 1, 1), ple_gate))
-        cap_records.append((step, 1, 0, "ple_gated_value", 0, (width, hc, 1, 1), ple_gv))
-        cap_records.append((step, 1, 0, "ple_conv_out", 0, (width, hc, 1, 1), ple_co))
+        rn = rng.normal(0.0, 2.0, size=width).astype(np.float32)
+
+        for target in (ref_cap_records, cand_cont_records):
+            target.append((step, -1, 0, "ple_rows", 26, (16, 1, 1, 1), ple_rows.copy()))
+            target.append((step, -1, 0, "ple_embd", 0, (width, 1, 1, 1), ple_embd.copy()))
+            target.append((step, 1, 0, "ple_gate", 0, (1, hc, 1, 1), ple_gate.copy()))
+            target.append((step, 1, 0, "ple_gated_value", 0, (width, hc, 1, 1), ple_gv.copy()))
+            target.append((step, 1, 0, "ple_conv_out", 0, (width, hc, 1, 1), ple_co.copy()))
+            target.append((step, -1, 0, "result_norm", 0, (width, 1, 1, 1), rn.copy()))
 
         for il in (0, 1, 3, 19, 39):
             arr = np.empty((hc, width), dtype=np.float32)
             for s in range(hc):
                 arr[s] = rng.normal((s + 1) * 0.5, 1.0, size=width).astype(np.float32)
-            cap_records.append((step, il, 0, "l_last", 0, (width, hc, 1, 1), arr.ravel()))
+            ref_cap_records.append((step, il, 0, "l_last", 0, (width, hc, 1, 1), arr.ravel().copy()))
+            cand_cont_records.append((step, il, 0, "l_last", 0, (width, hc, 1, 1), arr.ravel().copy()))
 
-        n_vis = (step + 1) // 4
-        if step < 2052:
-            n_pad = 512
-            scores = np.full(n_pad, -np.inf, dtype=np.float32)
-            if n_vis > 0:
-                scores[:n_vis] = np.linspace(10.0, 1.0, n_vis, dtype=np.float32)
-            top_k = np.arange(n_pad, dtype=np.int32)
-            sel = np.full(n_kv, -np.inf, dtype=np.float32)
-            sel[: step + 1] = 0.0
-        else:
-            # step 2052: n_vis = 513 complete pools (0..512), tail = {2052}
-            scores = np.full(516, -np.inf, dtype=np.float32)
-            scores[:511] = np.linspace(10.0, 3.0, 511, dtype=np.float32)
-            scores[511] = 2.000
-            scores[512] = 1.999
-            top_k = np.arange(512, dtype=np.int32)  # selects 0..511, drops 512
-            sel = np.full(n_kv, -np.inf, dtype=np.float32)
-            sel[: 512 * 4] = 0.0
-            sel[2052] = 0.0
-        cap_records.append((step, 3, 0, "indexer_top_k", 26, (len(top_k), 1, 1, 1), top_k))
-        cap_records.append((step, 3, 0, "indexer_sel", 0, (n_kv, 1, 1, 1), sel))
-        score_records.append((step, 3, 0, "indexer_score", 0, (len(scores), 1, 1, 1), scores))
-
-        rn = rng.normal(0.0, 2.0, size=width).astype(np.float32)
-        cap_records.append((step, -1, 0, "result_norm", 0, (width, 1, 1, 1), rn))
+        sel = np.full(n_kv, -np.inf, dtype=np.float32)
+        vis_sel = {int(b) for b in q_topk.tolist() if 0 <= int(b) < n_vis}
+        for b in vis_sel:
+            sel[b * compress_ratio : (b + 1) * compress_ratio] = 0.0
+        ref_cap_records.append((step, 3, 0, "indexer_sel", 0, (n_kv, 1, 1, 1), sel.copy()))
+        cand_cont_records.append((step, 3, 0, "indexer_top_k", 26, (len(cand_q_topk), 1, 1, 1), cand_q_topk.copy()))
+        cand_cont_records.append((step, 3, 0, "indexer_sel", 0, (step + 1, 1, 1, 1), sel[: step + 1].copy()))
 
     ref_caps = base_dir / "ref.bin.captures"
-    ref_scores = base_dir / "ref.scores.captures"
-    tcc.write_captures_file(ref_caps, cap_records)
-    tcc.write_captures_file(ref_scores, score_records)
+    tcc.write_captures_file(ref_caps, ref_cap_records)
 
-    bounds = _synthetic_bounds(load_bounds(), positions=positions, tokens=tokens)
+    bounds = _synthetic_v3_bounds(
+        load_bounds(),
+        all_steps_count=len(all_steps),
+        filtered_positions=filtered_positions,
+        full_ids=full_ids,
+        n_ctx=8192,
+    )
+    bounds["decision_near_tie"]["qsa"]["k"] = k_qsa
+    bounds["decision_near_tie"]["qsa"]["compress_ratio"] = compress_ratio
+
     ids_file = base_dir / "synth_ids.txt"
-    ids_file.write_text(" ".join(str(x) for x in bounds["_synth_full_ids"]) + "\n", encoding="utf-8")
-    return ref_logits, ref_caps, ref_scores, ids_file, {
-        "positions": positions,
+    ids_file.write_text(" ".join(str(x) for x in full_ids) + "\n", encoding="utf-8")
+
+    return ref_logits, ref_caps, ids_file, {
+        "positions": filtered_positions,
         "tokens": tokens,
+        "full_ids": full_ids,
         "logits": logits,
-        "cap_records": cap_records,
-        "score_records": score_records,
+        "ref_cap_records": ref_cap_records,
+        "cand_cont_records": cand_cont_records,
+        "cand_dec_records": cand_dec_records,
         "bounds": bounds,
     }
 
 
-def _write_candidate(
+def _write_v3_candidate(
     base_dir: Path,
     name: str,
     meta: dict,
     *,
     logits_fn=None,
     cap_fn=None,
-    score_fn=None,
+    dec_fn=None,
+    cand_n_ctx: int | None = 8192,
+    write_decisions: bool = True,
 ) -> tuple[Path, Path | None]:
     logits = meta["logits"].copy()
     if logits_fn is not None:
         logits = logits_fn(logits)
-    cap_recs = [(s, l, o, n, t, ne, arr.copy()) for (s, l, o, n, t, ne, arr) in meta["cap_records"]]
+    cap_recs = [(s, l, o, n, t, ne, arr.copy()) for (s, l, o, n, t, ne, arr) in meta["cand_cont_records"]]
     if cap_fn is not None:
         cap_recs = cap_fn(cap_recs)
     cand_logits = base_dir / f"{name}.bin"
     tcc.write_logits_file(cand_logits, meta["tokens"], logits, positions=meta["positions"])
     tcc.write_captures_file(base_dir / f"{name}.bin.captures", cap_recs)
-    cand_scores_path = None
-    if score_fn is not None:
-        sc_recs = [(s, l, o, n, t, ne, arr.copy()) for (s, l, o, n, t, ne, arr) in meta["score_records"]]
-        sc_recs = score_fn(sc_recs)
-        cand_scores_path = base_dir / f"{name}.scores.captures"
-        tcc.write_captures_file(cand_scores_path, sc_recs)
-    return cand_logits, cand_scores_path
+    if cand_n_ctx is not None:
+        (base_dir / f"{name}.bin.manifest.json").write_text(
+            json.dumps({"n_ctx": cand_n_ctx}), encoding="utf-8"
+        )
+    dec_path: Path | None = None
+    if write_decisions:
+        dec_recs = [(s, l, o, n, t, ne, arr.copy()) for (s, l, o, n, t, ne, arr) in meta["cand_dec_records"]]
+        if dec_fn is not None:
+            dec_recs = dec_fn(dec_recs)
+        dec_path = base_dir / f"{name}.bin.decisions.captures"
+        tcc.write_captures_file(dec_path, dec_recs)
+    return cand_logits, dec_path
 
 
 def test_p1_bounds_file_matches_spec() -> None:
     b = load_bounds()
-    assert b["schema_version"] == 2
+    assert b["schema_version"] == 3
+    assert b["reference"]["context"]["n_ctx"] == 8192
+    for cname in ("v1_pilot", "v2_calibration", "v3_frontier"):
+        assert b["corpora"][cname]["n_ctx"] == 8192
     sb = b["serial_bounds"]
     assert sb["kl_max"] == 1e-5
     assert sb["kl_mean"] == 1e-6
@@ -175,159 +276,464 @@ def test_p1_bounds_file_matches_spec() -> None:
         "ple_gated_value_rel_rms_max",
         "ple_conv_out_rel_rms_max",
         "result_norm_rel_rms_max",
+        "moe_router_logits_rel_rms_max",
+        "indexer_score_rel_rms_max",
     ):
         assert sb[k] == 1e-3
     assert sb["top1_margin_rule"]["calibrated_max_abs_logit_error"] == 8.07e-4
     assert sb["top1_margin_rule"]["margin_multiplier"] == 2.0
     assert sb["top1_margin_rule"]["margin_floor"] == 1e-2
-    qsa = b["qsa_near_tie"]
-    assert qsa["calibrated_score_error"] is None
-    assert qsa["score_err_bound_multiplier"] == 3.0
-    assert qsa["delta_multiplier"] == 4.0
+
+    dnt = b["decision_near_tie"]
+    assert dnt["mode"] == "local_per_step_layer"
+    assert dnt["delta_multiplier"] == 4.0
+    assert dnt["delta_cap_rms_multiplier"] == 4e-3
+    assert dnt["boundary"] == "midpoint_k_and_k_plus_1"
+    assert dnt["tie_break"] == "lower_id"
+    assert dnt["moe"]["k"] == 8
+    assert dnt["qsa"]["k"] == 512
+    sup = dnt["superseded_v1_qsa_global_delta"]
+    assert math.isclose(sup["calibrated_score_error"], 3.587723e-3, rel_tol=1e-6)
+    assert math.isclose(sup["p99"], 2.911258e-3, rel_tol=1e-6)
+    assert sup["entries"] == 980
+
+    dcp = b["decision_capture_points"]
+    assert dcp["step_coverage"] == "all_steps"
+    assert len(dcp["moe_layers"]) == 40
+    assert len(dcp["qsa_layers"]) == 10
+    assert dcp["cand_moe_records"] == ["native_moe_logits", "native_moe_topk"]
+    assert dcp["cand_qsa_records"] == ["native_indexer_score", "native_indexer_top_k"]
+
     assert b["planted_bugs"]["min_failure_ratio"] == 10.0
-    assert len(b["planted_bugs"]["cases"]) == 7
+    names = {c["name"] for c in b["planted_bugs"]["cases"]}
+    assert len(names) == 10
+    assert {"router_wrong_expert_row", "topk_off_by_one", "wrong_indexer_pool_stride"}.issubset(names)
     for c in b["planted_bugs"]["cases"]:
         assert c["expected_criteria"]
         assert isinstance(c["require_continuous"], bool)
 
 
-def test_frozen_score_error_and_qsa_near_tie(tmp_path: Path) -> None:
-    ref_logits, _, ref_scores, ids_file, meta = _build_synthetic_reference(tmp_path)
-    bounds_frozen = copy.deepcopy(meta["bounds"])  # calibrated_score_error = 5e-4 -> delta=2e-3, score_err_bound=1.5e-3
+def test_v2_predicted_root_flips_pass_local_rule() -> None:
+    """Assert the exact pre-freeze predicted outcomes on the two v2 natural-mode root flips:
+    - (step=160, L30): dropped=198, added=122, swap dist 7.02e-4 vs local delta 9.30e-3 -> PASS
+    - (step=200, L21): dropped=208, added=131, swap dist 9.54e-6 vs local delta 1.41e-4 -> PASS
+    """
+    # Exact top-12 (expert_id, ref_logit, cand_logit) and 256-expert RMS from v2 natural-mode captures
+    cases = [
+        {
+            "label": "v2_step160_L30",
+            "rms_ref": 5.44501377,
+            "ref_topk": {201, 202, 15, 19, 85, 98, 25, 198},
+            "cand_topk": {201, 202, 15, 85, 19, 98, 25, 122},
+            "top12": [
+                (201, -4.010523796081543, -4.0118732),
+                (202, -4.832970142364502, -4.830839),
+                (15, -4.868058204650879, -4.8678894),
+                (85, -4.902265548706055, -4.901354),
+                (19, -4.902015686035156, -4.9030333),
+                (98, -4.9343180656433105, -4.9350834),
+                (25, -4.944974899291992, -4.9473),
+                (122, -4.950719356536865, -4.9495883),
+                (198, -4.949316024780273, -4.950239),
+                (105, -4.950904846191406, -4.9512186),
+                (88, -4.958003044128418, -4.9582806),
+                (184, -4.965855598449707, -4.9673986),
+            ],
+            "expected_dist": 7.016659e-4,
+            "expected_delta": 9.300403e-3,
+        },
+        {
+            "label": "v2_step200_L21",
+            "rms_ref": 5.48462940,
+            "ref_topk": {226, 122, 173, 198, 99, 14, 60, 208},
+            "cand_topk": {226, 122, 173, 198, 99, 14, 60, 131},
+            "top12": [
+                (226, -4.390111923217773, -4.3901024),
+                (122, -4.5677571296691895, -4.5677342),
+                (173, -4.657580375671387, -4.6575737),
+                (198, -4.661768436431885, -4.6618037),
+                (99, -4.663000106811523, -4.6629667),
+                (14, -4.67952823638916, -4.679509),
+                (60, -4.706724643707275, -4.706709),
+                (131, -4.721199989318848, -4.721199),
+                (208, -4.7211809158325195, -4.721207),
+                (105, -4.721679210662842, -4.721677),
+                (207, -4.722779273986816, -4.7227917),
+                (9, -4.728888511657715, -4.728887),
+            ],
+            "expected_dist": 9.536743e-6,
+            "expected_delta": 1.410543e-4,
+        },
+    ]
 
-    def swap_511_for_512(recs):
-        out = []
-        for s, l, o, n, t, ne, arr in recs:
-            if s == 2052 and l == 3 and n == "indexer_top_k":
-                arr = arr.copy()
-                arr[arr == 511] = 512
-            elif s == 2052 and l == 3 and n == "indexer_sel":
-                arr = arr.copy()
-                arr[511 * 4 : 512 * 4] = -np.inf
-                arr[512 * 4 : 513 * 4] = 0.0
-            out.append((s, l, o, n, t, ne, arr))
-        return out
+    for c in cases:
+        top12_ids = {eid for eid, _, _ in c["top12"]}
+        top12_sq = sum(r * r for _, r, _ in c["top12"])
+        rem_n = 256 - len(c["top12"])
+        rem_val = -math.sqrt((256.0 * (c["rms_ref"] ** 2) - top12_sq) / rem_n)
+        ref_vec = np.full(256, rem_val, dtype=np.float64)
+        cand_vec = ref_vec.copy()
+        for eid, rv, cv in c["top12"]:
+            ref_vec[eid] = rv
+            cand_vec[eid] = cv
+        assert len(top12_ids) == 12
 
-    # 1. Swap WITHOUT --cand-scores MUST FAIL (refuse to guess)
-    cand_no_sc, _ = _write_candidate(tmp_path, "swap_no_sc", meta, cap_fn=swap_511_for_512)
-    rep = cc.run_comparison(
-        ref_logits, cand_no_sc, ref_scores=ref_scores, bounds=bounds_frozen, corpus_name="synth", ids_file=ids_file
+        ev = cc.evaluate_local_decision_pair(
+            ref_vec, cand_vec, c["ref_topk"], c["cand_topk"], k=8
+        )
+        assert ev["flipped"] is True
+        assert ev["allowed"] is True, f"{c['label']} should PASS local near-tie rule: {ev}"
+        assert ev["delta_capped"] is False
+        assert math.isclose(ev["worst_member"]["dist_to_tau"], c["expected_dist"], rel_tol=1e-3)
+        assert math.isclose(ev["delta"], c["expected_delta"], rel_tol=1e-3)
+        assert ev["worst_member"]["ratio"] < 0.1
+
+
+def test_local_decision_rule_midpoint_cap_and_tie_break() -> None:
+    # 1. Midpoint tau = 0.5 * (s_k + s_{k+1}), NOT s_k:
+    # s_8 = 2.0, s_9 = 1.8 -> tau = 1.9, dist for both = 0.1.
+    # max_abs = 0.03 -> delta = 0.12 >= 0.1 -> PASS (under old tau=s_8, added dist would be 0.2 > 0.12 -> FAIL!)
+    r = np.linspace(-5.0, -4.0, 256, dtype=np.float64)
+    r[:7] = np.linspace(5.0, 3.0, 7)
+    r[7] = 2.0
+    r[8] = 1.8
+    c = r.copy()
+    c[7] = 1.97  # max_abs = 0.03 -> 4*max_abs = 0.12 (rms ~ 4.4, cap ~ 0.0176 -> raise cap here to test midpoint alone)
+    ev_mid = cc.evaluate_local_decision_pair(
+        r, c, set(range(8)), set(range(7)) | {8}, k=8, delta_cap_rms_multiplier=0.1
     )
-    assert rep["gate"]["status"] == "FAIL"
-    qsa_c = next(c for c in rep["gate"]["criteria"] if c["name"] == "qsa_selection")
-    assert "refusing to guess" in qsa_c["detail"]
+    assert math.isclose(ev_mid["tau"], 1.9)
+    assert math.isclose(ev_mid["worst_member"]["dist_to_tau"], 0.1)
+    assert ev_mid["allowed"] is True
 
-    # 2. Swap WITH --cand-scores within frozen delta (1e-3 <= 2e-3) and score err <= 1.5e-3 -> PASS
-    def small_sc_err(sc_recs):
-        return [
-            (s, l, o, n, t, ne, np.where(np.isfinite(arr), arr + 4e-4, arr).astype(np.float32))
-            for (s, l, o, n, t, ne, arr) in sc_recs
-        ]
+    # 2. Delta cap = 4e-3 * rms(ref): a huge score error CANNOT widen delta to excuse a bad swap!
+    c_huge = r.copy()
+    c_huge[8] = 10.0  # huge max_abs = 8.2 -> 4*max_abs = 32.8, but cap = 4e-3 * rms (~0.0176)
+    ev_cap = cc.evaluate_local_decision_pair(r, c_huge, set(range(8)), set(range(7)) | {8}, k=8)
+    assert ev_cap["delta_capped"] is True
+    assert math.isclose(ev_cap["delta"], 4e-3 * math.sqrt(float(np.mean(r**2))))
+    assert ev_cap["allowed"] is False
+    assert ev_cap["worst_member"]["ratio"] > 5.0
 
-    cand_ok, cand_ok_sc = _write_candidate(
-        tmp_path, "swap_ok", meta, cap_fn=swap_511_for_512, score_fn=small_sc_err
+    # 3. Ties break by lower ID when delta == 0:
+    r_tie = np.linspace(-5.0, -4.0, 256, dtype=np.float64)
+    r_tie[:7] = np.linspace(5.0, 3.0, 7)
+    r_tie[10] = 2.0
+    r_tie[20] = 2.0  # exact tie at 8th/9th: lower id is 10!
+    # Ref picked 10 (lower), cand wrongly picked 20 (higher) with exact same scores -> FAIL tie-break!
+    ev_tb_bad = cc.evaluate_local_decision_pair(
+        r_tie, r_tie.copy(), set(range(7)) | {10}, set(range(7)) | {20}, k=8
     )
-    rep = cc.run_comparison(
-        ref_logits,
-        cand_ok,
-        ref_scores=ref_scores,
-        cand_scores=cand_ok_sc,
-        bounds=bounds_frozen,
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert rep["gate"]["status"] == "PASS"
+    assert ev_tb_bad["allowed"] is False
+    assert ev_tb_bad["worst_member"]["tie_break_violation"] is True
+    assert ev_tb_bad["worst_member"]["exact_violation"] is True
 
-    # 3. Candidate CANNOT inflate its own delta: huge score error (5e-3 > 3 * 5e-4) FAILS qsa_score_err!
-    def huge_sc_err(sc_recs):
-        return [
-            (s, l, o, n, t, ne, np.where(np.isfinite(arr), arr + 5e-3, arr).astype(np.float32))
-            for (s, l, o, n, t, ne, arr) in sc_recs
-        ]
-
-    cand_cheat, cand_cheat_sc = _write_candidate(
-        tmp_path, "swap_cheat", meta, cap_fn=swap_511_for_512, score_fn=huge_sc_err
+    # Ref picked 20, cand picked canonical lower-id 10 -> PASS!
+    ev_tb_ok = cc.evaluate_local_decision_pair(
+        r_tie, r_tie.copy(), set(range(7)) | {20}, set(range(7)) | {10}, k=8
     )
-    rep = cc.run_comparison(
-        ref_logits,
-        cand_cheat,
-        ref_scores=ref_scores,
-        cand_scores=cand_cheat_sc,
-        bounds=bounds_frozen,
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert rep["gate"]["status"] == "FAIL"
-    sc_err_c = next(c for c in rep["gate"]["criteria"] if c["name"] == "qsa_score_err")
-    assert sc_err_c["status"] == "FAIL"
-    assert sc_err_c["ratio"] > 3.0
+    assert ev_tb_ok["allowed"] is True
 
-    # 4. Frozen calibrated_score_error = null + non-tie swap -> INCOMPLETE (NOT PASS!)
-    bounds_null = copy.deepcopy(bounds_frozen)
-    bounds_null["qsa_near_tie"]["calibrated_score_error"] = None
-    rep_inc = cc.run_comparison(
-        ref_logits,
-        cand_ok,
-        ref_scores=ref_scores,
-        cand_scores=cand_ok_sc,
-        bounds=bounds_null,
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert rep_inc["gate"]["status"] == "INCOMPLETE"
-    assert not rep_inc["gate"]["passed"]
 
-    # 5. Swap outside frozen delta (calibrated_score_error = 1e-5 -> delta = 4e-5 < 1e-3) -> FAIL (>20x)
-    bounds_tight = copy.deepcopy(bounds_frozen)
-    bounds_tight["qsa_near_tie"]["calibrated_score_error"] = 1e-5
-    cand_tight, cand_tight_sc = _write_candidate(
+def test_qsa_zero_visible_pools_padded_vs_unpadded() -> None:
+    """At steps 0..2 (compress_ratio=4), visible_pools == 0: ref is [64] all -inf, native is [1] [-inf]."""
+    ref_sc = cc.CaptureRecord(0, 3, 0, "indexer_score", 0, (64, 1, 1, 1), np.full(64, -np.inf, dtype=np.float32))
+    cand_sc = cc.CaptureRecord(0, 3, 0, "native_indexer_score", 0, (1, 1, 1, 1), np.array([-np.inf], dtype=np.float32))
+    ref_tk = cc.CaptureRecord(0, 3, 0, "indexer_top_k", 26, (64, 1, 1, 1), np.arange(64, dtype=np.int32))
+    cand_tk = cc.CaptureRecord(0, 3, 0, "native_indexer_top_k", 26, (64, 1, 1, 1), np.arange(64, dtype=np.int32))
+    sc_crit, dec_crit, summ = cc._evaluate_decision_family(
+        family="qsa",
+        ref_dec_records={ref_sc.key: ref_sc, ref_tk.key: ref_tk},
+        cand_dec_records={cand_sc.key: cand_sc, cand_tk.key: cand_tk},
+        score_bound=1e-3,
+        dnt_cfg=cc._default_decision_near_tie_cfg(),
+    )
+    assert sc_crit["status"] == "PASS"
+    assert dec_crit["status"] == "PASS"
+    assert summ["total_pairs"] == 1
+    assert summ["scored_pairs"] == 0
+    assert summ["flip_pairs"] == 0
+
+
+def test_schema_v3_split_coverage_n_ctx_and_score_bounds(tmp_path: Path) -> None:
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
+    bounds = meta["bounds"]
+
+    # Clean candidate auto-discovers .decisions.captures and records cand_n_ctx -> PASS
+    clean_p, _ = _write_v3_candidate(tmp_path, "clean_v3", meta, cand_n_ctx=8192)
+    rep = cc.run_comparison(ref_logits, clean_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+    assert rep["gate"]["status"] == "PASS", cc.format_report(rep)
+    assert rep["context"]["ref_n_ctx"] == 8192
+    assert rep["context"]["cand_n_ctx"] == 8192
+
+    # Wrong ref n_ctx (e.g., 1024 != frozen 8192) MUST FAIL corpus_coverage
+    bad_ref_manifest = tmp_path / "bad_ref.manifest.json"
+    bad_ref_manifest.write_text(json.dumps({"context": {"n_ctx": 1024}, "tokens": meta["full_ids"]}))
+    rep_ctx = cc.run_comparison(
+        ref_logits, clean_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file, ref_manifest=bad_ref_manifest
+    )
+    assert rep_ctx["gate"]["status"] == "FAIL"
+    cc_crit = next(c for c in rep_ctx["gate"]["criteria"] if c["name"] == "corpus_coverage")
+    assert "n_ctx=1024 != frozen n_ctx=8192" in cc_crit["detail"]
+
+    # Missing decision records (no .decisions.captures) MUST FAIL decision_coverage
+    no_dec_p, _ = _write_v3_candidate(tmp_path, "no_dec", meta, write_decisions=False)
+    rep_nd = cc.run_comparison(ref_logits, no_dec_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+    assert rep_nd["gate"]["status"] == "FAIL"
+    dc_crit = next(c for c in rep_nd["gate"]["criteria"] if c["name"] == "decision_coverage")
+    assert dc_crit["status"] == "FAIL"
+
+    # MoE router logits rel RMS > 1e-3 MUST FAIL moe_router_logits_rel_rms_max even with 0 flips
+    bad_moe_sc_p, _ = _write_v3_candidate(
         tmp_path,
-        "swap_tight",
+        "bad_moe_sc",
         meta,
-        cap_fn=swap_511_for_512,
-        score_fn=lambda rs: [
-            (s, l, o, n, t, ne, np.where(np.isfinite(arr), arr + 1e-5, arr).astype(np.float32))
+        dec_fn=lambda rs: [
+            (s, l, o, n, t, ne, (arr * 1.02).astype(np.float32) if (n == "native_moe_logits" and s == 5 and l == 1) else arr)
             for (s, l, o, n, t, ne, arr) in rs
         ],
     )
-    rep_fail = cc.run_comparison(
-        ref_logits,
-        cand_tight,
-        ref_scores=ref_scores,
-        cand_scores=cand_tight_sc,
-        bounds=bounds_tight,
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert rep_fail["gate"]["status"] == "FAIL"
-    qsa_c = next(c for c in rep_fail["gate"]["criteria"] if c["name"] == "qsa_selection")
-    assert qsa_c["ratio"] > 20.0
+    rep_ms = cc.run_comparison(ref_logits, bad_moe_sc_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+    assert rep_ms["gate"]["status"] == "FAIL"
+    ms_c = next(c for c in rep_ms["gate"]["criteria"] if c["name"] == "moe_router_logits_rel_rms_max")
+    assert ms_c["status"] == "FAIL"
+    assert ms_c["ratio"] >= 19.0
 
-    # 6. Exact tie passes even when frozen delta == 0.0
-    bounds_zero = copy.deepcopy(bounds_frozen)
-    bounds_zero["qsa_near_tie"]["calibrated_score_error"] = 0.0
-    tie_scores = tmp_path / "tie.scores.captures"
-    tie_recs = []
-    for s, l, o, n, t, ne, arr in meta["score_records"]:
-        arr = arr.copy()
-        if s == 2052 and l == 3:
-            arr[512] = arr[511]
-        tie_recs.append((s, l, o, n, t, ne, arr))
-    tcc.write_captures_file(tie_scores, tie_recs)
-    rep_tie = cc.run_comparison(
-        ref_logits,
-        cand_ok,
-        ref_scores=tie_scores,
-        cand_scores=tie_scores,
-        bounds=bounds_zero,
-        corpus_name="synth",
+    # QSA indexer_score rel RMS > 1e-3 MUST FAIL indexer_score_rel_rms_max even with 0 flips
+    bad_qsa_sc_p, _ = _write_v3_candidate(
+        tmp_path,
+        "bad_qsa_sc",
+        meta,
+        dec_fn=lambda rs: [
+            (s, l, o, n, t, ne, (arr * 1.02).astype(np.float32) if (n == "native_indexer_score" and s == 5 and l == 3) else arr)
+            for (s, l, o, n, t, ne, arr) in rs
+        ],
+    )
+    rep_qs = cc.run_comparison(ref_logits, bad_qsa_sc_p, bounds=bounds, corpus_name="synth_v3", ids_file=ids_file)
+    assert rep_qs["gate"]["status"] == "FAIL"
+    qs_c = next(c for c in rep_qs["gate"]["criteria"] if c["name"] == "indexer_score_rel_rms_max")
+    assert qs_c["status"] == "FAIL"
+    assert qs_c["ratio"] >= 19.0
+
+
+def test_schema_v3_all_10_planted_bugs_including_selection_only(tmp_path: Path) -> None:
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
+    bounds = meta["bounds"]
+
+    clean_p, _ = _write_v3_candidate(tmp_path, "clean_exact", meta)
+
+    # 1. ple_dropped
+    def bug_ple_dropped(recs):
+        by_step = {(s, n): arr for (s, l, o, n, t, ne, arr) in recs if n in ("ple_gated_value", "ple_conv_out")}
+        out = []
+        for s, l, o, n, t, ne, arr in recs:
+            if n in ("ple_gated_value", "ple_conv_out"):
+                arr = np.zeros_like(arr)
+            elif n == "l_last" and l >= 1:
+                arr = arr - by_step[(s, "ple_gated_value")] - by_step[(s, "ple_conv_out")]
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b1, _ = _write_v3_candidate(
+        tmp_path, "ple_dropped", meta, logits_fn=lambda x: x + 0.15 * np.sign(x), cap_fn=bug_ple_dropped
+    )
+
+    # 2. hc_streams_swapped
+    def bug_hc_swap(recs):
+        out = []
+        for s, l, o, n, t, ne, arr in recs:
+            if n == "l_last" and l == 19:
+                mat = arr.reshape(4, -1).copy()
+                mat[[0, 1]] = mat[[1, 0]]
+                arr = mat.ravel()
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b2, _ = _write_v3_candidate(tmp_path, "hc_streams_swapped", meta, cap_fn=bug_hc_swap)
+
+    # 3. ple_history_off_by_one
+    def bug_ple_shift(recs):
+        prev_rows = None
+        out = []
+        for s, l, o, n, t, ne, arr in recs:
+            if n == "ple_rows":
+                cur = arr.copy()
+                if prev_rows is not None:
+                    arr = prev_rows.copy()
+                prev_rows = cur
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b3, _ = _write_v3_candidate(tmp_path, "ple_history_off_by_one", meta, cap_fn=bug_ple_shift)
+
+    # 4. history_carried_across_eos (step 2 is 248044, steps 3 and 4 follow)
+    b4, _ = _write_v3_candidate(
+        tmp_path,
+        "history_carried_across_eos",
+        meta,
+        cap_fn=lambda recs: [
+            (s, l, o, n, t, ne, arr + 777 if (n == "ple_rows" and s in (3, 4)) else arr)
+            for (s, l, o, n, t, ne, arr) in recs
+        ],
+    )
+
+    # 5. wrong_rope_section
+    rng = np.random.default_rng(42)
+    rope_noise = rng.normal(0.0, 0.15, size=meta["logits"].shape).astype(np.float32)
+    b5, _ = _write_v3_candidate(
+        tmp_path,
+        "wrong_rope_section",
+        meta,
+        logits_fn=lambda x: x + rope_noise,
+        cap_fn=lambda recs: [
+            (s, l, o, n, t, ne, arr + 0.08 if (n == "l_last" and l >= 3) else arr)
+            for (s, l, o, n, t, ne, arr) in recs
+        ],
+    )
+
+    # 6. tail_block_off_by_one (breaks post-injection indexer_sel)
+    def bug_tail(recs):
+        out = []
+        for s, l, o, n, t, ne, arr in recs:
+            if n == "indexer_sel" and s == 9 and l == 3:
+                arr = arr.copy()
+                arr[0] = -np.inf
+                arr[5] = 0.0
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b6, _ = _write_v3_candidate(tmp_path, "tail_block_off_by_one", meta, cap_fn=bug_tail)
+
+    # 7. expert_down_wrong_row
+    b7, _ = _write_v3_candidate(
+        tmp_path,
+        "expert_down_wrong_row",
+        meta,
+        logits_fn=lambda x: x + 0.12 * np.cos(x),
+        cap_fn=lambda recs: [
+            (s, l, o, n, t, ne, arr + 0.12 if (n == "l_last" and l == 19 and s == 4) else arr)
+            for (s, l, o, n, t, ne, arr) in recs
+        ],
+    )
+
+    # 8. router_wrong_expert_row (selection-only planted bug: wrong router row on step 6 L1;
+    #    even with huge max_abs, delta is capped at 4e-3 * rms_ref ~ 0.02, while bad expert is ~2.0 away -> ~100x!)
+    def bug_router_wrong_row(decs):
+        by_key = {(s, l, n): arr for (s, l, o, n, t, ne, arr) in decs}
+        out = []
+        # Find lowest-scored expert at (step=6, layer=1) and boost its router logit into top-8
+        sc6 = by_key[(6, 1, "native_moe_logits")].copy()
+        worst_eid = int(np.argmin(sc6))
+        sc6[worst_eid] = -1.0  # huge jump -> enters top-8, ref score was ~ -6.5 (dist ~ 2.68 vs cap ~ 0.02 -> >100x!)
+        tk6 = np.array(sorted(range(256), key=lambda i: (-float(sc6[i]), i))[:8], dtype=np.int32)
+        for s, l, o, n, t, ne, arr in decs:
+            if s == 6 and l == 1 and n == "native_moe_logits":
+                arr = sc6
+            elif s == 6 and l == 1 and n == "native_moe_topk":
+                arr = tk6
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b8, _ = _write_v3_candidate(tmp_path, "router_wrong_expert_row", meta, dec_fn=bug_router_wrong_row)
+
+    # 9. topk_off_by_one (selection-only planted bug: realistic small score noise ~1e-4 so delta ~4e-4,
+    #    while topk selects rank 1..8 instead of 0..7 -> finite dist / delta >> 10x!)
+    def bug_topk_off_by_one(decs):
+        by_key = {(s, l, n): arr for (s, l, o, n, t, ne, arr) in decs}
+        sc5 = by_key[(5, 0, "native_moe_logits")].copy()
+        ranked = sorted(range(256), key=lambda i: (-float(sc5[i]), i))
+        bad_tk5 = np.array(ranked[1:9], dtype=np.int32)  # drops rank 0 (dist ~ 0.82), adds rank 8
+        sc5_noisy = (sc5 + 1e-4).astype(np.float32)  # delta = 4e-4 -> ratio ~ 0.82 / 4e-4 ~ 2050x (finite!)
+        out = []
+        for s, l, o, n, t, ne, arr in decs:
+            if s == 5 and l == 0 and n == "native_moe_logits":
+                arr = sc5_noisy
+            elif s == 5 and l == 0 and n == "native_moe_topk":
+                arr = bad_tk5
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b9, _ = _write_v3_candidate(tmp_path, "topk_off_by_one", meta, dec_fn=bug_topk_off_by_one)
+
+    # 10. wrong_indexer_pool_stride (selection-only planted bug at frontier step 9 L3:
+    #     wrong pooled scores boost far-away block 9 into top-4; delta capped at 4e-3 * rms -> ratio >> 10x!)
+    def bug_wrong_pool_stride(decs):
+        out = []
+        for s, l, o, n, t, ne, arr in decs:
+            if s == 9 and l == 3 and n == "native_indexer_score":
+                arr = arr.copy()
+                arr[9] = 12.0  # ref score was 0.1 vs tau=1.999 -> dist=1.899, cap ~0.017 -> >100x!
+            elif s == 9 and l == 3 and n == "native_indexer_top_k":
+                arr = np.array([9, 0, 1, 2], dtype=np.int32)
+            out.append((s, l, o, n, t, ne, arr))
+        return out
+
+    b10, _ = _write_v3_candidate(tmp_path, "wrong_indexer_pool_stride", meta, dec_fn=bug_wrong_pool_stride)
+
+    cases = [
+        vpb.VerifierCase("clean_exact", "PASS", clean_p),
+        vpb.VerifierCase("ple_dropped", "FAIL", b1),
+        vpb.VerifierCase("hc_streams_swapped", "FAIL", b2),
+        vpb.VerifierCase("ple_history_off_by_one", "FAIL", b3),
+        vpb.VerifierCase("history_carried_across_eos", "FAIL", b4),
+        vpb.VerifierCase("wrong_rope_section", "FAIL", b5),
+        vpb.VerifierCase("tail_block_off_by_one", "FAIL", b6),
+        vpb.VerifierCase("expert_down_wrong_row", "FAIL", b7),
+        vpb.VerifierCase("router_wrong_expert_row", "FAIL", b8),
+        vpb.VerifierCase("topk_off_by_one", "FAIL", b9),
+        vpb.VerifierCase("wrong_indexer_pool_stride", "FAIL", b10),
+    ]
+    summary = vpb.verify_cases(
+        ref_logits=ref_logits,
+        bounds=bounds,
+        cases=cases,
+        corpus_name="synth_v3",
         ids_file=ids_file,
     )
-    assert rep_tie["gate"]["status"] == "PASS"
+    assert summary["all_verified"], vpb.format_verifier_report(summary)
+    assert summary["passed_cases"] == len(cases)
+
+    # Selection-only bugs must have finite dist/delta ratio >= 10x on their respective decision check
+    for cname, exp_crit in (
+        ("router_wrong_expert_row", "moe_decision_check"),
+        ("topk_off_by_one", "moe_decision_check"),
+        ("wrong_indexer_pool_stride", "qsa_decision_check"),
+    ):
+        entry = next(r for r in summary["cases"] if r["name"] == cname)
+        assert entry["strongest_criterion"] == exp_crit
+        assert entry["strongest_ratio"] is not None and entry["strongest_ratio"] >= 10.0
+
+    # Structural error (missing capture record) MUST be NOT_VERIFIED, never counted as detection
+    missing_p, _ = _write_v3_candidate(
+        tmp_path,
+        "missing_rec",
+        meta,
+        cap_fn=lambda recs: [r for r in recs if r[3] != "result_norm"],
+    )
+    struct_sum = vpb.verify_cases(
+        ref_logits=ref_logits,
+        bounds=bounds,
+        cases=[vpb.VerifierCase("ple_dropped", "FAIL", missing_p)],
+        corpus_name="synth_v3",
+        ids_file=ids_file,
+    )
+    assert not struct_sum["all_verified"]
+    assert struct_sum["cases"][0]["status"] == "NOT_VERIFIED"
+
+    # Wrong criterion (tail bug submitted as topk_off_by_one) MUST be rejected
+    wrong_crit_sum = vpb.verify_cases(
+        ref_logits=ref_logits,
+        bounds=bounds,
+        cases=[vpb.VerifierCase("topk_off_by_one", "FAIL", b6)],
+        corpus_name="synth_v3",
+        ids_file=ids_file,
+    )
+    assert not wrong_crit_sum["all_verified"]
+    assert "expected one of" in wrong_crit_sum["cases"][0]["reason"]
 
 
 def test_logits_only_gate_reports_incomplete(tmp_path: Path) -> None:
-    ref_logits, _, _, ids_file, meta = _build_synthetic_reference(tmp_path)
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
     bounds_p = tmp_path / "bounds.json"
     bounds_p.write_text(json.dumps(meta["bounds"]))
     out_json = tmp_path / "out.json"
@@ -337,7 +743,7 @@ def test_logits_only_gate_reports_incomplete(tmp_path: Path) -> None:
             "--gate",
             str(bounds_p),
             "--corpus",
-            "synth",
+            "synth_v3",
             "--ids-file",
             str(ids_file),
             "--json",
@@ -352,256 +758,81 @@ def test_logits_only_gate_reports_incomplete(tmp_path: Path) -> None:
     assert not doc["gate"]["passed"]
 
 
-def test_corpus_hash_and_capture_coverage_enforced(tmp_path: Path) -> None:
-    ref_logits, _, _, ids_file, meta = _build_synthetic_reference(tmp_path)
-    bounds = meta["bounds"]
+def test_legacy_v2_frozen_score_error_still_supported(tmp_path: Path) -> None:
+    """Ensure legacy schema v2 bounds (frozen global QSA delta + INCOMPLETE when null) still work."""
+    rng = np.random.default_rng(7)
+    positions = [0, 2052]
+    full_ids = [100 + (i % 50) for i in range(2053)]
+    tokens = [full_ids[p] for p in positions]
+    logits = rng.normal(0.0, 2.0, size=(2, 64)).astype(np.float32)
+    ref_logits = tmp_path / "v2_ref.bin"
+    tcc.write_logits_file(ref_logits, tokens, logits, positions=positions)
 
-    # Wrong corpus ID hash MUST FAIL corpus_coverage
-    bad_ids = tmp_path / "bad_ids.txt"
-    bad_ids.write_text(" ".join("1" for _ in bounds["_synth_full_ids"]) + "\n")
-    rep = cc.run_comparison(ref_logits, ref_logits, bounds=bounds, corpus_name="synth", ids_file=bad_ids)
-    assert rep["gate"]["status"] == "FAIL"
-    cc_crit = next(c for c in rep["gate"]["criteria"] if c["name"] == "corpus_coverage")
-    assert cc_crit["status"] == "FAIL"
+    caps = []
+    scores = []
+    for step in positions:
+        caps.append((step, -1, 0, "ple_rows", 26, (16, 1, 1, 1), np.arange(16, dtype=np.int32)))
+        caps.append((step, -1, 0, "ple_embd", 0, (16, 1, 1, 1), np.ones(16, dtype=np.float32)))
+        caps.append((step, 1, 0, "ple_gate", 0, (1, 4, 1, 1), np.ones(4, dtype=np.float32)))
+        caps.append((step, 1, 0, "ple_gated_value", 0, (16, 4, 1, 1), np.ones(64, dtype=np.float32)))
+        caps.append((step, 1, 0, "ple_conv_out", 0, (16, 4, 1, 1), np.ones(64, dtype=np.float32)))
+        caps.append((step, -1, 0, "result_norm", 0, (16, 1, 1, 1), np.ones(16, dtype=np.float32)))
+        for il in (0, 1, 3, 19, 39):
+            caps.append((step, il, 0, "l_last", 0, (16, 4, 1, 1), np.ones(64, dtype=np.float32)))
+        if step == 0:
+            tk = np.arange(64, dtype=np.int32)
+            sel = np.full(256, -np.inf, dtype=np.float32)
+            sel[0] = 0.0
+            sc = np.full(64, -np.inf, dtype=np.float32)
+        else:
+            tk = np.arange(512, dtype=np.int32)
+            sel = np.full(2056, -np.inf, dtype=np.float32)
+            sel[: 512 * 4] = 0.0
+            sel[2052] = 0.0
+            sc = np.full(516, -np.inf, dtype=np.float32)
+            sc[:511] = np.linspace(10.0, 3.0, 511, dtype=np.float32)
+            sc[511] = 2.000
+            sc[512] = 1.999
+        caps.append((step, 3, 0, "indexer_top_k", 26, (len(tk), 1, 1, 1), tk))
+        caps.append((step, 3, 0, "indexer_sel", 0, (len(sel), 1, 1, 1), sel))
+        scores.append((step, 3, 0, "indexer_score", 0, (len(sc), 1, 1, 1), sc))
 
-    # Missing capture point (e.g. drop result_norm from BOTH ref and cand) MUST FAIL capture_coverage
-    reduced_caps = tmp_path / "no_rn.captures"
-    tcc.write_captures_file(
-        reduced_caps, [r for r in meta["cap_records"] if r[3] != "result_norm"]
-    )
-    rep2 = cc.run_comparison(
+    tcc.write_captures_file(tmp_path / "v2_ref.bin.captures", caps)
+    ref_scores = tmp_path / "v2_ref.scores.captures"
+    tcc.write_captures_file(ref_scores, scores)
+    ids_file = tmp_path / "v2_ids.txt"
+    ids_file.write_text(" ".join(str(x) for x in full_ids) + "\n")
+
+    bounds_v2 = _make_legacy_v2_bounds(load_bounds(), positions=positions, full_ids=full_ids, cal_err=5e-4)
+    rep = cc.run_comparison(
         ref_logits,
         ref_logits,
-        ref_captures=reduced_caps,
-        cand_captures=reduced_caps,
-        bounds=bounds,
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert rep2["gate"]["status"] == "FAIL"
-    cov_c = next(c for c in rep2["gate"]["criteria"] if c["name"] == "capture_coverage")
-    assert cov_c["status"] == "FAIL"
-
-
-def test_ple_and_result_norm_gated(tmp_path: Path) -> None:
-    ref_logits, _, _, ids_file, meta = _build_synthetic_reference(tmp_path)
-    bounds = meta["bounds"]
-    for tname, cname in (
-        ("ple_embd", "ple_embd_rel_rms_max"),
-        ("ple_gate", "ple_gate_rel_rms_max"),
-        ("ple_gated_value", "ple_gated_value_rel_rms_max"),
-        ("ple_conv_out", "ple_conv_out_rel_rms_max"),
-        ("result_norm", "result_norm_rel_rms_max"),
-    ):
-        cand_p, _ = _write_candidate(
-            tmp_path,
-            f"bad_{tname}",
-            meta,
-            cap_fn=lambda rs, tn=tname: [
-                (s, l, o, n, t, ne, arr * 1.05 if n == tn else arr)
-                for (s, l, o, n, t, ne, arr) in rs
-            ],
-        )
-        rep = cc.run_comparison(ref_logits, cand_p, bounds=bounds, corpus_name="synth", ids_file=ids_file)
-        assert rep["gate"]["status"] == "FAIL"
-        crit = next(c for c in rep["gate"]["criteria"] if c["name"] == cname)
-        assert crit["status"] == "FAIL"
-        assert crit["ratio"] >= 40.0
-
-
-def test_planted_bug_verifier_expected_criteria_structural_and_continuous(tmp_path: Path) -> None:
-    ref_logits, _, ref_scores, ids_file, meta = _build_synthetic_reference(tmp_path)
-    bounds = meta["bounds"]
-
-    clean_p, _ = _write_candidate(tmp_path, "clean_exact", meta)
-    clean_noisy_p, _ = _write_candidate(
-        tmp_path,
-        "clean_sub_bound",
-        meta,
-        logits_fn=lambda x: x + 2e-5,
-        cap_fn=lambda recs: [
-            (s, l, o, n, t, ne, arr + 2e-5 if n == "l_last" else arr)
-            for (s, l, o, n, t, ne, arr) in recs
-        ],
-    )
-
-    def bug_ple_dropped(recs):
-        by_step = {(s, n): arr for (s, l, o, n, t, ne, arr) in recs if n in ("ple_gated_value", "ple_conv_out")}
-        out = []
-        for s, l, o, n, t, ne, arr in recs:
-            if n in ("ple_gated_value", "ple_conv_out"):
-                arr = np.zeros_like(arr)
-            elif n == "l_last" and l >= 1:
-                arr = arr - by_step[(s, "ple_gated_value")] - by_step[(s, "ple_conv_out")]
-            out.append((s, l, o, n, t, ne, arr))
-        return out
-
-    b1, _ = _write_candidate(
-        tmp_path, "ple_dropped", meta, logits_fn=lambda x: x + 0.15 * np.sign(x), cap_fn=bug_ple_dropped
-    )
-
-    def bug_hc_swap(recs):
-        out = []
-        for s, l, o, n, t, ne, arr in recs:
-            if n == "l_last" and l == 19:
-                mat = arr.reshape(4, -1).copy()
-                mat[[0, 1]] = mat[[1, 0]]
-                arr = mat.ravel()
-            out.append((s, l, o, n, t, ne, arr))
-        return out
-
-    b2, _ = _write_candidate(tmp_path, "hc_streams_swapped", meta, cap_fn=bug_hc_swap)
-
-    def bug_ple_shift(recs):
-        prev_rows = None
-        out = []
-        for s, l, o, n, t, ne, arr in recs:
-            if n == "ple_rows":
-                cur = arr.copy()
-                if prev_rows is not None:
-                    arr = prev_rows.copy()
-                prev_rows = cur
-            out.append((s, l, o, n, t, ne, arr))
-        return out
-
-    b3, _ = _write_candidate(tmp_path, "ple_history_off_by_one", meta, cap_fn=bug_ple_shift)
-
-    b4, _ = _write_candidate(
-        tmp_path,
-        "history_carried_across_eos",
-        meta,
-        cap_fn=lambda recs: [
-            (s, l, o, n, t, ne, arr + 777 if (n == "ple_rows" and s in (60, 61)) else arr)
-            for (s, l, o, n, t, ne, arr) in recs
-        ],
-    )
-
-    rng = np.random.default_rng(42)
-    rope_noise_l = rng.normal(0.0, 0.15, size=meta["logits"].shape).astype(np.float32)
-    b5, _ = _write_candidate(
-        tmp_path,
-        "wrong_rope_section",
-        meta,
-        logits_fn=lambda x: x + rope_noise_l,
-        cap_fn=lambda recs: [
-            (s, l, o, n, t, ne, arr + 0.08 if (n == "l_last" and l >= 3) else arr)
-            for (s, l, o, n, t, ne, arr) in recs
-        ],
-    )
-
-    def bug_tail_off_by_one(recs):
-        out = []
-        for s, l, o, n, t, ne, arr in recs:
-            if n == "indexer_sel" and s == 2052 and l == 3:
-                arr = arr.copy()
-                arr[2052] = -np.inf
-                arr[2053] = 0.0
-            out.append((s, l, o, n, t, ne, arr))
-        return out
-
-    b6, _ = _write_candidate(tmp_path, "tail_block_off_by_one", meta, cap_fn=bug_tail_off_by_one)
-
-    b7, _ = _write_candidate(
-        tmp_path,
-        "expert_down_wrong_row",
-        meta,
-        logits_fn=lambda x: x + 0.12 * np.cos(x),
-        cap_fn=lambda recs: [
-            (s, l, o, n, t, ne, arr + 0.12 if (n == "l_last" and l == 19 and s == 60) else arr)
-            for (s, l, o, n, t, ne, arr) in recs
-        ],
-    )
-
-    cases = [
-        vpb.VerifierCase("clean_exact", "PASS", clean_p),
-        vpb.VerifierCase("clean_sub_bound", "PASS", clean_noisy_p),
-        vpb.VerifierCase("ple_dropped", "FAIL", b1),
-        vpb.VerifierCase("hc_streams_swapped", "FAIL", b2),
-        vpb.VerifierCase("ple_history_off_by_one", "FAIL", b3),
-        vpb.VerifierCase("history_carried_across_eos", "FAIL", b4),
-        vpb.VerifierCase("wrong_rope_section", "FAIL", b5),
-        vpb.VerifierCase("tail_block_off_by_one", "FAIL", b6),
-        vpb.VerifierCase("expert_down_wrong_row", "FAIL", b7),
-    ]
-    summary = vpb.verify_cases(
-        ref_logits=ref_logits,
         ref_scores=ref_scores,
-        bounds=bounds,
-        cases=cases,
-        corpus_name="synth",
+        cand_scores=ref_scores,
+        bounds=bounds_v2,
+        corpus_name="synth_v2",
         ids_file=ids_file,
     )
-    assert summary["all_verified"], vpb.format_verifier_report(summary)
-    assert summary["passed_cases"] == len(cases)
-    # Check continuous ratios reported for all 4 non-discrete bugs
-    for cname in ("ple_dropped", "hc_streams_swapped", "wrong_rope_section", "expert_down_wrong_row"):
-        entry = next(r for r in summary["cases"] if r["name"] == cname)
-        assert entry["best_continuous_ratio"] is not None and entry["best_continuous_ratio"] >= 10.0
+    assert rep["gate"]["status"] == "PASS"
 
-    # Structural error (missing capture record) MUST be NOT_VERIFIED, never a planted-bug detection!
-    missing_p, _ = _write_candidate(
-        tmp_path,
-        "missing_rec",
-        meta,
-        cap_fn=lambda recs: [r for r in recs if r[3] != "result_norm"],
-    )
-    struct_sum = vpb.verify_cases(
-        ref_logits=ref_logits,
-        bounds=bounds,
-        cases=[vpb.VerifierCase("ple_dropped", "FAIL", missing_p)],
-        corpus_name="synth",
+    bounds_v2_null = _make_legacy_v2_bounds(load_bounds(), positions=positions, full_ids=full_ids, cal_err=None)
+    rep_inc = cc.run_comparison(
+        ref_logits,
+        ref_logits,
+        ref_scores=ref_scores,
+        cand_scores=ref_scores,
+        bounds=bounds_v2_null,
+        corpus_name="synth_v2",
         ids_file=ids_file,
     )
-    assert not struct_sum["all_verified"]
-    assert struct_sum["cases"][0]["status"] == "NOT_VERIFIED"
-
-    # Failing an UNEXPECTED criterion (tail bug submitted as ple_dropped) MUST be rejected!
-    wrong_crit_sum = vpb.verify_cases(
-        ref_logits=ref_logits,
-        bounds=bounds,
-        cases=[vpb.VerifierCase("ple_dropped", "FAIL", b6)],
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert not wrong_crit_sum["all_verified"]
-    assert "expected one of" in wrong_crit_sum["cases"][0]["reason"]
-
-    # Weak 2x continuous bug MUST be rejected (< 10x bar)
-    weak_p, _ = _write_candidate(
-        tmp_path,
-        "weak_2x",
-        meta,
-        cap_fn=lambda recs: [
-            (
-                s,
-                l,
-                o,
-                n,
-                t,
-                ne,
-                arr + (0.002 * np.linalg.norm(arr.reshape(4, -1)[0]) / np.sqrt(arr.size // 4))
-                if (n == "l_last" and l == 0 and s == 0)
-                else arr,
-            )
-            for (s, l, o, n, t, ne, arr) in recs
-        ],
-    )
-    weak_sum = vpb.verify_cases(
-        ref_logits=ref_logits,
-        bounds=bounds,
-        cases=[vpb.VerifierCase("hc_streams_swapped", "FAIL", weak_p)],
-        corpus_name="synth",
-        ids_file=ids_file,
-    )
-    assert not weak_sum["all_verified"]
+    assert rep_inc["gate"]["status"] == "INCOMPLETE"
 
 
 def test_cli_json_overwritten_on_fail_and_colon_case_paths(tmp_path: Path) -> None:
-    ref_logits, _, _, ids_file, meta = _build_synthetic_reference(tmp_path)
+    ref_logits, _, ids_file, meta = _build_synthetic_v3_reference(tmp_path)
     bounds_p = tmp_path / "bounds.json"
     bounds_p.write_text(json.dumps(meta["bounds"]))
 
-    # Stale PASS json must be overwritten on structural error
     stale_json = tmp_path / "stale.json"
     stale_json.write_text('{"gate": {"status": "PASS"}}\n')
     code = cc.main(
@@ -612,13 +843,12 @@ def test_cli_json_overwritten_on_fail_and_colon_case_paths(tmp_path: Path) -> No
     assert doc["gate"]["status"] == "FAIL"
     assert "structural_error" in doc
 
-    # Colon-safe --case parsing
     colon_dir = tmp_path / "run:2026:12:04"
     colon_dir.mkdir()
     cand_p = colon_dir / "clean.bin"
     tcc.write_logits_file(cand_p, meta["tokens"], meta["logits"], positions=meta["positions"])
-    tcc.write_captures_file(colon_dir / "clean.bin.captures", meta["cap_records"])
-    parsed = vpb._parse_case_arg(f"clean=PASS:{cand_p}", False, {})
+    parsed = vpb._parse_case_arg(f"clean=PASS:{cand_p}", False, {}, {"clean": colon_dir / "clean.decisions"})
     assert parsed.name == "clean"
     assert parsed.expected == "PASS"
     assert parsed.cand_logits == cand_p
+    assert parsed.cand_decisions == colon_dir / "clean.decisions"

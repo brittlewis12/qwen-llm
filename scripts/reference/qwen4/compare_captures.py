@@ -18,21 +18,27 @@ GLMCAP01 (named graph tensor captures) formats:
   absolute logit errors, relative RMS, top-1 agreement, reference margin at
   every disagreement, and reference-logit regret.
 - Gate mode (--gate BOUNDS):
-  - Enforces corpus ID hash and exact filtered_steps x capture_points coverage.
+  - Enforces corpus ID hash, frozen n_ctx (from reference manifest; candidate
+    n_ctx recorded alongside), exact filtered_steps x capture_points coverage,
+    and (in schema v3 injected mode) all-step decision capture coverage.
   - Evaluates all serial bounds (KL max/mean, logit rel RMS, top-1 margin rule,
     per-HC-stream l_last rel RMS, ple_embd, ple_gate, ple_gated_value,
-    ple_conv_out, result_norm, exact ple_rows, QSA selection + qsa_score_err
-    against the frozen calibrated_score_error in BOUNDS).
-  - Never lets a candidate calibrate its own QSA delta; returns INCOMPLETE
-    (exit 3) when --logits-only is used or when calibrated_score_error is null
-    and required. Exits 0 only on full PASS, 1 on FAIL, 2 on structural error.
+    ple_conv_out, result_norm, exact ple_rows, post-injection QSA exactness).
+  - In schema v3 injected mode: gates pre-override MoE router logits and QSA
+    indexer scores at 1e-3 rel RMS worst across every (step, layer), and checks
+    native's pre-override MoE and QSA selections against reference under the
+    local near-tie rule: boundary tau = midpoint(k-th, (k+1)-th ref score),
+    delta = min(4 * max_abs_err, 4e-3 * rms(ref_scores)), ties break by lower ID.
+  - In legacy schema v2 mode: evaluates frozen global calibrated_score_error.
+  - Returns INCOMPLETE (exit 3) when --logits-only is used (or v2 null delta).
+    Exits 0 only on full PASS, 1 on FAIL, 2 on structural error.
 
 Usage:
   uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
   uv run scripts/reference/qwen4/compare_captures.py --logits-only REF.bin CAND.bin
   uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \\
       --gate scripts/reference/qwen4/p1-bounds.json --corpus v3_frontier \\
-      --ref-scores REF_SCORES.captures --cand-scores CAND_SCORES.captures --json out.json
+      --cand-decisions CAND.bin.decisions.captures --json out.json
 """
 
 from __future__ import annotations
@@ -55,7 +61,10 @@ DTYPES: dict[int, np.dtype] = {
     26: np.dtype("<i4"),  # GGML_TYPE_I32
 }
 DTYPE_NAMES: dict[int, str] = {0: "F32", 1: "F16", 26: "I32"}
-QSA_CANONICAL_NAMES = frozenset({"indexer_top_k", "indexer_sel", "indexer_score"})
+QSA_CANONICAL_NAMES = frozenset({"indexer_top_k", "indexer_sel", "indexer_score", "native_indexer_top_k", "native_indexer_score"})
+REF_DECISION_NAMES = frozenset({"ffn_moe_logits", "ffn_moe_topk", "ffn_moe_weights", "indexer_score", "indexer_top_k"})
+REF_DECISION_ONLY_NAMES = frozenset({"ffn_moe_logits", "ffn_moe_topk", "ffn_moe_weights", "indexer_score"})
+CAND_DECISION_NAMES = frozenset({"native_moe_logits", "native_moe_topk", "native_indexer_score", "native_indexer_top_k"})
 
 # Streaming quantile thresholds for all-entry abs logit errors
 EXACT_ENTRY_LIMIT = 25_000_000  # <= 100 MiB exact buffer
@@ -452,20 +461,20 @@ def _canonical_topk(
     k_blocks: int = 512,
     strict_raise: bool = True,
 ) -> tuple[set[int], str | None]:
-    """Validate and canonicalize indexer_top_k to the visible pool set [0, visible_pools)."""
+    """Validate and canonicalize indexer_top_k / native_indexer_top_k to visible pools [0, visible_pools)."""
     if rec.ggml_type != 26:
-        raise ComparisonError(f"{role} {_format_key(rec.key)}: expected I32 for indexer_top_k")
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: expected I32 for {rec.name}")
     if rec.ne[1:] != (1, 1, 1):
-        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_top_k must be 1-D, got {rec.ne}")
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: {rec.name} must be 1-D, got {rec.ne}")
     vals = [int(x) for x in rec.data.tolist()]
     if any(v < 0 for v in vals):
-        msg = f"{role} {_format_key(rec.key)}: negative index in indexer_top_k"
+        msg = f"{role} {_format_key(rec.key)}: negative index in {rec.name}"
         if strict_raise:
             raise ComparisonError(msg)
         return set(), msg
     if len(set(vals)) != len(vals):
         msg = (
-            f"{role} {_format_key(rec.key)}: duplicate indices in indexer_top_k "
+            f"{role} {_format_key(rec.key)}: duplicate indices in {rec.name} "
             f"(unique={len(set(vals))} != size={len(vals)})"
         )
         if strict_raise:
@@ -535,24 +544,24 @@ def _canonical_score(
     role: str,
     compress_ratio: int = 4,
 ) -> np.ndarray:
-    """Validate and canonicalize indexer_score to finite F64 vector of length visible_pools.
+    """Validate and canonicalize indexer_score / native_indexer_score to finite F64 vector of length visible_pools.
 
     Scores may be finite or -inf only; NaN or +inf ALWAYS raise ComparisonError.
     Visible entries [0, visible_pools) must be finite; padded entries [visible_pools:] must be -inf.
     """
     if rec.ggml_type not in (0, 1):
-        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_score must be F32 or F16")
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: {rec.name} must be F32 or F16")
     if rec.ne[1:] != (1, 1, 1):
-        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_score must be 1-D, got {rec.ne}")
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: {rec.name} must be 1-D, got {rec.ne}")
     arr = rec.data.astype(np.float64)
     if np.any(np.isnan(arr)) or np.any(np.isposinf(arr)):
         raise ComparisonError(
-            f"{role} {_format_key(rec.key)}: indexer_score contains NaN or +inf (only finite or -inf allowed)"
+            f"{role} {_format_key(rec.key)}: {rec.name} contains NaN or +inf (only finite or -inf allowed)"
         )
     n_vis = _visible_pools(rec.step, compress_ratio)
     if arr.size < n_vis:
         raise ComparisonError(
-            f"{role} {_format_key(rec.key)}: indexer_score length {arr.size} < visible_pools {n_vis}"
+            f"{role} {_format_key(rec.key)}: {rec.name} length {arr.size} < visible_pools {n_vis}"
         )
     vis = arr[:n_vis]
     if n_vis > 0 and not np.all(np.isfinite(vis)):
@@ -564,6 +573,55 @@ def _canonical_score(
             f"{role} {_format_key(rec.key)}: padded pool(s) >= {n_vis} have finite score (expected -inf)"
         )
     return vis
+
+
+def _canonical_moe_topk(
+    rec: CaptureRecord,
+    *,
+    role: str,
+    k: int = 8,
+    n_experts: int = 256,
+    strict_raise: bool = True,
+) -> tuple[set[int], str | None]:
+    """Validate ffn_moe_topk / native_moe_topk -> unique set of k expert IDs in [0, n_experts)."""
+    if rec.ggml_type != 26:
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: expected I32 for {rec.name}")
+    if rec.ne != (k, 1, 1, 1):
+        raise ComparisonError(
+            f"{role} {_format_key(rec.key)}: {rec.name} expected shape ({k}, 1, 1, 1), got {rec.ne}"
+        )
+    vals = [int(x) for x in rec.data.tolist()]
+    if len(set(vals)) != k:
+        msg = f"{role} {_format_key(rec.key)}: duplicate expert IDs in {rec.name}: {vals}"
+        if strict_raise:
+            raise ComparisonError(msg)
+        return set(), msg
+    bad = [v for v in vals if v < 0 or v >= n_experts]
+    if bad:
+        msg = f"{role} {_format_key(rec.key)}: out-of-range expert IDs {bad} in {rec.name} (expected 0..{n_experts - 1})"
+        if strict_raise:
+            raise ComparisonError(msg)
+        return set(), msg
+    return set(vals), None
+
+
+def _canonical_moe_scores(
+    rec: CaptureRecord,
+    *,
+    role: str,
+    n_experts: int = 256,
+) -> np.ndarray:
+    """Validate ffn_moe_logits / native_moe_logits -> finite F64 vector of length n_experts."""
+    if rec.ggml_type not in (0, 1):
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: {rec.name} must be F32 or F16")
+    if rec.ne != (n_experts, 1, 1, 1):
+        raise ComparisonError(
+            f"{role} {_format_key(rec.key)}: {rec.name} expected shape ({n_experts}, 1, 1, 1), got {rec.ne}"
+        )
+    arr = rec.data.astype(np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: non-finite values in {rec.name}")
+    return arr
 
 
 def _annotate_topk_scores(
@@ -944,6 +1002,43 @@ def expected_capture_points(bounds: dict[str, Any]) -> set[tuple[str, int]]:
     return pts
 
 
+def expected_decision_points(
+    bounds: dict[str, Any],
+) -> tuple[set[tuple[str, int]], set[tuple[str, int]], set[tuple[str, int]]]:
+    """Return (ref_required, ref_optional, cand_required) decision (name, layer) sets."""
+    dcp = bounds.get("decision_capture_points")
+    if not dcp:
+        return set(), set(), set()
+    moe_layers = [int(il) for il in dcp.get("moe_layers", [])]
+    qsa_layers = [int(il) for il in dcp.get("qsa_layers", [])]
+    ref_req: set[tuple[str, int]] = set()
+    ref_opt: set[tuple[str, int]] = set()
+    cand_req: set[tuple[str, int]] = set()
+    for name in dcp.get("ref_moe_records", []):
+        target = ref_opt if name == "ffn_moe_weights" else ref_req
+        for il in moe_layers:
+            target.add((str(name), il))
+    for name in dcp.get("ref_qsa_records", []):
+        for il in qsa_layers:
+            ref_req.add((str(name), il))
+    for name in dcp.get("cand_moe_records", []):
+        for il in moe_layers:
+            cand_req.add((str(name), il))
+    for name in dcp.get("cand_qsa_records", []):
+        for il in qsa_layers:
+            cand_req.add((str(name), il))
+    return ref_req, ref_opt, cand_req
+
+
+def _load_manifest(logits_path: Path, manifest_override: Path | None) -> tuple[dict[str, Any] | None, Path | None]:
+    mpath = manifest_override or Path(f"{logits_path}.manifest.json")
+    if not mpath.is_file():
+        if manifest_override is not None:
+            raise ComparisonError(f"missing manifest file: {manifest_override}")
+        return None, None
+    return json.loads(mpath.read_text(encoding="utf-8")), mpath
+
+
 def _make_criterion(
     name: str,
     status: str,  # "PASS", "FAIL", or "INCOMPLETE"
@@ -1002,21 +1097,47 @@ def _load_full_corpus_ids(
     return None, "unavailable"
 
 
+def _extract_manifest_n_ctx(doc: dict[str, Any] | None) -> int | None:
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("n_ctx") is not None:
+        return int(doc["n_ctx"])
+    ctx = doc.get("context")
+    if isinstance(ctx, dict) and ctx.get("n_ctx") is not None:
+        return int(ctx["n_ctx"])
+    return None
+
+
 def _evaluate_corpus_and_coverage(
     *,
     ref_logits: Path,
+    cand_logits: Path,
     lg: dict[str, Any],
     ref_records: dict[tuple[int, int, int, str], CaptureRecord] | None,
+    ref_decision_records: dict[tuple[int, int, int, str], CaptureRecord] | None,
+    cand_decision_records: dict[tuple[int, int, int, str], CaptureRecord] | None,
     bounds: dict[str, Any],
     corpus_name: str | None,
     ids_file: Path | None,
     ref_manifest: Path | None,
+    cand_manifest: Path | None,
     logits_only: bool,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     criteria: list[dict[str, Any]] = []
     corpora = bounds.get("corpora") or {}
 
-    # 1. Corpus ID hash and step-set verification
+    ref_manifest_doc, _ = _load_manifest(ref_logits, ref_manifest)
+    cand_manifest_doc, _ = _load_manifest(cand_logits, cand_manifest)
+    ref_n_ctx = _extract_manifest_n_ctx(ref_manifest_doc)
+    cand_n_ctx = _extract_manifest_n_ctx(cand_manifest_doc)
+    context_info: dict[str, Any] = {
+        "corpus": corpus_name,
+        "ref_n_ctx": ref_n_ctx,
+        "cand_n_ctx": cand_n_ctx,
+        "expected_n_ctx": None,
+    }
+
+    # 1. Corpus ID hash, frozen n_ctx, and step-set verification
     selected_corpus = corpus_name
     corp_entry: dict[str, Any] | None = None
     if selected_corpus is not None:
@@ -1032,7 +1153,7 @@ def _evaluate_corpus_and_coverage(
                     exact_violation=True,
                 )
             )
-            return criteria
+            return criteria, context_info
         corp_entry = corpora[selected_corpus]
 
     full_ids, id_source = _load_full_corpus_ids(
@@ -1063,12 +1184,17 @@ def _evaluate_corpus_and_coverage(
                     exact_violation=True,
                 )
             )
-            return criteria
+            return criteria, context_info
 
+    context_info["corpus"] = selected_corpus
     expected_steps: list[int] | None = None
+    expected_token_count: int | None = None
     if corp_entry is not None:
         exp_count = int(corp_entry["token_count"])
+        expected_token_count = exp_count
         exp_hash = str(corp_entry["ids_sha256"])
+        exp_n_ctx = int(corp_entry["n_ctx"]) if corp_entry.get("n_ctx") is not None else None
+        context_info["expected_n_ctx"] = exp_n_ctx
         if full_ids is None:
             criteria.append(
                 _make_criterion(
@@ -1081,7 +1207,7 @@ def _evaluate_corpus_and_coverage(
                     exact_violation=True,
                 )
             )
-            return criteria
+            return criteria, context_info
         actual_hash = hashlib.sha256(" ".join(str(x) for x in full_ids).encode("utf-8")).hexdigest()
         if len(full_ids) != exp_count or actual_hash != exp_hash:
             criteria.append(
@@ -1098,7 +1224,34 @@ def _evaluate_corpus_and_coverage(
                     exact_violation=True,
                 )
             )
-            return criteria
+            return criteria, context_info
+        if exp_n_ctx is not None:
+            if ref_n_ctx is None:
+                criteria.append(
+                    _make_criterion(
+                        "corpus_coverage",
+                        "FAIL",
+                        1,
+                        0,
+                        {"record": f"corpus:{selected_corpus}"},
+                        detail=f"cannot verify reference n_ctx (expected {exp_n_ctx}); provide --ref-manifest or .manifest.json",
+                        exact_violation=True,
+                    )
+                )
+                return criteria, context_info
+            if ref_n_ctx != exp_n_ctx:
+                criteria.append(
+                    _make_criterion(
+                        "corpus_coverage",
+                        "FAIL",
+                        abs(ref_n_ctx - exp_n_ctx),
+                        0,
+                        {"record": f"corpus:{selected_corpus}"},
+                        detail=f"reference n_ctx={ref_n_ctx} != frozen n_ctx={exp_n_ctx}",
+                        exact_violation=True,
+                    )
+                )
+                return criteria, context_info
         # Verify recorded logit tokens match the verified corpus IDs at every recorded position
         for pos, tok in zip(lg["positions"], lg["tokens"]):
             if pos >= len(full_ids) or full_ids[pos] != tok:
@@ -1113,7 +1266,7 @@ def _evaluate_corpus_and_coverage(
                         exact_violation=True,
                     )
                 )
-                return criteria
+                return criteria, context_info
         if corp_entry.get("filtered_steps"):
             expected_steps = _parse_step_spec(str(corp_entry["filtered_steps"]), exp_count)
         else:
@@ -1135,7 +1288,13 @@ def _evaluate_corpus_and_coverage(
                     exact_violation=True,
                 )
             )
-            return criteria
+            return criteria, context_info
+        ctx_bits = []
+        if ref_n_ctx is not None:
+            ctx_bits.append(f"ref_n_ctx={ref_n_ctx}")
+        if cand_n_ctx is not None:
+            ctx_bits.append(f"cand_n_ctx={cand_n_ctx}")
+        ctx_str = (", " + ", ".join(ctx_bits)) if ctx_bits else ""
         criteria.append(
             _make_criterion(
                 "corpus_coverage",
@@ -1143,7 +1302,10 @@ def _evaluate_corpus_and_coverage(
                 0,
                 0,
                 {"record": f"corpus:{selected_corpus}"},
-                detail=f"verified {selected_corpus} ({exp_count} ids, sha256={exp_hash[:12]}, {len(expected_steps)} steps via {id_source})",
+                detail=(
+                    f"verified {selected_corpus} ({exp_count} ids, sha256={exp_hash[:12]}, "
+                    f"{len(expected_steps)} steps via {id_source}{ctx_str})"
+                ),
             )
         )
 
@@ -1185,7 +1347,67 @@ def _evaluate_corpus_and_coverage(
                     )
                 )
 
-    return criteria
+        # 3. Exact all-step decision_capture_points coverage (schema v3 injected mode)
+        ref_dec_req, ref_dec_opt, cand_dec_req = expected_decision_points(bounds)
+        if ref_dec_req or cand_dec_req:
+            if expected_token_count is not None:
+                all_steps = list(range(expected_token_count))
+            elif ref_decision_records:
+                all_steps = sorted({k[0] for k in ref_decision_records.keys()})
+            else:
+                all_steps = list(lg["positions"])
+
+            ref_dec_keys = {(k[0], k[1], k[3]) for k in (ref_decision_records or {}).keys()}
+            cand_dec_keys = {(k[0], k[1], k[3]) for k in (cand_decision_records or {}).keys()}
+
+            exp_ref_req = {(s, layer, name) for s in all_steps for (name, layer) in ref_dec_req}
+            exp_ref_allowed = exp_ref_req | {
+                (s, layer, name) for s in all_steps for (name, layer) in ref_dec_opt
+            }
+            exp_cand_req = {(s, layer, name) for s in all_steps for (name, layer) in cand_dec_req}
+
+            ref_miss = sorted(exp_ref_req - ref_dec_keys)
+            ref_extra = sorted(ref_dec_keys - exp_ref_allowed)
+            cand_miss = sorted(exp_cand_req - cand_dec_keys)
+            cand_extra = sorted(cand_dec_keys - exp_cand_req)
+            total_err = len(ref_miss) + len(ref_extra) + len(cand_miss) + len(cand_extra)
+            if total_err > 0:
+                parts = []
+                if ref_miss:
+                    parts.append(f"ref_missing={len(ref_miss)} {ref_miss[:4]}")
+                if ref_extra:
+                    parts.append(f"ref_extra={len(ref_extra)} {ref_extra[:4]}")
+                if cand_miss:
+                    parts.append(f"cand_missing={len(cand_miss)} {cand_miss[:4]}")
+                if cand_extra:
+                    parts.append(f"cand_extra={len(cand_extra)} {cand_extra[:4]}")
+                criteria.append(
+                    _make_criterion(
+                        "decision_coverage",
+                        "FAIL",
+                        total_err,
+                        0,
+                        {"record": "decision_capture_points"},
+                        detail="; ".join(parts),
+                        exact_violation=True,
+                    )
+                )
+            else:
+                criteria.append(
+                    _make_criterion(
+                        "decision_coverage",
+                        "PASS",
+                        0,
+                        0,
+                        {"record": "decision_capture_points"},
+                        detail=(
+                            f"exact {len(all_steps)} steps x ({len(ref_dec_req)} ref / "
+                            f"{len(cand_dec_req)} cand) decision records"
+                        ),
+                    )
+                )
+
+    return criteria, context_info
 
 
 def _evaluate_qsa_gate(
@@ -1567,6 +1789,646 @@ def _evaluate_qsa_gate(
     return criteria
 
 
+def _evaluate_qsa_injected_gate(
+    ref_records: dict[tuple[int, int, int, str], CaptureRecord],
+    cand_records: dict[tuple[int, int, int, str], CaptureRecord],
+    *,
+    k_blocks: int = 512,
+    compress_ratio: int = 4,
+) -> list[dict[str, Any]]:
+    """Verify post-injection indexer_top_k and indexer_sel at filtered steps match reference exactly."""
+    topk_keys = sorted(k for k in ref_records if k[3] == "indexer_top_k")
+    sel_keys = sorted(k for k in ref_records if k[3] == "indexer_sel")
+    if not topk_keys or not sel_keys:
+        return [
+            _make_criterion(
+                "qsa_selection",
+                "FAIL",
+                1,
+                0,
+                {"record": "indexer_top_k/indexer_sel"},
+                detail="missing required post-injection QSA selection records",
+                exact_violation=True,
+            )
+        ]
+
+    topk_by_pos: dict[tuple[int, int, int], tuple[set[int], set[int]]] = {}
+    topk_mismatches: list[dict[str, Any]] = []
+    for key in topk_keys:
+        step, layer, occ, _ = key
+        r_vis, _ = _canonical_topk(
+            ref_records[key],
+            role="reference",
+            compress_ratio=compress_ratio,
+            k_blocks=k_blocks,
+            strict_raise=True,
+        )
+        c_vis, cand_err = _canonical_topk(
+            cand_records[key],
+            role="candidate",
+            compress_ratio=compress_ratio,
+            k_blocks=k_blocks,
+            strict_raise=False,
+        )
+        if cand_err is not None:
+            return [
+                _make_criterion(
+                    "qsa_selection",
+                    "FAIL",
+                    1,
+                    0,
+                    {"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
+                    detail=cand_err,
+                    exact_violation=True,
+                )
+            ]
+        topk_by_pos[(step, layer, occ)] = (r_vis, c_vis)
+        if r_vis != c_vis:
+            missing = sorted(r_vis - c_vis)
+            extra = sorted(c_vis - r_vis)
+            topk_mismatches.append(
+                {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_top_k-{layer}",
+                    "missing_count": len(missing),
+                    "extra_count": len(extra),
+                    "missing_sample": missing[:8],
+                    "extra_sample": extra[:8],
+                }
+            )
+
+    if topk_mismatches:
+        worst = max(topk_mismatches, key=lambda x: x["missing_count"] + x["extra_count"])
+        return [
+            _make_criterion(
+                "qsa_selection",
+                "FAIL",
+                len(topk_mismatches),
+                0,
+                worst,
+                detail=(
+                    f"post-injection indexer_top_k disagrees with reference on {len(topk_mismatches)} record(s); "
+                    f"worst step={worst['step']} layer={worst['layer']}"
+                ),
+                exact_violation=True,
+            )
+        ]
+
+    tail_failures: list[dict[str, Any]] = []
+    for key in sel_keys:
+        step, layer, occ, _ = key
+        r_sel, _ = _canonical_sel(ref_records[key], role="reference", strict_raise=True)
+        c_sel, cand_sel_err = _canonical_sel(cand_records[key], role="candidate", strict_raise=False)
+        if cand_sel_err is not None:
+            tail_failures.append(
+                {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_sel-{layer}",
+                    "unexpected_count": 1,
+                    "detail": cand_sel_err,
+                }
+            )
+            continue
+        n_vis = _visible_pools(step, compress_ratio)
+        tail_cells = set(range(n_vis * compress_ratio, step + 1))
+        if (step, layer, occ) in topk_by_pos:
+            r_vis_b, c_vis_b = topk_by_pos[(step, layer, occ)]
+            exp_r_cells = {compress_ratio * b + r for b in r_vis_b for r in range(compress_ratio)} | tail_cells
+            exp_c_cells = {compress_ratio * b + r for b in c_vis_b for r in range(compress_ratio)} | tail_cells
+            if r_sel != exp_r_cells:
+                raise ComparisonError(
+                    f"reference indexer_sel-{layer} at step={step} inconsistent with indexer_top_k + tail"
+                )
+            if c_sel != exp_c_cells:
+                diff = sorted(c_sel ^ exp_c_cells)
+                tail_failures.append(
+                    {
+                        "step": step,
+                        "layer": layer,
+                        "record": f"indexer_sel-{layer}",
+                        "unexpected_cells": diff[:8],
+                        "unexpected_count": len(diff),
+                    }
+                )
+        elif r_sel != c_sel:
+            diff = sorted(r_sel ^ c_sel)
+            tail_failures.append(
+                {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_sel-{layer}",
+                    "unexpected_cells": diff[:8],
+                    "unexpected_count": len(diff),
+                }
+            )
+
+    if tail_failures:
+        worst = max(tail_failures, key=lambda x: x["unexpected_count"])
+        detail = worst.get("detail") or (
+            f"indexer_sel tail/mask mismatch ({len(tail_failures)} record(s); "
+            f"worst step={worst['step']} layer={worst['layer']} cells={worst.get('unexpected_cells')})"
+        )
+        return [
+            _make_criterion(
+                "qsa_selection",
+                "FAIL",
+                len(tail_failures),
+                0,
+                worst,
+                detail=detail,
+                exact_violation=True,
+            )
+        ]
+
+    return [
+        _make_criterion(
+            "qsa_selection",
+            "PASS",
+            0.0,
+            0.0,
+            {"record": "indexer_top_k/indexer_sel"},
+            detail=f"exact post-injection match on all {len(topk_keys)} indexer_top_k and {len(sel_keys)} indexer_sel records",
+        )
+    ]
+
+
+def evaluate_local_decision_pair(
+    ref_scores: np.ndarray,
+    cand_scores: np.ndarray,
+    ref_set: set[int],
+    cand_set: set[int],
+    *,
+    k: int,
+    delta_multiplier: float = 4.0,
+    delta_cap_rms_multiplier: float = 4e-3,
+) -> dict[str, Any]:
+    """Evaluate a single (step, layer) decision pair under the schema v3 local near-tie rule.
+
+    Boundary tau = 0.5 * (s_k + s_{k+1}) over reference scores.
+    delta = min(delta_multiplier * max_abs(cand - ref), delta_cap_rms_multiplier * rms(ref)).
+    Ties break by lower id.
+    """
+    r_sc = np.asarray(ref_scores, dtype=np.float64)
+    c_sc = np.asarray(cand_scores, dtype=np.float64)
+    n = int(r_sc.size)
+    diff = c_sc - r_sc
+    max_abs = float(np.max(np.abs(diff))) if n > 0 else 0.0
+    diff_norm = float(np.linalg.norm(diff)) if n > 0 else 0.0
+    ref_norm = float(np.linalg.norm(r_sc)) if n > 0 else 0.0
+    if ref_norm == 0.0:
+        rel_rms = 0.0 if diff_norm == 0.0 else float("inf")
+    else:
+        rel_rms = diff_norm / ref_norm
+    rms_ref = (ref_norm / math.sqrt(n)) if n > 0 else 0.0
+
+    result: dict[str, Any] = {
+        "n": n,
+        "k": k,
+        "max_abs": max_abs,
+        "rel_rms": rel_rms,
+        "rms_ref": rms_ref,
+        "flipped": False,
+        "allowed": True,
+        "missing": [],
+        "extra": [],
+        "tau": None,
+        "margin": None,
+        "delta": None,
+        "delta_raw": None,
+        "delta_cap": None,
+        "delta_capped": False,
+        "worst_member": None,
+    }
+
+    if ref_set == cand_set:
+        return result
+
+    result["flipped"] = True
+    missing = sorted(ref_set - cand_set)
+    extra = sorted(cand_set - ref_set)
+    result["missing"] = missing
+    result["extra"] = extra
+
+    if n <= k:
+        result["allowed"] = False
+        result["worst_member"] = {
+            "id": missing[0] if missing else (extra[0] if extra else -1),
+            "role": "dropped" if missing else "added",
+            "ref_score": float("nan"),
+            "tau": float("nan"),
+            "dist_to_tau": float("inf"),
+            "delta": 0.0,
+            "ratio": float("inf"),
+            "exact_violation": True,
+            "tie_break_violation": False,
+        }
+        return result
+
+    part = np.partition(r_sc, [n - k - 1, n - k])
+    s_k = float(part[n - k])
+    s_k1 = float(part[n - k - 1])
+    tau = 0.5 * (s_k + s_k1)
+    margin = s_k - s_k1
+    delta_raw = delta_multiplier * max_abs
+    delta_cap = delta_cap_rms_multiplier * rms_ref
+    delta = min(delta_raw, delta_cap)
+
+    canon_set: set[int] | None = None
+    if delta == 0.0:
+        canon_set = set(sorted(range(n), key=lambda i: (-float(r_sc[i]), i))[:k])
+
+    worst_member: dict[str, Any] | None = None
+    worst_viol: dict[str, Any] | None = None
+    all_ok = True
+
+    for role, ids in (("dropped", missing), ("added", extra)):
+        for b in ids:
+            sc_b = float(r_sc[b])
+            dist = abs(sc_b - tau)
+            tie_break_violation = False
+            if delta > 0.0:
+                member_ok = dist <= delta
+                ratio = dist / delta
+                exact_v = False
+            else:
+                if dist == 0.0 and canon_set is not None and cand_set == canon_set:
+                    member_ok = True
+                    ratio = 0.0
+                    exact_v = False
+                else:
+                    member_ok = False
+                    ratio = float("inf")
+                    exact_v = True
+                    tie_break_violation = dist == 0.0
+            m_info = {
+                "id": b,
+                "role": role,
+                "ref_score": sc_b,
+                "tau": tau,
+                "margin": margin,
+                "dist_to_tau": dist,
+                "delta": delta,
+                "delta_raw": delta_raw,
+                "delta_cap": delta_cap,
+                "delta_capped": delta_raw > delta_cap,
+                "max_abs_score_err": max_abs,
+                "rms_ref": rms_ref,
+                "ratio": ratio,
+                "exact_violation": exact_v,
+                "tie_break_violation": tie_break_violation,
+            }
+            if worst_member is None or (
+                (1 if m_info["exact_violation"] else 0, m_info["ratio"], m_info["dist_to_tau"])
+                > (1 if worst_member["exact_violation"] else 0, worst_member["ratio"], worst_member["dist_to_tau"])
+            ):
+                worst_member = m_info
+            if not member_ok:
+                all_ok = False
+                if worst_viol is None or (
+                    (1 if m_info["exact_violation"] else 0, m_info["ratio"], m_info["dist_to_tau"])
+                    > (1 if worst_viol["exact_violation"] else 0, worst_viol["ratio"], worst_viol["dist_to_tau"])
+                ):
+                    worst_viol = m_info
+
+    result.update(
+        {
+            "allowed": all_ok,
+            "tau": tau,
+            "margin": margin,
+            "delta": delta,
+            "delta_raw": delta_raw,
+            "delta_cap": delta_cap,
+            "delta_capped": delta_raw > delta_cap,
+            "worst_member": worst_viol if worst_viol is not None else worst_member,
+        }
+    )
+    return result
+
+
+def _evaluate_decision_family(
+    *,
+    family: str,  # "moe" or "qsa"
+    ref_dec_records: dict[tuple[int, int, int, str], CaptureRecord],
+    cand_dec_records: dict[tuple[int, int, int, str], CaptureRecord],
+    score_bound: float,
+    dnt_cfg: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Evaluate all-step score relative RMS and local near-tie decisions for MoE or QSA."""
+    fam_cfg = dnt_cfg[family]
+    delta_mult = float(dnt_cfg.get("delta_multiplier", 4.0))
+    cap_rms_mult = float(dnt_cfg.get("delta_cap_rms_multiplier", 4e-3))
+
+    ref_score_name = str(fam_cfg["ref_scores"])
+    ref_topk_name = str(fam_cfg["ref_topk"])
+    cand_score_name = str(fam_cfg["cand_scores"])
+    cand_topk_name = str(fam_cfg["cand_topk"])
+    k = int(fam_cfg["k"])
+
+    score_crit_name = "moe_router_logits_rel_rms_max" if family == "moe" else "indexer_score_rel_rms_max"
+    dec_crit_name = "moe_decision_check" if family == "moe" else "qsa_decision_check"
+
+    ref_score_keys = sorted(k_rec for k_rec in ref_dec_records if k_rec[3] == ref_score_name)
+    ref_topk_keys = sorted(k_rec for k_rec in ref_dec_records if k_rec[3] == ref_topk_name)
+
+    if not ref_score_keys or not ref_topk_keys:
+        miss_sc = _make_criterion(
+            score_crit_name,
+            "FAIL",
+            1,
+            0,
+            {"record": ref_score_name},
+            detail=f"missing reference {ref_score_name}/{ref_topk_name} decision records",
+            exact_violation=True,
+        )
+        miss_dec = _make_criterion(
+            dec_crit_name,
+            "FAIL",
+            1,
+            0,
+            {"record": cand_topk_name},
+            detail=f"missing reference {ref_score_name}/{ref_topk_name} decision records",
+            exact_violation=True,
+        )
+        return miss_sc, miss_dec, {"family": family, "total_pairs": 0}
+
+    n_experts = int(fam_cfg.get("n_experts", 256))
+    compress_ratio = int(fam_cfg.get("compress_ratio", 4))
+
+    total_pairs = 0
+    scored_pairs = 0
+    frontier_pairs = 0
+    flip_pairs = 0
+    allowed_flip_pairs = 0
+    violating_flip_pairs = 0
+    total_swapped_slots = 0
+
+    worst_rel_rms = -1.0
+    worst_rel_rms_info: dict[str, Any] = {"record": cand_score_name}
+    rel_rms_sum = 0.0
+    worst_max_abs = 0.0
+
+    worst_allowed: dict[str, Any] | None = None
+    worst_violation: dict[str, Any] | None = None
+    cand_topk_invalid: dict[str, Any] | None = None
+    flip_samples: list[dict[str, Any]] = []
+    min_flip_margin: float | None = None
+    max_flip_margin: float | None = None
+
+    for r_sk in ref_score_keys:
+        step, layer, occ, _ = r_sk
+        r_tk_key = (step, layer, occ, ref_topk_name)
+        c_sk_key = (step, layer, occ, cand_score_name)
+        c_tk_key = (step, layer, occ, cand_topk_name)
+        if r_tk_key not in ref_dec_records or c_sk_key not in cand_dec_records or c_tk_key not in cand_dec_records:
+            missing_which = [
+                nm
+                for nm, present in (
+                    (ref_topk_name, r_tk_key in ref_dec_records),
+                    (cand_score_name, c_sk_key in cand_dec_records),
+                    (cand_topk_name, c_tk_key in cand_dec_records),
+                )
+                if not present
+            ]
+            err_wo = {"step": step, "layer": layer, "record": f"{missing_which[0]}-{layer}"}
+            err_detail = f"missing decision record(s) {missing_which} at step={step} layer={layer}"
+            return (
+                _make_criterion(score_crit_name, "FAIL", 1, 0, err_wo, detail=err_detail, exact_violation=True),
+                _make_criterion(dec_crit_name, "FAIL", 1, 0, err_wo, detail=err_detail, exact_violation=True),
+                {"family": family, "total_pairs": total_pairs, "error": err_detail},
+            )
+
+        total_pairs += 1
+        r_srec = ref_dec_records[r_sk]
+        c_srec = cand_dec_records[c_sk_key]
+        r_trec = ref_dec_records[r_tk_key]
+        c_trec = cand_dec_records[c_tk_key]
+
+        if family == "moe":
+            r_sc = _canonical_moe_scores(r_srec, role="reference", n_experts=n_experts)
+            c_sc = _canonical_moe_scores(c_srec, role="candidate", n_experts=n_experts)
+            r_set, _ = _canonical_moe_topk(
+                r_trec, role="reference", k=k, n_experts=n_experts, strict_raise=True
+            )
+            c_set, cand_err = _canonical_moe_topk(
+                c_trec, role="candidate", k=k, n_experts=n_experts, strict_raise=False
+            )
+        else:
+            r_sc = _canonical_score(r_srec, role="reference", compress_ratio=compress_ratio)
+            c_sc = _canonical_score(c_srec, role="candidate", compress_ratio=compress_ratio)
+            r_set, _ = _canonical_topk(
+                r_trec, role="reference", compress_ratio=compress_ratio, k_blocks=k, strict_raise=True
+            )
+            c_set, cand_err = _canonical_topk(
+                c_trec, role="candidate", compress_ratio=compress_ratio, k_blocks=k, strict_raise=False
+            )
+
+        if r_sc.size > 0:
+            scored_pairs += 1
+            max_abs, rel_rms = _rel_rms(r_sc, c_sc)
+            rel_rms_sum += rel_rms
+            if max_abs > worst_max_abs:
+                worst_max_abs = max_abs
+            if rel_rms > worst_rel_rms:
+                worst_rel_rms = rel_rms
+                worst_rel_rms_info = {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"{cand_score_name}-{layer}",
+                    "max_abs": max_abs,
+                }
+
+        if r_sc.size > k:
+            frontier_pairs += 1
+
+        if cand_err is not None:
+            if cand_topk_invalid is None:
+                cand_topk_invalid = {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"{cand_topk_name}-{layer}",
+                    "detail": cand_err,
+                }
+            violating_flip_pairs += 1
+            flip_pairs += 1
+            continue
+
+        if r_set == c_set:
+            continue
+
+        # Flip occurred: run full local near-tie evaluation
+        ev = evaluate_local_decision_pair(
+            r_sc,
+            c_sc,
+            r_set,
+            c_set,
+            k=k,
+            delta_multiplier=delta_mult,
+            delta_cap_rms_multiplier=cap_rms_mult,
+        )
+        flip_pairs += 1
+        total_swapped_slots += len(ev["missing"])
+        if ev["margin"] is not None:
+            m_val = float(ev["margin"])
+            min_flip_margin = m_val if min_flip_margin is None else min(min_flip_margin, m_val)
+            max_flip_margin = m_val if max_flip_margin is None else max(max_flip_margin, m_val)
+
+        wm = dict(ev["worst_member"])
+        wm.update(
+            {
+                "step": step,
+                "layer": layer,
+                "record": f"{cand_topk_name}-{layer}",
+                "dropped": ev["missing"][:8],
+                "added": ev["extra"][:8],
+                "allowed": ev["allowed"],
+            }
+        )
+        if len(flip_samples) < 32:
+            flip_samples.append(wm)
+
+        if ev["allowed"]:
+            allowed_flip_pairs += 1
+            if worst_allowed is None or (wm["ratio"], wm["dist_to_tau"]) > (
+                worst_allowed["ratio"],
+                worst_allowed["dist_to_tau"],
+            ):
+                worst_allowed = wm
+        else:
+            violating_flip_pairs += 1
+            if worst_violation is None or (
+                (1 if wm["exact_violation"] else 0, wm["ratio"], wm["dist_to_tau"])
+                > (1 if worst_violation["exact_violation"] else 0, worst_violation["ratio"], worst_violation["dist_to_tau"])
+            ):
+                worst_violation = wm
+
+    # Score relative RMS criterion
+    if scored_pairs == 0:
+        score_crit = _make_criterion(
+            score_crit_name,
+            "PASS",
+            0.0,
+            score_bound,
+            {"record": cand_score_name},
+            detail=f"0 non-empty score vectors across {total_pairs} pairs",
+        )
+    else:
+        score_crit = _make_criterion(
+            score_crit_name,
+            "PASS" if worst_rel_rms <= score_bound else "FAIL",
+            worst_rel_rms,
+            score_bound,
+            worst_rel_rms_info,
+            detail=f"worst across {scored_pairs} (step,layer) pairs (max_abs={_fmt_float(worst_max_abs)})",
+        )
+
+    # Local decision check criterion
+    if cand_topk_invalid is not None and worst_violation is None:
+        dec_crit = _make_criterion(
+            dec_crit_name,
+            "FAIL",
+            violating_flip_pairs,
+            0,
+            cand_topk_invalid,
+            detail=cand_topk_invalid["detail"],
+            exact_violation=True,
+        )
+    elif worst_violation is not None:
+        v = worst_violation
+        ratio_str = "inf" if v["exact_violation"] else f"{v['ratio']:.3g}x"
+        cap_note = " [capped]" if v.get("delta_capped") else ""
+        tb_note = " (tie-break violation)" if v.get("tie_break_violation") else ""
+        dec_crit = _make_criterion(
+            dec_crit_name,
+            "FAIL",
+            v["dist_to_tau"],
+            v["delta"],
+            v,
+            detail=(
+                f"{violating_flip_pairs} violating / {flip_pairs} total flip(s) across {total_pairs} pairs; "
+                f"worst step={v['step']} L{v['layer']} {v['role']} id={v['id']} "
+                f"|score-tau|={_fmt_float(v['dist_to_tau'])} > delta={_fmt_float(v['delta'])}{cap_note} "
+                f"({ratio_str}){tb_note}"
+            ),
+            exact_violation=bool(v["exact_violation"]),
+        )
+    elif worst_allowed is not None:
+        a = worst_allowed
+        dec_crit = _make_criterion(
+            dec_crit_name,
+            "PASS",
+            a["dist_to_tau"],
+            a["delta"],
+            a,
+            detail=(
+                f"{flip_pairs} flip(s) ({total_swapped_slots} slot(s)) across {total_pairs} pairs, "
+                f"all within local delta; worst step={a['step']} L{a['layer']} "
+                f"|score-tau|={_fmt_float(a['dist_to_tau'])} <= delta={_fmt_float(a['delta'])} "
+                f"(margin={_fmt_float(a['margin'])})"
+            ),
+        )
+    else:
+        dec_crit = _make_criterion(
+            dec_crit_name,
+            "PASS",
+            0.0,
+            0.0,
+            {"record": cand_topk_name},
+            detail=f"0 flips across {total_pairs} (step,layer) pairs ({frontier_pairs} frontier)",
+        )
+
+    summary = {
+        "family": family,
+        "total_pairs": total_pairs,
+        "scored_pairs": scored_pairs,
+        "frontier_pairs": frontier_pairs,
+        "score_rel_rms_max": max(0.0, worst_rel_rms),
+        "score_rel_rms_mean": (rel_rms_sum / scored_pairs) if scored_pairs else 0.0,
+        "score_max_abs_max": worst_max_abs,
+        "score_worst": worst_rel_rms_info,
+        "flip_pairs": flip_pairs,
+        "allowed_flip_pairs": allowed_flip_pairs,
+        "violating_flip_pairs": violating_flip_pairs,
+        "total_swapped_slots": total_swapped_slots,
+        "min_flip_margin": min_flip_margin,
+        "max_flip_margin": max_flip_margin,
+        "worst_allowed_flip": worst_allowed,
+        "worst_violating_flip": worst_violation,
+        "flip_samples": flip_samples,
+    }
+    return score_crit, dec_crit, summary
+
+
+def _evaluate_decision_gates(
+    *,
+    ref_dec_records: dict[tuple[int, int, int, str], CaptureRecord],
+    cand_dec_records: dict[tuple[int, int, int, str], CaptureRecord],
+    sb: dict[str, Any],
+    dnt_cfg: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    criteria: list[dict[str, Any]] = []
+    summaries: dict[str, Any] = {}
+    for family, bound_key in (
+        ("moe", "moe_router_logits_rel_rms_max"),
+        ("qsa", "indexer_score_rel_rms_max"),
+    ):
+        if family not in dnt_cfg:
+            continue
+        score_bound = float(sb.get(bound_key, 1e-3))
+        sc_crit, dec_crit, summ = _evaluate_decision_family(
+            family=family,
+            ref_dec_records=ref_dec_records,
+            cand_dec_records=cand_dec_records,
+            score_bound=score_bound,
+            dnt_cfg=dnt_cfg,
+        )
+        criteria.append(sc_crit)
+        criteria.append(dec_crit)
+        summaries[family] = summ
+    return criteria, summaries
+
+
 def _gate_float_tensor(
     caps: dict[str, Any],
     tensor_name: str,
@@ -1601,13 +2463,17 @@ def evaluate_gate(
     bounds: dict[str, Any],
     *,
     ref_logits: Path,
+    cand_logits: Path | None = None,
     ref_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     cand_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     ref_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     cand_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    ref_decision_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    cand_decision_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     corpus_name: str | None = None,
     ids_file: Path | None = None,
     ref_manifest: Path | None = None,
+    cand_manifest: Path | None = None,
 ) -> dict[str, Any]:
     sb = bounds["serial_bounds"]
     lg = report["logits"]
@@ -1615,19 +2481,23 @@ def evaluate_gate(
     logits_only = caps is None
     criteria: list[dict[str, Any]] = []
 
-    # 0. Corpus ID hash & capture_points coverage
-    criteria.extend(
-        _evaluate_corpus_and_coverage(
-            ref_logits=ref_logits,
-            lg=lg,
-            ref_records=ref_records,
-            bounds=bounds,
-            corpus_name=corpus_name,
-            ids_file=ids_file,
-            ref_manifest=ref_manifest,
-            logits_only=logits_only,
-        )
+    # 0. Corpus ID hash, frozen n_ctx, capture_points, and decision_capture_points coverage
+    cov_criteria, context_info = _evaluate_corpus_and_coverage(
+        ref_logits=ref_logits,
+        cand_logits=cand_logits or Path(report["cand_logits"]),
+        lg=lg,
+        ref_records=ref_records,
+        ref_decision_records=ref_decision_records,
+        cand_decision_records=cand_decision_records,
+        bounds=bounds,
+        corpus_name=corpus_name,
+        ids_file=ids_file,
+        ref_manifest=ref_manifest,
+        cand_manifest=cand_manifest,
+        logits_only=logits_only,
     )
+    criteria.extend(cov_criteria)
+    report["context"] = context_info
 
     # 1. KL(ref, cand) worst
     kl_max = float(lg["kl"]["max"])
@@ -1821,16 +2691,36 @@ def evaluate_gate(
                     )
                 )
 
-        # 8. QSA selection + qsa_score_err
-        criteria.extend(
-            _evaluate_qsa_gate(
-                ref_records or {},
-                cand_records or {},
-                ref_score_records or {},
-                cand_score_records or {},
-                bounds["qsa_near_tie"],
+        # 8. QSA selection & all-step decision checks (schema v3 injected mode vs legacy schema v2)
+        if "decision_near_tie" in bounds:
+            dnt_cfg = bounds["decision_near_tie"]
+            qsa_dnt = dnt_cfg.get("qsa", {})
+            criteria.extend(
+                _evaluate_qsa_injected_gate(
+                    ref_records or {},
+                    cand_records or {},
+                    k_blocks=int(qsa_dnt.get("k", 512)),
+                    compress_ratio=int(qsa_dnt.get("compress_ratio", 4)),
+                )
             )
-        )
+            dec_criteria, dec_summaries = _evaluate_decision_gates(
+                ref_dec_records=ref_decision_records or {},
+                cand_dec_records=cand_decision_records or {},
+                sb=sb,
+                dnt_cfg=dnt_cfg,
+            )
+            criteria.extend(dec_criteria)
+            report["decisions"] = dec_summaries
+        elif "qsa_near_tie" in bounds:
+            criteria.extend(
+                _evaluate_qsa_gate(
+                    ref_records or {},
+                    cand_records or {},
+                    ref_score_records or {},
+                    cand_score_records or {},
+                    bounds["qsa_near_tie"],
+                )
+            )
 
     any_fail = any(c["status"] == "FAIL" for c in criteria)
     any_incomplete = any(c["status"] == "INCOMPLETE" for c in criteria)
@@ -1848,7 +2738,31 @@ def evaluate_gate(
         "status": status,
         "passed": status == "PASS",
         "incomplete": status == "INCOMPLETE",
+        "context": context_info,
         "criteria": criteria,
+    }
+
+
+def _default_decision_near_tie_cfg() -> dict[str, Any]:
+    return {
+        "delta_multiplier": 4.0,
+        "delta_cap_rms_multiplier": 4e-3,
+        "moe": {
+            "k": 8,
+            "n_experts": 256,
+            "ref_scores": "ffn_moe_logits",
+            "ref_topk": "ffn_moe_topk",
+            "cand_scores": "native_moe_logits",
+            "cand_topk": "native_moe_topk",
+        },
+        "qsa": {
+            "k": 512,
+            "compress_ratio": 4,
+            "ref_scores": "indexer_score",
+            "ref_topk": "indexer_top_k",
+            "cand_scores": "native_indexer_score",
+            "cand_topk": "native_indexer_top_k",
+        },
     }
 
 
@@ -1860,66 +2774,144 @@ def run_comparison(
     cand_captures: Path | None = None,
     ref_scores: Path | None = None,
     cand_scores: Path | None = None,
+    ref_decisions: Path | None = None,
+    cand_decisions: Path | None = None,
     logits_only: bool = False,
     bounds: dict[str, Any] | None = None,
     corpus_name: str | None = None,
     ids_file: Path | None = None,
     ref_manifest: Path | None = None,
+    cand_manifest: Path | None = None,
 ) -> dict[str, Any]:
     """Run full comparison (and optional gate evaluation). Raises ComparisonError on structural failures."""
-    qsa_cfg = (bounds or {}).get("qsa_near_tie") or {}
-    compress_ratio = int(qsa_cfg.get("compress_ratio", 4))
-    k_blocks = int(qsa_cfg.get("k_blocks", 512))
+    if bounds and "decision_near_tie" in bounds:
+        qsa_dnt = bounds["decision_near_tie"].get("qsa", {})
+        compress_ratio = int(qsa_dnt.get("compress_ratio", 4))
+        k_blocks = int(qsa_dnt.get("k", 512))
+    else:
+        qsa_cfg = (bounds or {}).get("qsa_near_tie") or {}
+        compress_ratio = int(qsa_cfg.get("compress_ratio", 4))
+        k_blocks = int(qsa_cfg.get("k_blocks", 512))
 
+    lg = compare_logits(ref_logits, cand_logits)
     report: dict[str, Any] = {
         "ref_logits": str(ref_logits),
         "cand_logits": str(cand_logits),
-        "logits": compare_logits(ref_logits, cand_logits),
+        "logits": lg,
         "captures": None,
     }
-    ref_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None
-    cand_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None
+    cont_ref_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None
+    cont_cand_recs: dict[tuple[int, int, int, str], CaptureRecord] | None = None
     ref_score_recs: dict[tuple[int, int, int, str], CaptureRecord] = {}
     cand_score_recs: dict[tuple[int, int, int, str], CaptureRecord] = {}
+    ref_dec_recs: dict[tuple[int, int, int, str], CaptureRecord] = {}
+    cand_dec_recs: dict[tuple[int, int, int, str], CaptureRecord] = {}
 
     if not logits_only:
         ref_cap_path = ref_captures or Path(f"{ref_logits}.captures")
         cand_cap_path = cand_captures or Path(f"{cand_logits}.captures")
         report["ref_captures"] = str(ref_cap_path)
         report["cand_captures"] = str(cand_cap_path)
-        ref_recs = read_captures(ref_cap_path)
-        cand_recs = read_captures(cand_cap_path)
-        if ref_scores is not None:
-            ref_score_recs = read_captures(ref_scores)
+        raw_ref_recs = read_captures(ref_cap_path)
+        raw_cand_recs = read_captures(cand_cap_path)
+
+        # Auto-discover sibling <cand_logits>.decisions.captures if present
+        auto_cand_dec = Path(f"{cand_logits}.decisions.captures")
+        cand_dec_path = cand_decisions if cand_decisions is not None else (auto_cand_dec if auto_cand_dec.is_file() else None)
+        if cand_dec_path is not None:
+            report["cand_decisions"] = str(cand_dec_path)
+            cand_dec_recs = read_captures(cand_dec_path)
+        if ref_decisions is not None:
+            report["ref_decisions"] = str(ref_decisions)
+            ref_dec_recs = read_captures(ref_decisions)
+
+        cand_has_inline_native_dec = any(k[3] in CAND_DECISION_NAMES for k in raw_cand_recs)
+        decision_mode = bool(
+            (bounds is not None and "decision_near_tie" in bounds)
+            or ref_decisions is not None
+            or cand_dec_path is not None
+            or cand_has_inline_native_dec
+        )
+
+        if decision_mode:
+            # Extract ref decision records from ref_captures if --ref-decisions was not provided
+            if ref_decisions is None:
+                ref_dec_recs = {k: v for k, v in raw_ref_recs.items() if k[3] in REF_DECISION_NAMES}
+            # Merge any inline native_* decision records from cand_captures into cand_dec_recs
+            for k, v in raw_cand_recs.items():
+                if k[3] in CAND_DECISION_NAMES:
+                    if k in cand_dec_recs:
+                        raise ComparisonError(f"duplicate candidate decision record {_format_key(k)}")
+                    cand_dec_recs[k] = v
+
+            # Partition continuous records at the filtered logit step set
+            logit_step_set = set(lg["positions"])
+            cont_ref_recs = {
+                k: v
+                for k, v in raw_ref_recs.items()
+                if (k[3] not in REF_DECISION_NAMES)
+                or (k[3] == "indexer_top_k" and k[0] in logit_step_set)
+            }
+            cont_cand_recs = {k: v for k, v in raw_cand_recs.items() if k[3] not in CAND_DECISION_NAMES}
+            ref_score_recs = (
+                read_captures(ref_scores)
+                if ref_scores is not None
+                else {k: v for k, v in ref_dec_recs.items() if v.name == "indexer_score"}
+            )
+            cand_score_recs = (
+                read_captures(cand_scores)
+                if cand_scores is not None
+                else {k: v for k, v in cand_dec_recs.items() if v.name == "native_indexer_score"}
+            )
         else:
-            ref_score_recs = {k: v for k, v in ref_recs.items() if v.name == "indexer_score"}
-        if cand_scores is not None:
-            cand_score_recs = read_captures(cand_scores)
-        else:
-            cand_score_recs = {k: v for k, v in cand_recs.items() if v.name == "indexer_score"}
+            cont_ref_recs = raw_ref_recs
+            cont_cand_recs = raw_cand_recs
+            if ref_scores is not None:
+                ref_score_recs = read_captures(ref_scores)
+            else:
+                ref_score_recs = {k: v for k, v in raw_ref_recs.items() if v.name == "indexer_score"}
+            if cand_scores is not None:
+                cand_score_recs = read_captures(cand_scores)
+            else:
+                cand_score_recs = {k: v for k, v in raw_cand_recs.items() if v.name == "indexer_score"}
+
         report["captures"] = compare_capture_files(
             ref_cap_path,
             cand_cap_path,
             ref_scores_path=ref_scores,
-            ref_records=ref_recs,
-            cand_records=cand_recs,
+            ref_records=cont_ref_recs,
+            cand_records=cont_cand_recs,
             ref_score_records=ref_score_recs,
             compress_ratio=compress_ratio,
             k_blocks=k_blocks,
         )
+
+        # In report-only mode with decision captures, still compute decision summary
+        if bounds is None and decision_mode and ref_dec_recs and cand_dec_recs:
+            _, dec_summaries = _evaluate_decision_gates(
+                ref_dec_records=ref_dec_recs,
+                cand_dec_records=cand_dec_recs,
+                sb={"moe_router_logits_rel_rms_max": 1e-3, "indexer_score_rel_rms_max": 1e-3},
+                dnt_cfg=_default_decision_near_tie_cfg(),
+            )
+            report["decisions"] = dec_summaries
 
     if bounds is not None:
         report["gate"] = evaluate_gate(
             report,
             bounds,
             ref_logits=ref_logits,
-            ref_records=ref_recs,
-            cand_records=cand_recs,
+            cand_logits=cand_logits,
+            ref_records=cont_ref_recs,
+            cand_records=cont_cand_recs,
             ref_score_records=ref_score_recs,
             cand_score_records=cand_score_recs,
+            ref_decision_records=ref_dec_recs,
+            cand_decision_records=cand_dec_recs,
             corpus_name=corpus_name,
             ids_file=ids_file,
             ref_manifest=ref_manifest,
+            cand_manifest=cand_manifest,
         )
     return report
 
@@ -2059,6 +3051,37 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
                     f"-{sd['missing_count']} / +{sd['extra_count']} | {cutoff_str} | {gap_str} |"
                 )
 
+    decs = report.get("decisions")
+    if decs:
+        lines.append("")
+        lines.append("## Decisions (all-step pre-override checks)")
+        lines.append("")
+        lines.append("| Family | Pairs (frontier) | Score rel RMS max (mean) | Flips (allowed / violating) | Flip margins (min / max) | Worst flip (dist / delta) |")
+        lines.append("|---|---:|---:|---:|---|---|")
+        for fam in ("moe", "qsa"):
+            if fam not in decs:
+                continue
+            d = decs[fam]
+            sc_str = f"{_fmt_float(d.get('score_rel_rms_max', 0.0))} ({_fmt_float(d.get('score_rel_rms_mean', 0.0))})"
+            fl_str = f"{d.get('flip_pairs', 0)} ({d.get('allowed_flip_pairs', 0)} / {d.get('violating_flip_pairs', 0)})"
+            if d.get("min_flip_margin") is not None:
+                m_str = f"{_fmt_float(d['min_flip_margin'])} / {_fmt_float(d['max_flip_margin'])}"
+            else:
+                m_str = "n/a"
+            wf = d.get("worst_violating_flip") or d.get("worst_allowed_flip")
+            if wf:
+                r_str = "inf" if wf.get("exact_violation") else f"{wf['ratio']:.3g}x"
+                wf_str = (
+                    f"step={wf['step']} L{wf['layer']} "
+                    f"{_fmt_float(wf['dist_to_tau'])} / {_fmt_float(wf['delta'])} ({r_str})"
+                )
+            else:
+                wf_str = "none"
+            lines.append(
+                f"| `{fam}` | {d.get('total_pairs', 0)} ({d.get('frontier_pairs', 0)}) | "
+                f"{sc_str} | {fl_str} | {m_str} | {wf_str} |"
+            )
+
     gate = report.get("gate")
     if gate is not None:
         lines.append("")
@@ -2124,12 +3147,25 @@ def main(argv: list[str] | None = None) -> int:
         "--cand-scores",
         type=Path,
         default=None,
-        help="Optional candidate GLMCAP01 file containing indexer_score records (required by --gate on QSA swaps)",
+        help="Optional candidate GLMCAP01 file containing indexer_score records (legacy schema v2)",
+    )
+    parser.add_argument(
+        "--ref-decisions",
+        type=Path,
+        default=None,
+        help="Optional reference GLMCAP01 file containing all-step decision records (default: read from ref captures)",
+    )
+    parser.add_argument(
+        "--cand-decisions",
+        type=Path,
+        default=None,
+        help="Optional candidate GLMCAP01 file containing native pre-override decision records (default: auto-discover <cand>.decisions.captures)",
     )
     parser.add_argument("--gate", type=Path, default=None, help="Apply frozen bounds JSON and exit nonzero unless PASS")
     parser.add_argument("--corpus", type=str, default=None, help="Named corpus in BOUNDS.corpora to enforce coverage against")
     parser.add_argument("--ids-file", type=Path, default=None, help="Space-separated corpus token IDs file for hash verification")
     parser.add_argument("--ref-manifest", type=Path, default=None, help="Override reference manifest.json path")
+    parser.add_argument("--cand-manifest", type=Path, default=None, help="Override candidate manifest.json path")
     parser.add_argument("--logits-only", action="store_true", help="Compare logits only (reports INCOMPLETE under --gate)")
     parser.add_argument("--per-position", action="store_true", help="Include per-position logit table")
     parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH (written on FAIL/INCOMPLETE too)")
@@ -2157,11 +3193,14 @@ def main(argv: list[str] | None = None) -> int:
             cand_captures=args.cand_captures,
             ref_scores=args.ref_scores,
             cand_scores=args.cand_scores,
+            ref_decisions=args.ref_decisions,
+            cand_decisions=args.cand_decisions,
             logits_only=args.logits_only,
             bounds=bounds_doc,
             corpus_name=args.corpus,
             ids_file=args.ids_file,
             ref_manifest=args.ref_manifest,
+            cand_manifest=args.cand_manifest,
         )
     except ComparisonError as exc:
         err_payload: dict[str, Any] = {

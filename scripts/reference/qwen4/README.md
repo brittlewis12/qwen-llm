@@ -35,12 +35,14 @@ target/qwen4-oracle/bin/qwen4_oracle \
 target/qwen4-oracle/bin/qwen4_oracle --backend cpu --capture-default \
   --tokens-file forced-ids.txt "$MODEL" out/cpu_cap.bin
 
-# Filtered positions for v3 frontier (inclusive ranges supported for both --steps and --logit-steps;
-# covers 0-3, 8-10, <|endoftext|> 248044@59 + two successors, 2045-2060, 4090-4100, and last 4308):
-target/qwen4-oracle/bin/qwen4_oracle --capture-default \
+# Filtered positions for v3 frontier with fixed n_ctx = 8192 and all-step decision captures
+# (inclusive ranges supported for both --steps and --logit-steps;
+# covers 0-3, 8-10, <|endoftext|> 248044@59 + two successors, 2045-2060, 4090-4100, and last 4308;
+# --capture-decisions captures MoE and QSA decision tensors at EVERY step 0..N-1 regardless of --steps):
+target/qwen4-oracle/bin/qwen4_oracle --n-ctx 8192 --capture-default --capture-decisions \
   --steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
   --logit-steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
-  --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal.bin
+  --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal_n8192.bin
 
 # Batched prefill anchor (n_batch = n_ubatch = N, e.g. 512 or 2048; default stays serial n_batch = 1):
 target/qwen4-oracle/bin/qwen4_oracle --batch-size 512 --capture-default \
@@ -76,6 +78,25 @@ records and strictly validates every `(step, layer, name, dtype, shape)` entry:
 of `ple_embd` so the native side can compare against the exact 16 row IDs
 llama.cpp hashed and gathered. Any missing `(position, layer, name, shape)`
 record fails the run.
+
+## All-step decision capture set (`--capture-decisions`)
+
+For decision-injected serial judging (`p1-bounds.json` schema v3, fixed
+`--n-ctx 8192`), `--capture-decisions` records and validates the following
+tensors at **every step `0..N-1`** and **every layer** (ignoring `--steps`):
+
+| Capture name | Layer | Type | Shape (`ne`) | Notes |
+|---|---|---|---|---|
+| `ffn_moe_logits` | `0..39` (40 layers) | F32 (0) | `[256, 1, 1, 1]` | Pre-softmax MoE router logits |
+| `ffn_moe_topk` | `0..39` (40 layers) | I32 (26) | `[8, 1, 1, 1]` | Selected expert IDs in llama.cpp selection order |
+| `ffn_moe_weights` | `0..39` (40 layers) | F32 (0) | `[1, 8, 1, 1]` | Reference pre-norm softmax weights (informational) |
+| `indexer_score` | `3, 7, ..., 39` (QSA) | F32 (0) | `[n_pool, 1, 1, 1]` | Visible pools finite; padded entries `-inf` |
+| `indexer_top_k` | `3, 7, ..., 39` (QSA) | I32 (26) | `[n_top_pool, 1, 1, 1]` | Selected QSA pool indices |
+
+Native pre-override decision captures are exported for every step `0..N-1` in
+`CAND.bin.decisions.captures` (auto-discovered or passed via `--cand-decisions`)
+using `native_moe_logits-<il>`, `native_moe_topk-<il>`,
+`native_indexer_score-<il>`, and `native_indexer_top_k-<il>`.
 
 ## Canonical QSA record forms for native exports
 
@@ -113,10 +134,10 @@ the exact little-endian formats documented in `scripts/reference/glm53/README.md
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \
   --gate scripts/reference/qwen4/p1-bounds.json --corpus v3_frontier \
-  --ref-scores REF_SCORES.captures --cand-scores CAND_SCORES.captures
+  --cand-decisions CAND.bin.decisions.captures
 uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json
 ```
 
 Gate exit codes: `0` = `PASS`, `1` = `FAIL`, `2` = structural error,
-`3` = `INCOMPLETE` (returned for `--logits-only --gate` or whenever a required
-frozen calibration value such as `calibrated_score_error` is `null`).
+`3` = `INCOMPLETE` (returned for `--logits-only --gate` or legacy v2 bounds
+with a `null` calibration value).

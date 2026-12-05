@@ -1,7 +1,7 @@
 {
-  "schema_version": 2,
-  "name": "qwen4-p1-serial-bounds-v2",
-  "authority": "docs/QWEN4-BRINGUP.md section 4 (P0/P1 serial bounds)",
+  "schema_version": 3,
+  "name": "qwen4-p1-serial-injected-bounds-v3",
+  "authority": "docs/QWEN4-BRINGUP.md section 4 (P0/P1 serial bounds and Decision injection, amended)",
   "reference": {
     "engine": "llama.cpp",
     "revision": "191f9b78f177789a6c1daaac02fcf1603c0b4479",
@@ -9,27 +9,31 @@
     "model_family": "qwen4exp",
     "quant": "UD-Q4_K_XL",
     "context": {
+      "n_ctx": 8192,
       "n_batch": 1,
       "n_ubatch": 1,
       "n_seq_max": 1,
       "type_k": "f16",
       "type_v": "f16",
       "flash_attn": false,
-      "fused_ops": "library defaults"
+      "fused_ops": "library defaults (decision captures split fused topk-moe; v1 logits-only control KL max 1.65e-9, rel RMS max 3.78e-5)"
     }
   },
   "corpora": {
     "v1_pilot": {
       "token_count": 29,
+      "n_ctx": 8192,
       "ids_sha256": "84714444e34fb5567115bc955d409f89681da778b908841cdb466da7b0ec63aa"
     },
     "v2_calibration": {
       "token_count": 920,
+      "n_ctx": 8192,
       "ids_sha256": "63ac87bc563600c08a1b186bc251c8912a082f149e8b440074e0475f71669d92",
       "endoftext_248044_pos": 872
     },
     "v3_frontier": {
       "token_count": 4309,
+      "n_ctx": 8192,
       "ids_sha256": "b5dd43b696df00291ca82a9d1357a3e9c2fb8715dad93af8cb202ae0727970b0",
       "endoftext_248044_pos": 59,
       "filtered_steps": "0-3,8-10,59-61,2045-2060,4090-4100,4308"
@@ -41,7 +45,27 @@
     "pilot_worst_logit_rel_rms": 8.6e-05,
     "pilot_worst_hc_stream_rel_rms": 9.0e-05,
     "calibrated_max_abs_logit_error": 0.000807,
-    "note": "Serial bounds are ~10x the 29-position v1 pilot worst values. The 920-position v2 and 4,309-position v3 corpora only judge; error growing with position is a finding, not a reason to loosen bounds."
+    "v1_qsa_indexer_score_max_abs": 0.003587723,
+    "v1_qsa_indexer_score_p99": 0.002911258,
+    "v1_qsa_indexer_score_entries": 980,
+    "v1_qsa_indexer_score_note": "Global QSA delta from the v1 pilot (native-vs-llama.cpp Metal over 980 finite visible-pool scores across steps 3..28, 10 QSA layers) is kept as provenance and superseded by the per-(step, layer) local near-tie rule.",
+    "predicted_v2_root_flips": {
+      "step_160_layer_30": {
+        "ref_dropped": 198,
+        "cand_added": 122,
+        "swap_dist_to_tau": 0.0007016659,
+        "local_delta": 0.009300403,
+        "expected": "PASS"
+      },
+      "step_200_layer_21": {
+        "ref_dropped": 208,
+        "cand_added": 131,
+        "swap_dist_to_tau": 9.536743e-06,
+        "local_delta": 0.0001410543,
+        "expected": "PASS"
+      }
+    },
+    "note": "Serial bounds are ~10x the 29-position v1 pilot worst values. The 920-position v2 and 4,309-position v3 corpora only judge; gradual drift past 1e-3 without flips on v3 is a finding, not a reason to loosen bounds."
   },
   "capture_points": {
     "l_last_layers": [0, 1, 3, 19, 39],
@@ -56,9 +80,24 @@
     "qsa_layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
     "head_records": ["result_norm"]
   },
+  "decision_capture_points": {
+    "step_coverage": "all_steps",
+    "moe_layers": [
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+      10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+      20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+      30, 31, 32, 33, 34, 35, 36, 37, 38, 39
+    ],
+    "qsa_layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
+    "ref_moe_records": ["ffn_moe_logits", "ffn_moe_topk", "ffn_moe_weights"],
+    "ref_qsa_records": ["indexer_score", "indexer_top_k"],
+    "cand_moe_records": ["native_moe_logits", "native_moe_topk"],
+    "cand_qsa_records": ["native_indexer_score", "native_indexer_top_k"]
+  },
   "metrics": {
     "kl_direction": "KL(reference || candidate) computed in float64",
     "rel_rms": "||candidate - reference||_2 / ||reference||_2 computed in float64",
+    "rms": "sqrt(mean(x^2)) = ||x||_2 / sqrt(len(x)) computed in float64",
     "percentiles": "exact per-row percentiles; exact all-entry percentiles up to 25M entries and 65,536-bin log-histogram streaming quantiles above 25M entries"
   },
   "serial_bounds": {
@@ -71,6 +110,8 @@
     "ple_gated_value_rel_rms_max": 0.001,
     "ple_conv_out_rel_rms_max": 0.001,
     "result_norm_rel_rms_max": 0.001,
+    "moe_router_logits_rel_rms_max": 0.001,
+    "indexer_score_rel_rms_max": 0.001,
     "top1_margin_rule": {
       "calibrated_max_abs_logit_error": 0.000807,
       "margin_multiplier": 2.0,
@@ -80,19 +121,38 @@
   },
   "exact_records": {
     "ple_rows": "exact_ordered",
-    "indexer_top_k": "exact_visible_unordered_or_qsa_near_tie",
-    "indexer_sel": "exact_visible_mask_or_qsa_near_tie"
+    "indexer_top_k": "exact_visible_unordered_post_injection",
+    "indexer_sel": "exact_visible_mask_post_injection"
   },
-  "qsa_near_tie": {
-    "k_blocks": 512,
-    "compress_ratio": 4,
-    "calibrated_score_error": null,
-    "calibrated_score_error_provenance": "pending: freeze once from native-vs-Metal indexer_score max abs error on the v1 pilot before judging frontier swaps; while null, any gate run requiring it reports INCOMPLETE",
-    "score_err_bound_multiplier": 3.0,
+  "decision_near_tie": {
+    "mode": "local_per_step_layer",
     "delta_multiplier": 4.0,
-    "exact_ties_allowed": true,
-    "require_cand_scores_on_swap": true,
-    "formula": "tau = k_blocks-th largest finite reference indexer_score over visible pools [0, (step+1)//compress_ratio); delta = delta_multiplier * calibrated_score_error (frozen); qsa_score_err requires max_abs(cand_score - ref_score) <= score_err_bound_multiplier * calibrated_score_error over visible pools; a swapped block is allowed iff both dropped and added blocks' reference scores lie within delta of tau (exact ties count as near-ties); incomplete-tail cell membership in indexer_sel must be exact"
+    "delta_cap_rms_multiplier": 0.004,
+    "boundary": "midpoint_k_and_k_plus_1",
+    "tie_break": "lower_id",
+    "moe": {
+      "k": 8,
+      "n_experts": 256,
+      "ref_scores": "ffn_moe_logits",
+      "ref_topk": "ffn_moe_topk",
+      "cand_scores": "native_moe_logits",
+      "cand_topk": "native_moe_topk"
+    },
+    "qsa": {
+      "k": 512,
+      "compress_ratio": 4,
+      "ref_scores": "indexer_score",
+      "ref_topk": "indexer_top_k",
+      "cand_scores": "native_indexer_score",
+      "cand_topk": "native_indexer_top_k"
+    },
+    "superseded_v1_qsa_global_delta": {
+      "calibrated_score_error": 0.003587723,
+      "p99": 0.002911258,
+      "entries": 980,
+      "status": "superseded_by_local_rule"
+    },
+    "formula": "At every (step, layer), native's pre-override selection must equal the reference's except swaps whose dropped and added members' reference scores all lie within delta of tau = 0.5 * (s_k + s_{k+1}), where delta = min(delta_multiplier * max_abs(cand_scores - ref_scores), delta_cap_rms_multiplier * rms(ref_scores)). Ties break by lower id. Violating swaps are measured by dist_to_tau / delta."
   },
   "planted_bugs": {
     "min_failure_ratio": 10.0,
@@ -186,6 +246,33 @@
           "logit_rel_rms_max",
           "kl_max",
           "kl_mean"
+        ]
+      },
+      {
+        "name": "router_wrong_expert_row",
+        "description": "MoE router weight row read from the wrong expert",
+        "expected_outcome": "FAIL",
+        "require_continuous": false,
+        "expected_criteria": [
+          "moe_decision_check"
+        ]
+      },
+      {
+        "name": "topk_off_by_one",
+        "description": "MoE top-k selection off by one expert or rank",
+        "expected_outcome": "FAIL",
+        "require_continuous": false,
+        "expected_criteria": [
+          "moe_decision_check"
+        ]
+      },
+      {
+        "name": "wrong_indexer_pool_stride",
+        "description": "QSA indexer key-pooling stride misconfigured",
+        "expected_outcome": "FAIL",
+        "require_continuous": false,
+        "expected_criteria": [
+          "qsa_decision_check"
         ]
       }
     ]

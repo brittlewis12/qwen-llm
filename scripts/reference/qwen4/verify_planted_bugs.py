@@ -50,6 +50,8 @@ class VerifierCase:
     cand_logits: Path
     cand_captures: Path | None = None
     cand_scores: Path | None = None
+    cand_decisions: Path | None = None
+    cand_manifest: Path | None = None
     logits_only: bool = False
     expected_criteria: tuple[str, ...] | None = None
     require_continuous: bool | None = None
@@ -85,6 +87,7 @@ def verify_cases(
     cases: list[VerifierCase],
     ref_captures: Path | None = None,
     ref_scores: Path | None = None,
+    ref_decisions: Path | None = None,
     corpus_name: str | None = None,
     ids_file: Path | None = None,
     ref_manifest: Path | None = None,
@@ -128,11 +131,14 @@ def verify_cases(
                 cand_captures=case.cand_captures,
                 ref_scores=ref_scores,
                 cand_scores=case.cand_scores,
+                ref_decisions=ref_decisions,
+                cand_decisions=case.cand_decisions,
                 logits_only=case.logits_only,
                 bounds=bounds,
                 corpus_name=corpus_name,
                 ids_file=ids_file,
                 ref_manifest=ref_manifest,
+                cand_manifest=case.cand_manifest,
             )
             gate = comp["gate"]
             gate_status = str(gate["status"])
@@ -301,7 +307,12 @@ def format_verifier_report(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _parse_case_arg(spec: str, default_logits_only: bool, scores_map: dict[str, Path]) -> VerifierCase:
+def _parse_case_arg(
+    spec: str,
+    default_logits_only: bool,
+    scores_map: dict[str, Path],
+    decisions_map: dict[str, Path] | None = None,
+) -> VerifierCase:
     """Parse NAME=EXPECTED:CAND_LOGITS safely even when CAND_LOGITS contains colons."""
     if "=" not in spec:
         raise argparse.ArgumentTypeError(f"expected NAME=EXPECTED:CAND_LOGITS, got {spec!r}")
@@ -316,6 +327,7 @@ def _parse_case_arg(spec: str, default_logits_only: bool, scores_map: dict[str, 
         expected=expected.upper(),
         cand_logits=Path(cand_logits_str),
         cand_scores=scores_map.get(name),
+        cand_decisions=(decisions_map or {}).get(name),
         logits_only=default_logits_only,
     )
 
@@ -337,7 +349,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=None, help="JSON manifest describing ref, bounds, and cases")
     parser.add_argument("--ref", type=Path, default=None, help="Reference GLMREF01 logits file")
     parser.add_argument("--ref-captures", type=Path, default=None, help="Override reference GLMCAP01 path")
-    parser.add_argument("--ref-scores", type=Path, default=None, help="Reference indexer_score GLMCAP01 path")
+    parser.add_argument("--ref-scores", type=Path, default=None, help="Reference indexer_score GLMCAP01 path (legacy schema v2)")
+    parser.add_argument("--ref-decisions", type=Path, default=None, help="Override reference all-step decisions GLMCAP01 path")
     parser.add_argument("--bounds", type=Path, default=None, help="Bounds JSON path")
     parser.add_argument("--corpus", type=str, default=None, help="Named corpus in bounds to enforce coverage against")
     parser.add_argument("--ids-file", type=Path, default=None, help="Corpus token IDs file for hash verification")
@@ -354,16 +367,24 @@ def main(argv: list[str] | None = None) -> int:
         "--case-scores",
         action="append",
         default=[],
-        help="Optional candidate scores file for a --case: NAME=PATH (repeatable)",
+        help="Optional candidate scores file for a --case: NAME=PATH (repeatable, legacy schema v2)",
+    )
+    parser.add_argument(
+        "--case-decisions",
+        action="append",
+        default=[],
+        help="Optional candidate pre-override decisions file for a --case: NAME=PATH (repeatable; auto-discovers <cand>.decisions.captures)",
     )
     parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH (written on FAIL too)")
     args = parser.parse_args(argv)
 
     scores_map = _parse_case_scores(args.case_scores)
+    decisions_map = _parse_case_scores(args.case_decisions)
     cases: list[VerifierCase] = []
     ref_logits = args.ref
     ref_captures = args.ref_captures
     ref_scores = args.ref_scores
+    ref_decisions = args.ref_decisions
     bounds_path = args.bounds
     corpus_name = args.corpus
     ids_file = args.ids_file
@@ -378,6 +399,8 @@ def main(argv: list[str] | None = None) -> int:
             ref_captures = (base / doc["ref_captures"]).resolve()
         if ref_scores is None and doc.get("ref_scores"):
             ref_scores = (base / doc["ref_scores"]).resolve()
+        if ref_decisions is None and doc.get("ref_decisions"):
+            ref_decisions = (base / doc["ref_decisions"]).resolve()
         if bounds_path is None and "bounds" in doc:
             bounds_path = (base / doc["bounds"]).resolve()
         if corpus_name is None and doc.get("corpus"):
@@ -398,6 +421,12 @@ def main(argv: list[str] | None = None) -> int:
                     cand_scores=(base / item["cand_scores"]).resolve()
                     if item.get("cand_scores")
                     else None,
+                    cand_decisions=(base / item["cand_decisions"]).resolve()
+                    if item.get("cand_decisions")
+                    else None,
+                    cand_manifest=(base / item["cand_manifest"]).resolve()
+                    if item.get("cand_manifest")
+                    else None,
                     logits_only=bool(item.get("logits_only", args.logits_only)),
                     expected_criteria=tuple(item["expected_criteria"])
                     if "expected_criteria" in item
@@ -407,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     for spec in args.case:
-        cases.append(_parse_case_arg(spec, args.logits_only, scores_map))
+        cases.append(_parse_case_arg(spec, args.logits_only, scores_map, decisions_map))
 
     if ref_logits is None or bounds_path is None or not cases:
         parser.error("require --ref, --bounds, and at least one --case (or --manifest)")
@@ -417,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         ref_logits=ref_logits,
         ref_captures=ref_captures,
         ref_scores=ref_scores,
+        ref_decisions=ref_decisions,
         bounds=bounds,
         cases=cases,
         corpus_name=corpus_name,

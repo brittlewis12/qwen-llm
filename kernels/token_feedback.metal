@@ -181,6 +181,8 @@ kernel void kernel_token_weight_sorted(
     device const token_pair *sorted [[buffer(1)]],
     device float *weights [[buffer(2)]],
     uint i [[thread_position_in_grid]]) {
+    // Keep v/T - max/T from being refactored into the overflowing (v-max)/T.
+    #pragma clang fp reassociate(off)
     if(i>=a.n)return;
     float v=sorted[i].value,maximum=sorted[0].value;
     uint mb=as_type<uint>(maximum);
@@ -188,7 +190,20 @@ kernel void kernel_token_weight_sorted(
     bool pi=mb==0x7f800000u;
     float raw=pi?(as_type<uint>(v)==0x7f800000u?1.f:0.f):exp(v-maximum);
     if(a.min_p>0.f && raw<a.min_p){weights[i]=0.f;return;}
-    weights[i]=pi?raw:exp((v-maximum)/a.temperature);
+    if(pi){weights[i]=raw;return;}
+    // A tie with the maximum weighs exactly one for any temperature; this also
+    // keeps (max-max)/T from becoming 0/0 when a subnormal T flushes to zero.
+    if(v==maximum){weights[i]=1.f;return;}
+    float scaled;
+    // Opposite-sign logits of near-FLT_MAX magnitude overflow v-max although the
+    // scaled difference (for a large T) is small: scale each logit first. The
+    // test uses half-magnitudes so it cannot overflow itself, and -ffast-math
+    // may treat an infinite difference as impossible, so it must not be
+    // detected after the fact. Ordinary rows keep the original (v-max)/T
+    // arithmetic bit for bit.
+    if(v<0.f && maximum>0.f && 0.5f*(-v)+0.5f*maximum>0.5f*FLT_MAX) scaled=precise::divide(v,a.temperature)-precise::divide(maximum,a.temperature);
+    else scaled=(v-maximum)/a.temperature;
+    weights[i]=exp(scaled);
 }
 // Same sequential compensated scan and tie order as kernel_token_sample_sorted,
 // but over precomputed weights, so the single thread only adds.
@@ -266,18 +281,25 @@ kernel void kernel_token_sample_blocks(
     if(maximum_bits==0xff800000u){token[0]=INT_MIN;return;}
     float tot=total[0];
     if(!(tot>0.f) || !isfinite(tot)){token[0]=INT_MIN;return;}
-    float retained=tot;uint limit=a.n;
+    // Candidates are in descending order and every rejection (min-p, underflow)
+    // zeroes a suffix, so the positive weights form a prefix. Both fallbacks
+    // below stop at its end and can never return a zero-weight candidate.
+    uint positive=0;
+    {uint lo=0,hi=a.n;while(lo<hi){uint mid=lo+(hi-lo)/2;if(weights[mid]>0.f)lo=mid+1;else hi=mid;}positive=max(lo,1u);}
+    float retained=tot;uint limit=positive;
     if(a.top_p<1.f){
         float target=a.top_p*tot;
+        // Strictly below: a target exactly on a block prefix ends the nucleus
+        // at the end of the previous block, not one candidate into this one.
         uint lo=0,hi=a.blocks;
-        while(lo+1<hi){uint mid=(lo+hi)/2;if(block_prefix[mid]<=target)lo=mid;else hi=mid;}
+        while(lo+1<hi){uint mid=(lo+hi)/2;if(block_prefix[mid]<target)lo=mid;else hi=mid;}
         // The block prefix and the in-block running total can differ by a few
         // ulp, so a target near a block edge may only be reached in a later
         // block: scan on to the end of the candidates rather than the block.
         uint start=lo*a.block;
         float cum=block_prefix[lo],correction=0.f;uint i=start;
-        for(;i<a.n;++i){float y=weights[i]-correction,t=cum+y;correction=(t-cum)-y;cum=t;if(cum>=target)break;}
-        limit=min(i+1,a.n);retained=cum;
+        for(;i<positive;++i){float y=weights[i]-correction,t=cum+y;correction=(t-cum)-y;cum=t;if(cum>=target)break;}
+        limit=min(i+1,positive);retained=cum;
     }
     float target=a.uniform*retained;
     uint lo=0,hi=a.blocks;

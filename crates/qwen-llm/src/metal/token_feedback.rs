@@ -5,7 +5,12 @@ use super::*;
 use crate::sampling::SamplingConfig;
 use std::sync::mpsc::{Receiver, channel};
 
-pub const GPU_SAMPLER_ALGORITHM_VERSION: u32 = 2;
+/// Recorded with seeded GPU runs. 3: compensated block sums and a block scan
+/// that never stops at a block end, which moves some uniforms to a neighbouring
+/// token relative to 2; a nucleus ending exactly on a block boundary; fallbacks
+/// bounded by the last positive-weight candidate; overflow-safe temperature
+/// scaling.
+pub const GPU_SAMPLER_ALGORITHM_VERSION: u32 = 3;
 
 pub struct GpuTokenSampler {
     config: SamplingConfig,
@@ -1239,7 +1244,9 @@ mod block_scan_tests {
     }
 
     impl Reference {
-        fn new(logits: &[f32], temperature: f32, top_p: f32) -> Self {
+        /// Top-k is applied before top-p, as in the sampler: the nucleus is
+        /// measured against the weight of the top-k candidates only.
+        fn new(logits: &[f32], temperature: f32, top_k: usize, top_p: f32) -> Self {
             let mut order: Vec<u32> = (0..logits.len() as u32).collect();
             order.sort_by(|&a, &b| {
                 logits[b as usize]
@@ -1247,9 +1254,14 @@ mod block_scan_tests {
                     .then(a.cmp(&b))
             });
             let maximum = f64::from(logits[order[0] as usize]);
-            let mut cumulative = Vec::with_capacity(order.len());
+            let keep = if top_k == 0 {
+                order.len()
+            } else {
+                top_k.min(order.len())
+            };
+            let mut cumulative = Vec::with_capacity(keep);
             let mut sum = 0.0f64;
-            for &id in &order {
+            for &id in &order[..keep] {
                 sum += ((f64::from(logits[id as usize]) - maximum) / f64::from(temperature)).exp();
                 cumulative.push(sum);
             }
@@ -1339,9 +1351,13 @@ mod block_scan_tests {
         config: SamplingConfig,
         dense: usize,
         edge_stride: usize,
+        min_candidates: usize,
     ) -> (usize, f64, usize) {
-        let reference = Reference::new(logits, config.temperature, config.top_p);
-        assert!(reference.cumulative.len() > 512, "{label}: need n > 512");
+        let reference = Reference::new(logits, config.temperature, config.top_k, config.top_p);
+        assert!(
+            reference.cumulative.len() > min_candidates,
+            "{label}: need more than {min_candidates} retained candidates"
+        );
         let mut uniforms: Vec<f32> = (0..dense)
             .map(|k| ((k as f64 + 0.5) / dense as f64) as f32)
             .collect();
@@ -1408,7 +1424,8 @@ mod block_scan_tests {
                     seed: 1,
                 };
                 let label = format!("vocab={vocab} shape={shape} T={temperature} top_p={top_p}");
-                let (draws, worst, mismatches) = check_row(&ctx, &label, &logits, config, 1024, 4);
+                let (draws, worst, mismatches) =
+                    check_row(&ctx, &label, &logits, config, 1024, 4, 512);
                 eprintln!(
                     "{label}: draws={draws} worst_edge={worst:e} bucket_mismatches={mismatches}"
                 );
@@ -1431,9 +1448,7 @@ mod block_scan_tests {
                 seed: 1,
             };
             let label = format!("top_k={top_k}");
-            // The reference restricts to the top_k candidates.
-            let mut restricted = Reference::new(&logits, 1.5, 1.0);
-            restricted.cumulative.truncate(top_k);
+            let restricted = Reference::new(&logits, 1.5, top_k, 1.0);
             let uniforms: Vec<f32> = (0..1024)
                 .map(|k| ((k as f64 + 0.5) / 1024.0) as f32)
                 .chain(restricted.edge_uniforms(4))
@@ -1461,6 +1476,289 @@ mod block_scan_tests {
         }
     }
 
+    fn run_sampler(
+        ctx: &MetalContext,
+        config: SamplingConfig,
+        logits: &[f32],
+        uniforms: &[f32],
+    ) -> Vec<i32> {
+        let x = MetalTensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(logits),
+            vec![logits.len() as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let gpu = GpuTokenSampler::new(ctx, logits.len(), config).unwrap();
+        run_draws(ctx, &gpu, &x, uniforms)
+    }
+
+    const LARGEST_UNIFORM: f32 = f32::from_bits(0x3f7fffff);
+
+    #[test]
+    fn algorithm_version_marks_the_block_scan_change() {
+        assert_eq!(GPU_SAMPLER_ALGORITHM_VERSION, 3);
+    }
+
+    #[test]
+    fn small_top_k_with_top_p_matches_the_top_k_first_oracle() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        let logits = synthetic_row(151_552, "lm");
+        let config = SamplingConfig {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: 1,
+        };
+        // Top-k first: the nucleus is measured against the 20 candidates, so
+        // fewer than 20 survive and the oracle agrees with the sampler.
+        let reference = Reference::new(&logits, 1.0, 20, 0.95);
+        assert!(
+            reference.cumulative.len() < 20,
+            "nucleus must trim the top-k"
+        );
+        let uniforms: Vec<f32> = (0..2000)
+            .map(|k| ((k as f64 + 0.5) / 2000.0) as f32)
+            .chain([0.0, LARGEST_UNIFORM])
+            .collect();
+        let tokens = run_sampler(&ctx, config, &logits, &uniforms);
+        let distances: Vec<f64> = uniforms
+            .iter()
+            .zip(&tokens)
+            .map(|(&u, &t)| {
+                assert!(t >= 0, "no token for uniform {u}");
+                reference.edge_distance(u, t as u32)
+            })
+            .collect();
+        let zeros = vec![0.0f64; distances.len()];
+        let worst = crate::compare::assert_max_abs_diff_f64("top-k then top-p", &distances, &zeros);
+        assert!(worst <= EDGE_BAND, "edge distance {worst:e}");
+    }
+
+    #[test]
+    fn top_p_ending_exactly_on_a_block_boundary_keeps_the_nucleus() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        // 1024 equal weights: the nucleus target 512 is exactly block_prefix[1].
+        let logits = vec![0.0f32; 1024];
+        let config = SamplingConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.5,
+            min_p: 0.0,
+            seed: 1,
+        };
+        let uniforms = [0.0, 0.25, 0.5, 0.75, 0.9, LARGEST_UNIFORM];
+        let tokens = run_sampler(&ctx, config, &logits, &uniforms);
+        for (&u, &t) in uniforms.iter().zip(&tokens) {
+            assert!(
+                (0..512).contains(&t),
+                "uniform {u}: token {t} outside the nucleus 0..512"
+            );
+            assert_eq!(t, (f64::from(u) * 512.0) as i32, "uniform {u}");
+        }
+    }
+
+    /// Dispatch the three block kernels directly over hand-built weights.
+    fn block_kernels_draw(ctx: &MetalContext, weights: &[f32], top_p: f32, uniform: f32) -> i32 {
+        let n = weights.len();
+        let blocks = n.div_ceil(BLOCK);
+        let pairs: Vec<u32> = (0..n as u32)
+            .flat_map(|i| [(-(i as f32)).to_bits(), i])
+            .collect();
+        let sorted = MetalTensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&pairs),
+            vec![2 * n as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let weight_tensor = MetalTensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(weights),
+            vec![n as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let block_sums = MetalTensor::zeros_f32(ctx, vec![blocks as u64]).unwrap();
+        let block_prefix = MetalTensor::zeros_f32(ctx, vec![blocks as u64]).unwrap();
+        let total = MetalTensor::zeros_f32(ctx, vec![1]).unwrap();
+        let output = MetalTensor::zeros_i32(ctx, vec![1]).unwrap();
+        let one = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let command = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&command);
+        let args = BlockArgs {
+            n: n as u32,
+            block: BLOCK as u32,
+            blocks: blocks as u32,
+            pad: 0,
+        };
+        enc.set_pipeline(&ctx.pipeline("kernel_token_block_sums").unwrap());
+        enc.set_bytes(0, &args);
+        enc.set_tensor(1, &weight_tensor);
+        enc.set_tensor(2, &block_sums);
+        enc.dispatch(
+            MTLSize {
+                width: blocks,
+                height: 1,
+                depth: 1,
+            },
+            one,
+        );
+        enc.buffer_barrier();
+        enc.set_pipeline(&ctx.pipeline("kernel_token_block_prefix").unwrap());
+        enc.set_bytes(0, &args);
+        enc.set_tensor(1, &block_sums);
+        enc.set_tensor(2, &block_prefix);
+        enc.set_tensor(3, &total);
+        enc.dispatch(one, one);
+        enc.buffer_barrier();
+        enc.set_pipeline(&ctx.pipeline("kernel_token_sample_blocks").unwrap());
+        enc.set_bytes(
+            0,
+            &SampleBlockArgs {
+                n: n as u32,
+                top_p,
+                uniform,
+                block: BLOCK as u32,
+                blocks: blocks as u32,
+                pad: 0,
+            },
+        );
+        enc.set_tensor(1, &sorted);
+        enc.set_tensor(2, &weight_tensor);
+        enc.set_tensor(3, &block_sums);
+        enc.set_tensor(4, &block_prefix);
+        enc.set_tensor(5, &total);
+        enc.set_tensor(6, &output);
+        enc.dispatch(one, one);
+        enc.end();
+        command.commit();
+        wait_completed(&command).unwrap();
+        unsafe { *output.buffer.contents().as_ptr().cast::<i32>() }
+    }
+
+    #[test]
+    fn block_fallback_never_returns_a_zero_weight_candidate() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        // 512 ones, three 0.7499898..., then a rejected (zero-weight) tail. The
+        // block total is 514.25; at the largest uniform the target and the
+        // final in-block cumulative both round to 514.24993896484375, the strict
+        // comparison misses, and the fallback must stop at the last positive
+        // candidate (514), not return the masked 515.
+        let mut weights = vec![1.0f32; 512];
+        weights.extend([0.749_989_807_605_743_4_f32; 3]);
+        weights.push(0.0);
+        for top_p in [1.0f32, 0.9999] {
+            let token = block_kernels_draw(&ctx, &weights, top_p, LARGEST_UNIFORM);
+            assert!(
+                (0..=514).contains(&token),
+                "top_p={top_p}: returned masked or invalid token {token}"
+            );
+        }
+        assert_eq!(
+            block_kernels_draw(&ctx, &weights, 1.0, LARGEST_UNIFORM),
+            514
+        );
+        // A nucleus that cannot be reached (top_p rounding above the total)
+        // also stops at the last positive candidate.
+        let mut tail = vec![0.0f32; 700];
+        tail[0] = 1.0;
+        tail[1] = 1.0;
+        assert_eq!(block_kernels_draw(&ctx, &tail, 1.0, LARGEST_UNIFORM), 1);
+        assert_eq!(block_kernels_draw(&ctx, &tail, 0.99, LARGEST_UNIFORM), 1);
+    }
+
+    #[test]
+    fn extreme_temperatures_still_yield_the_exact_token() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        let uniforms = [
+            0.0f32,
+            0.1,
+            0.3,
+            0.5,
+            0.52,
+            0.6,
+            0.7,
+            0.8,
+            0.9,
+            LARGEST_UNIFORM,
+        ];
+        // Tied maxima at a subnormal positive temperature: (max - max) / T must
+        // not become 0/0 if the temperature flushes to zero.
+        for temperature in [f32::from_bits(1), f32::MIN_POSITIVE / 4.0, 1e-30] {
+            for top_k in [0usize, 20, 600] {
+                let mut logits: Vec<f32> = (0..2048).map(|i| -(i as f32) * 0.01 - 3.0).collect();
+                for tied in [5usize, 900, 1500] {
+                    logits[tied] = 5.0;
+                }
+                let config = SamplingConfig {
+                    temperature,
+                    top_k,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed: 1,
+                };
+                let tokens = run_sampler(&ctx, config, &logits, &uniforms);
+                let reference = Reference::new(&logits, temperature, top_k, 1.0);
+                for (&u, &t) in uniforms.iter().zip(&tokens) {
+                    assert!(
+                        [5, 900, 1500].contains(&t),
+                        "T={temperature:e} top_k={top_k} u={u}: token {t} is not a tied maximum"
+                    );
+                    assert_eq!(
+                        t as u32,
+                        reference.draw(u),
+                        "T={temperature:e} top_k={top_k} u={u}"
+                    );
+                }
+            }
+        }
+        // +/-FLT_MAX with T = FLT_MAX: the scaled difference is -2 although the
+        // raw subtraction overflows.
+        for vocab in [8usize, 1024] {
+            let mut logits = vec![-f32::MAX; vocab];
+            logits[3] = f32::MAX;
+            let config = SamplingConfig {
+                temperature: f32::MAX,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 1,
+            };
+            let reference = Reference::new(&logits, f32::MAX, 0, 1.0);
+            let tokens = run_sampler(&ctx, config, &logits, &uniforms);
+            let distances: Vec<f64> = uniforms
+                .iter()
+                .zip(&tokens)
+                .map(|(&u, &t)| {
+                    assert!(t >= 0, "vocab {vocab}: no token for uniform {u}");
+                    reference.edge_distance(u, t as u32)
+                })
+                .collect();
+            let zeros = vec![0.0f64; distances.len()];
+            let worst = crate::compare::assert_max_abs_diff_f64("flt_max", &distances, &zeros);
+            assert!(worst <= EDGE_BAND, "vocab {vocab}: edge distance {worst:e}");
+            // Not collapsed onto the maximum alone: exp(-2) per other token.
+            assert!(
+                tokens.iter().any(|&t| t != 3),
+                "vocab {vocab}: every draw hit the maximum"
+            );
+        }
+    }
+
     /// The real row that exposed the fall-through (a 248,320-wide row of
     /// logits captured from a live generation, sampled at T=1.6, top_k=0). Set
     /// the row's path in `QWEN_SAMPLER_FAILING_ROW`; with the old kernel the
@@ -1485,7 +1783,8 @@ mod block_scan_tests {
             min_p: 0.0,
             seed: 1,
         };
-        let (draws, worst, mismatches) = check_row(&ctx, "captured row", &logits, config, 6000, 1);
+        let (draws, worst, mismatches) =
+            check_row(&ctx, "captured row", &logits, config, 6000, 1, 512);
         eprintln!(
             "captured row: draws={draws} worst_edge={worst:e} bucket_mismatches={mismatches}"
         );

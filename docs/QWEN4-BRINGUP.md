@@ -288,6 +288,37 @@ semantics").
     reset that falls mid-chunk.
   Logit KL, logit relative RMS and top-1 are reported for fast paths and
   gate only on corpora where every planted bug exceeds them by ten times.
+- Fast paths under decision injection, amended 2026-12-04; the last
+  amendment for packed prefill in P1, so another failure refuses it.
+  Recorded verdict under the rule above, with limits frozen before capture:
+  packed fails. Early-layer HC streams exceed the pointwise limits at
+  isolated positions (v2: 455 of 14,720 stream-points, worst 77 times at
+  layer 1 position 522; v3: 132 of 68,944, worst 39 times at layer 1
+  position 3727), and v2 mean NLL changes by 0.0056 against a limit of
+  0.0048 derived from one control whose change was 0.0016. The fast-path
+  rule predates the finding that routing near-ties dominate natural-mode
+  differences in any path that changes precision, so fast paths are judged
+  the way serial is:
+  - first, a diagnosis that can refuse packed: serial's decisions injected at
+    the root step and layer behind positions 522 and 3727 must bring every
+    exceedance to the control level or trace it to an identified flip; any
+    exceedance that survives injection is staging error and refuses packed;
+  - packed then runs with serial's MoE expert ids and QSA blocks injected at
+    every step and layer; the perturbation control runs injected too, and the
+    early-layer limits and swap equivalence come from matched decisions;
+    packed's own pre-override decisions are checked against serial's under
+    the local near-tie rule with the same cap;
+  - NLL, gating in injected mode: |mean NLL change| at most three times the
+    largest over five injected control seeds and at most 0.02 nats, per
+    corpus. In natural mode, eight controls with seeded stochastic rounding
+    at the same staging points are run; packed's rank among them is
+    reported, and |mean NLL change| at most 0.02 nats is the only hard limit;
+  - the packed planted bugs are re-run in injected mode and must still fail
+    by ten times;
+  - judged on v2, v3 and a held-out corpus v4 that is built and frozen
+    (ids hash recorded) before any capture, since v2 and v3 were used for
+    diagnosis.
+  Seeds, quantile, control counts and v4's hash are frozen before capture.
 - QSA selection: both engines export indexer scores. With tau the 512th
   reference score, selected block sets may differ only in blocks within
   delta of tau, delta being four times the calibrated score error (nonzero:

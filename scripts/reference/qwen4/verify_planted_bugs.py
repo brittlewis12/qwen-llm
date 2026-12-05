@@ -8,16 +8,24 @@
 Evaluates a list of (name, candidate run, expected outcome) cases against a
 reference capture and frozen bounds JSON using compare_captures.py's gate logic:
 
-- Every case expected to PASS must pass all gate criteria.
-- Every planted-bug case expected to FAIL must fail the gate AND trigger at
-  least one criterion by at least `min_fail_ratio` (default 10x from
-  p1-bounds.json; exact-record / structural violations count as inf >= 10x).
+- Every case expected to PASS must pass all gate criteria (not INCOMPLETE, not FAIL).
+- Every planted-bug case expected to FAIL must:
+  1. Have ZERO structural errors (missing records, token/shape mismatches, or
+     corrupted files are reported as NOT_VERIFIED, never counted as detections).
+  2. Fail the gate (status FAIL, not INCOMPLETE).
+  3. Trigger at least one criterion in its `expected_criteria` (from the case or
+     from bounds.planted_bugs.cases) by >= `min_fail_ratio` (default 10x; exact
+     discrete violations count as inf >= 10x).
+  4. Report the best continuous ratio as well, and when `require_continuous` is
+     true (bugs without a discrete witness), trigger at least one continuous
+     criterion in `expected_criteria` by >= `min_fail_ratio`.
 
 Usage:
   uv run scripts/reference/qwen4/verify_planted_bugs.py \\
     --ref REF.bin --bounds scripts/reference/qwen4/p1-bounds.json \\
-    --case clean=PASS:CLEAN.bin \\
-    --case ple_dropped=FAIL:PLE_DROPPED.bin
+    --case clean=PASS:/path/to/clean.bin \\
+    --case ple_dropped=FAIL:/path/to/ple_dropped.bin \\
+    --case-scores ple_dropped=/path/to/scores.captures
 
   uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json
 """
@@ -43,6 +51,12 @@ class VerifierCase:
     cand_captures: Path | None = None
     cand_scores: Path | None = None
     logits_only: bool = False
+    expected_criteria: tuple[str, ...] | None = None
+    require_continuous: bool | None = None
+
+
+def _is_continuous(c: dict[str, Any]) -> bool:
+    return (not c.get("exact_violation")) and (c.get("ratio") is not None)
 
 
 def _criterion_sort_key(c: dict[str, Any]) -> tuple[int, float]:
@@ -59,6 +73,11 @@ def _meets_fail_bar(c: dict[str, Any], min_fail_ratio: float) -> bool:
     return r is not None and float(r) >= min_fail_ratio
 
 
+def _bounds_case_lookup(bounds: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    pb = bounds.get("planted_bugs") or {}
+    return {item["name"]: item for item in pb.get("cases", []) if "name" in item}
+
+
 def verify_cases(
     *,
     ref_logits: Path,
@@ -66,6 +85,9 @@ def verify_cases(
     cases: list[VerifierCase],
     ref_captures: Path | None = None,
     ref_scores: Path | None = None,
+    corpus_name: str | None = None,
+    ids_file: Path | None = None,
+    ref_manifest: Path | None = None,
     min_fail_ratio: float | None = None,
 ) -> dict[str, Any]:
     bar = (
@@ -73,6 +95,7 @@ def verify_cases(
         if min_fail_ratio is not None
         else float(bounds.get("planted_bugs", {}).get("min_failure_ratio", 10.0))
     )
+    known_cases = _bounds_case_lookup(bounds)
     results: list[dict[str, Any]] = []
 
     for case in cases:
@@ -80,7 +103,23 @@ def verify_cases(
         if exp not in ("PASS", "FAIL"):
             raise ValueError(f"case {case.name}: expected must be PASS or FAIL, got {case.expected!r}")
 
+        spec = known_cases.get(case.name, {})
+        exp_criteria: list[str] | None = (
+            list(case.expected_criteria)
+            if case.expected_criteria is not None
+            else (list(spec["expected_criteria"]) if "expected_criteria" in spec else None)
+        )
+        req_continuous = (
+            bool(case.require_continuous)
+            if case.require_continuous is not None
+            else bool(spec.get("require_continuous", False))
+        )
+
         structural_error: str | None = None
+        gate_status = "STRUCTURAL_ERROR"
+        failed_criteria: list[dict[str, Any]] = []
+        all_criteria: list[dict[str, Any]] = []
+
         try:
             comp = cc.run_comparison(
                 ref_logits,
@@ -91,59 +130,112 @@ def verify_cases(
                 cand_scores=case.cand_scores,
                 logits_only=case.logits_only,
                 bounds=bounds,
+                corpus_name=corpus_name,
+                ids_file=ids_file,
+                ref_manifest=ref_manifest,
             )
             gate = comp["gate"]
-            gate_passed = bool(gate["passed"])
-            failed_criteria = [c for c in gate["criteria"] if not c["passed"]]
+            gate_status = str(gate["status"])
             all_criteria = gate["criteria"]
+            failed_criteria = [c for c in all_criteria if c["status"] == "FAIL"]
         except cc.ComparisonError as exc:
             structural_error = str(exc)
-            gate_passed = False
-            struct_crit = cc._make_criterion(
-                "structural_integrity",
-                passed=False,
-                value=1,
-                bound=0,
-                worst_offender={"record": "structural"},
-                detail=structural_error,
-                exact_violation=True,
-            )
-            failed_criteria = [struct_crit]
-            all_criteria = [struct_crit]
 
-        if exp == "PASS":
-            verified = gate_passed
-            reason = "gate passed" if verified else (
-                f"expected PASS but gate FAILED on {[c['name'] for c in failed_criteria]}"
-            )
-            top_crit = max(all_criteria, key=_criterion_sort_key) if all_criteria else None
-            max_ratio = None if (top_crit is None or top_crit["exact_violation"]) else top_crit["ratio"]
-            max_is_inf = bool(top_crit and top_crit["exact_violation"])
-        else:
-            if gate_passed:
-                verified = False
-                reason = "expected FAIL (>=10x) but gate PASSED"
-                top_crit = max(all_criteria, key=_criterion_sort_key) if all_criteria else None
-                max_ratio = None if (top_crit is None or top_crit["exact_violation"]) else top_crit["ratio"]
-                max_is_inf = False
+        # Best continuous criterion across failed continuous criteria (or all continuous criteria on PASS)
+        cont_pool = [c for c in failed_criteria if _is_continuous(c)]
+        if not cont_pool and gate_status == "PASS":
+            cont_pool = [c for c in all_criteria if _is_continuous(c)]
+        best_cont = max(cont_pool, key=lambda c: float(c["ratio"])) if cont_pool else None
+
+        if structural_error is not None:
+            verified = False
+            status_label = "NOT_VERIFIED"
+            reason = f"structural error (not counted as detection): {structural_error}"
+            top_crit = None
+            max_ratio = None
+            max_is_inf = False
+        elif exp == "PASS":
+            verified = gate_status == "PASS"
+            status_label = "OK" if verified else "MISMATCH"
+            if verified:
+                reason = "gate passed"
             else:
-                top_crit = max(failed_criteria, key=_criterion_sort_key)
-                meets = any(_meets_fail_bar(c, bar) for c in failed_criteria)
-                verified = meets
+                bad = [f"{c['name']}={c['status']}" for c in all_criteria if c["status"] != "PASS"]
+                reason = f"expected PASS but gate was {gate_status} ({', '.join(bad)})"
+            top_crit = max(all_criteria, key=_criterion_sort_key) if all_criteria else None
+            max_is_inf = bool(top_crit and top_crit["exact_violation"])
+            max_ratio = None if (top_crit is None or max_is_inf) else top_crit["ratio"]
+        else:
+            if gate_status != "FAIL":
+                verified = False
+                status_label = "MISMATCH"
+                reason = f"expected FAIL (>= {bar:g}x) but gate was {gate_status}"
+                top_crit = max(all_criteria, key=_criterion_sort_key) if all_criteria else None
+                max_is_inf = False
+                max_ratio = None if top_crit is None else top_crit["ratio"]
+            else:
+                if exp_criteria is not None:
+                    matching_failed = [c for c in failed_criteria if c["name"] in exp_criteria]
+                else:
+                    matching_failed = list(failed_criteria)
+
+                matching_cont = [c for c in matching_failed if _is_continuous(c)]
+                best_matching_cont = (
+                    max(matching_cont, key=lambda c: float(c["ratio"])) if matching_cont else None
+                )
+                top_crit = (
+                    max(matching_failed, key=_criterion_sort_key)
+                    if matching_failed
+                    else max(failed_criteria, key=_criterion_sort_key)
+                )
                 max_is_inf = bool(top_crit["exact_violation"])
                 max_ratio = None if max_is_inf else top_crit["ratio"]
-                if meets:
-                    ratio_s = "inf" if max_is_inf else f"{max_ratio:.2f}x"
-                    reason = f"failed {top_crit['name']} at {ratio_s} (>= {bar:g}x)"
+
+                if not matching_failed:
+                    verified = False
+                    status_label = "MISMATCH"
+                    got_names = [c["name"] for c in failed_criteria]
+                    reason = (
+                        f"failed unexpected criteria {got_names}; expected one of {exp_criteria}"
+                    )
+                elif req_continuous:
+                    if best_matching_cont is None or float(best_matching_cont["ratio"]) < bar:
+                        verified = False
+                        status_label = "MISMATCH"
+                        got_r = (
+                            f"{best_matching_cont['ratio']:.2f}x"
+                            if best_matching_cont is not None
+                            else "none"
+                        )
+                        reason = (
+                            f"requires >= {bar:g}x on a continuous expected criterion; "
+                            f"best continuous={got_r}"
+                        )
+                    else:
+                        verified = True
+                        status_label = "OK"
+                        reason = (
+                            f"failed {best_matching_cont['name']} (continuous) at "
+                            f"{best_matching_cont['ratio']:.2f}x (>= {bar:g}x)"
+                        )
                 else:
-                    ratio_s = f"{max_ratio:.2f}x" if max_ratio is not None else "n/a"
-                    reason = f"failed {top_crit['name']} at only {ratio_s} (< {bar:g}x bar)"
+                    meets = any(_meets_fail_bar(c, bar) for c in matching_failed)
+                    verified = meets
+                    status_label = "OK" if meets else "MISMATCH"
+                    ratio_s = "inf" if max_is_inf else (f"{max_ratio:.2f}x" if max_ratio is not None else "n/a")
+                    if meets:
+                        reason = f"failed {top_crit['name']} at {ratio_s} (>= {bar:g}x)"
+                    else:
+                        reason = f"failed {top_crit['name']} at only {ratio_s} (< {bar:g}x bar)"
 
         results.append(
             {
                 "name": case.name,
                 "expected": exp,
-                "gate_status": "PASS" if gate_passed else "FAIL",
+                "expected_criteria": exp_criteria,
+                "require_continuous": req_continuous,
+                "gate_status": gate_status,
+                "status": status_label,
                 "verified": verified,
                 "reason": reason,
                 "structural_error": structural_error,
@@ -152,6 +244,8 @@ def verify_cases(
                 "strongest_bound": top_crit["bound"] if top_crit else None,
                 "strongest_ratio": max_ratio,
                 "strongest_ratio_is_inf": max_is_inf,
+                "best_continuous_criterion": best_cont["name"] if best_cont else None,
+                "best_continuous_ratio": float(best_cont["ratio"]) if best_cont else None,
                 "failed_criteria": [
                     {
                         "name": c["name"],
@@ -184,48 +278,58 @@ def format_verifier_report(summary: dict[str, Any]) -> str:
         f"({summary['passed_cases']}/{summary['total_cases']} cases verified, "
         f"min fail ratio >= {summary['min_fail_ratio']:g}x, bounds=`{summary['bounds_name']}`)",
         "",
-        "| Case | Expected | Gate | Strongest criterion | Value | Bound | Ratio | Verifier |",
-        "|---|---|---|---|---:|---:|---:|---|",
+        "| Case | Expected | Gate | Strongest criterion | Ratio | Best continuous | Verifier |",
+        "|---|---|---|---|---:|---|---|",
     ]
     for r in summary["cases"]:
-        val = r["strongest_value"]
-        bnd = r["strongest_bound"]
-        val_s = cc._fmt_float(float(val)) if isinstance(val, float) else str(val)
-        bnd_s = cc._fmt_float(float(bnd)) if isinstance(bnd, float) else str(bnd)
         if r["strongest_ratio_is_inf"]:
             ratio_s = "inf"
         elif r["strongest_ratio"] is None:
             ratio_s = "n/a"
         else:
             ratio_s = f"{r['strongest_ratio']:.3g}x"
-        verdict = "**OK**" if r["verified"] else f"**MISMATCH** ({r['reason']})"
+        if r["best_continuous_criterion"] is not None and r["best_continuous_ratio"] is not None:
+            cont_s = f"`{r['best_continuous_criterion']}` ({r['best_continuous_ratio']:.3g}x)"
+        else:
+            cont_s = "n/a"
+        crit_s = f"`{r['strongest_criterion']}`" if r["strongest_criterion"] else "n/a"
+        verdict = "**OK**" if r["verified"] else f"**{r['status']}** ({r['reason']})"
         lines.append(
             f"| `{r['name']}` | {r['expected']} | **{r['gate_status']}** | "
-            f"`{r['strongest_criterion']}` | {val_s} | {bnd_s} | {ratio_s} | {verdict} |"
+            f"{crit_s} | {ratio_s} | {cont_s} | {verdict} |"
         )
     return "\n".join(lines)
 
 
-def _parse_case_arg(spec: str, default_logits_only: bool) -> VerifierCase:
+def _parse_case_arg(spec: str, default_logits_only: bool, scores_map: dict[str, Path]) -> VerifierCase:
+    """Parse NAME=EXPECTED:CAND_LOGITS safely even when CAND_LOGITS contains colons."""
     if "=" not in spec:
-        raise argparse.ArgumentTypeError(
-            f"expected NAME=EXPECTED:CAND_LOGITS[:CAND_SCORES], got {spec!r}"
-        )
+        raise argparse.ArgumentTypeError(f"expected NAME=EXPECTED:CAND_LOGITS, got {spec!r}")
     name, rest = spec.split("=", 1)
-    parts = rest.split(":")
-    if len(parts) < 2 or len(parts) > 3:
-        raise argparse.ArgumentTypeError(
-            f"expected NAME=EXPECTED:CAND_LOGITS[:CAND_SCORES], got {spec!r}"
-        )
-    expected, cand_logits = parts[0], Path(parts[1])
-    cand_scores = Path(parts[2]) if len(parts) == 3 and parts[2] else None
+    if ":" not in rest:
+        raise argparse.ArgumentTypeError(f"expected NAME=EXPECTED:CAND_LOGITS, got {spec!r}")
+    expected, cand_logits_str = rest.split(":", 1)
+    if not name or expected.upper() not in ("PASS", "FAIL") or not cand_logits_str:
+        raise argparse.ArgumentTypeError(f"invalid --case spec {spec!r}")
     return VerifierCase(
         name=name,
-        expected=expected,
-        cand_logits=cand_logits,
-        cand_scores=cand_scores,
+        expected=expected.upper(),
+        cand_logits=Path(cand_logits_str),
+        cand_scores=scores_map.get(name),
         logits_only=default_logits_only,
     )
+
+
+def _parse_case_scores(specs: list[str]) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for spec in specs:
+        if "=" not in spec:
+            raise argparse.ArgumentTypeError(f"expected NAME=PATH for --case-scores, got {spec!r}")
+        name, path_str = spec.split("=", 1)
+        if not name or not path_str:
+            raise argparse.ArgumentTypeError(f"invalid --case-scores spec {spec!r}")
+        out[name] = Path(path_str)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -235,22 +339,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref-captures", type=Path, default=None, help="Override reference GLMCAP01 path")
     parser.add_argument("--ref-scores", type=Path, default=None, help="Reference indexer_score GLMCAP01 path")
     parser.add_argument("--bounds", type=Path, default=None, help="Bounds JSON path")
+    parser.add_argument("--corpus", type=str, default=None, help="Named corpus in bounds to enforce coverage against")
+    parser.add_argument("--ids-file", type=Path, default=None, help="Corpus token IDs file for hash verification")
+    parser.add_argument("--ref-manifest", type=Path, default=None, help="Override reference manifest.json path")
     parser.add_argument("--logits-only", action="store_true", help="Run cases in logits-only mode")
     parser.add_argument("--min-fail-ratio", type=float, default=None, help="Minimum failure ratio (default from bounds)")
     parser.add_argument(
         "--case",
         action="append",
         default=[],
-        help="Case spec NAME=EXPECTED:CAND_LOGITS[:CAND_SCORES] (repeatable)",
+        help="Case spec NAME=EXPECTED:CAND_LOGITS (colon-safe for paths; repeatable)",
     )
-    parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH")
+    parser.add_argument(
+        "--case-scores",
+        action="append",
+        default=[],
+        help="Optional candidate scores file for a --case: NAME=PATH (repeatable)",
+    )
+    parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH (written on FAIL too)")
     args = parser.parse_args(argv)
 
+    scores_map = _parse_case_scores(args.case_scores)
     cases: list[VerifierCase] = []
     ref_logits = args.ref
     ref_captures = args.ref_captures
     ref_scores = args.ref_scores
     bounds_path = args.bounds
+    corpus_name = args.corpus
+    ids_file = args.ids_file
+    ref_manifest = args.ref_manifest
 
     if args.manifest is not None:
         doc = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -263,6 +380,12 @@ def main(argv: list[str] | None = None) -> int:
             ref_scores = (base / doc["ref_scores"]).resolve()
         if bounds_path is None and "bounds" in doc:
             bounds_path = (base / doc["bounds"]).resolve()
+        if corpus_name is None and doc.get("corpus"):
+            corpus_name = str(doc["corpus"])
+        if ids_file is None and doc.get("ids_file"):
+            ids_file = (base / doc["ids_file"]).resolve()
+        if ref_manifest is None and doc.get("ref_manifest"):
+            ref_manifest = (base / doc["ref_manifest"]).resolve()
         for item in doc.get("cases", []):
             cases.append(
                 VerifierCase(
@@ -276,11 +399,15 @@ def main(argv: list[str] | None = None) -> int:
                     if item.get("cand_scores")
                     else None,
                     logits_only=bool(item.get("logits_only", args.logits_only)),
+                    expected_criteria=tuple(item["expected_criteria"])
+                    if "expected_criteria" in item
+                    else None,
+                    require_continuous=item.get("require_continuous"),
                 )
             )
 
     for spec in args.case:
-        cases.append(_parse_case_arg(spec, args.logits_only))
+        cases.append(_parse_case_arg(spec, args.logits_only, scores_map))
 
     if ref_logits is None or bounds_path is None or not cases:
         parser.error("require --ref, --bounds, and at least one --case (or --manifest)")
@@ -292,13 +419,13 @@ def main(argv: list[str] | None = None) -> int:
         ref_scores=ref_scores,
         bounds=bounds,
         cases=cases,
+        corpus_name=corpus_name,
+        ids_file=ids_file,
+        ref_manifest=ref_manifest,
         min_fail_ratio=args.min_fail_ratio,
     )
 
-    if args.json is not None:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(summary, indent=2) + "\n")
-
+    cc._write_json(args.json, summary)
     print(format_verifier_report(summary))
     return 0 if summary["all_verified"] else 1
 

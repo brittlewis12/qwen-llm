@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "name": "qwen4-p1-serial-bounds-v1",
+  "schema_version": 2,
+  "name": "qwen4-p1-serial-bounds-v2",
   "authority": "docs/QWEN4-BRINGUP.md section 4 (P0/P1 serial bounds)",
   "reference": {
     "engine": "llama.cpp",
@@ -59,13 +59,18 @@
   "metrics": {
     "kl_direction": "KL(reference || candidate) computed in float64",
     "rel_rms": "||candidate - reference||_2 / ||reference||_2 computed in float64",
-    "percentiles": "numpy linear interpolation over per-row values and all-entry absolute diffs"
+    "percentiles": "exact per-row percentiles; exact all-entry percentiles up to 25M entries and 65,536-bin log-histogram streaming quantiles above 25M entries"
   },
   "serial_bounds": {
     "kl_max": 1e-05,
     "kl_mean": 1e-06,
     "logit_rel_rms_max": 0.001,
     "hc_stream_rel_rms_max": 0.001,
+    "ple_embd_rel_rms_max": 0.001,
+    "ple_gate_rel_rms_max": 0.001,
+    "ple_gated_value_rel_rms_max": 0.001,
+    "ple_conv_out_rel_rms_max": 0.001,
+    "result_norm_rel_rms_max": 0.001,
     "top1_margin_rule": {
       "calibrated_max_abs_logit_error": 0.000807,
       "margin_multiplier": 2.0,
@@ -75,17 +80,19 @@
   },
   "exact_records": {
     "ple_rows": "exact_ordered",
-    "indexer_top_k": "exact_unordered_or_qsa_near_tie",
-    "indexer_sel": "exact_mask_or_qsa_near_tie"
+    "indexer_top_k": "exact_visible_unordered_or_qsa_near_tie",
+    "indexer_sel": "exact_visible_mask_or_qsa_near_tie"
   },
   "qsa_near_tie": {
     "k_blocks": 512,
     "compress_ratio": 4,
+    "calibrated_score_error": null,
+    "calibrated_score_error_provenance": "pending: freeze once from native-vs-Metal indexer_score max abs error on the v1 pilot before judging frontier swaps; while null, any gate run requiring it reports INCOMPLETE",
+    "score_err_bound_multiplier": 3.0,
     "delta_multiplier": 4.0,
     "exact_ties_allowed": true,
     "require_cand_scores_on_swap": true,
-    "score_error_source": "max_abs(cand_indexer_score - ref_indexer_score) over finite visible pools at (step, layer) positions where indexer_top_k sets agree",
-    "formula": "tau = k_blocks-th largest finite reference indexer_score at (step, layer); delta = delta_multiplier * calibrated_score_error; a swapped block is allowed iff both dropped and added blocks' reference scores lie within delta of tau (exact ties count as near-ties); incomplete-tail cell membership in indexer_sel must be exact"
+    "formula": "tau = k_blocks-th largest finite reference indexer_score over visible pools [0, (step+1)//compress_ratio); delta = delta_multiplier * calibrated_score_error (frozen); qsa_score_err requires max_abs(cand_score - ref_score) <= score_err_bound_multiplier * calibrated_score_error over visible pools; a swapped block is allowed iff both dropped and added blocks' reference scores lie within delta of tau (exact ties count as near-ties); incomplete-tail cell membership in indexer_sel must be exact"
   },
   "planted_bugs": {
     "min_failure_ratio": 10.0,
@@ -93,37 +100,93 @@
       {
         "name": "ple_dropped",
         "description": "PLE output omitted from layer 1 residual",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": true,
+        "expected_criteria": [
+          "ple_gated_value_rel_rms_max",
+          "ple_conv_out_rel_rms_max",
+          "hc_stream_rel_rms_max",
+          "result_norm_rel_rms_max",
+          "logit_rel_rms_max",
+          "kl_max",
+          "kl_mean"
+        ]
       },
       {
         "name": "hc_streams_swapped",
         "description": "Two hyper-connection residual streams swapped",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": true,
+        "expected_criteria": [
+          "hc_stream_rel_rms_max",
+          "result_norm_rel_rms_max",
+          "logit_rel_rms_max",
+          "kl_max",
+          "kl_mean"
+        ]
       },
       {
         "name": "ple_history_off_by_one",
         "description": "PLE n-gram history shifted by one position",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": false,
+        "expected_criteria": [
+          "ple_rows_exact",
+          "ple_embd_rel_rms_max",
+          "hc_stream_rel_rms_max",
+          "logit_rel_rms_max",
+          "kl_max",
+          "kl_mean"
+        ]
       },
       {
         "name": "history_carried_across_eos",
         "description": "PLE n-gram history not reset across <|endoftext|> (248044)",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": false,
+        "expected_criteria": [
+          "ple_rows_exact",
+          "ple_embd_rel_rms_max",
+          "hc_stream_rel_rms_max",
+          "logit_rel_rms_max",
+          "kl_max",
+          "kl_mean"
+        ]
       },
       {
         "name": "wrong_rope_section",
         "description": "M-RoPE / IMRoPE dimension section misconfigured",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": true,
+        "expected_criteria": [
+          "hc_stream_rel_rms_max",
+          "result_norm_rel_rms_max",
+          "logit_rel_rms_max",
+          "kl_max",
+          "kl_mean"
+        ]
       },
       {
         "name": "tail_block_off_by_one",
         "description": "QSA incomplete-tail block membership off by one cell",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": false,
+        "expected_criteria": [
+          "qsa_selection"
+        ]
       },
       {
         "name": "expert_down_wrong_row",
         "description": "One routed expert down projection read from the wrong row",
-        "expected_outcome": "FAIL"
+        "expected_outcome": "FAIL",
+        "require_continuous": true,
+        "expected_criteria": [
+          "hc_stream_rel_rms_max",
+          "result_norm_rel_rms_max",
+          "logit_rel_rms_max",
+          "kl_max",
+          "kl_mean"
+        ]
       }
     ]
   }

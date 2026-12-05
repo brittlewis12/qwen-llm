@@ -35,10 +35,11 @@ target/qwen4-oracle/bin/qwen4_oracle \
 target/qwen4-oracle/bin/qwen4_oracle --backend cpu --capture-default \
   --tokens-file forced-ids.txt "$MODEL" out/cpu_cap.bin
 
-# Filtered positions (inclusive ranges supported for both --steps and --logit-steps):
+# Filtered positions for v3 frontier (inclusive ranges supported for both --steps and --logit-steps;
+# covers 0-3, 8-10, <|endoftext|> 248044@59 + two successors, 2045-2060, 4090-4100, and last 4308):
 target/qwen4-oracle/bin/qwen4_oracle --capture-default \
-  --steps 0-3,8-10,2045-2060,4090-4100 \
-  --logit-steps 0-3,8-10,2045-2060,4090-4100 \
+  --steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
+  --logit-steps 0-3,8-10,59-61,2045-2060,4090-4100,4308 \
   --tokens-file forced-ids-v3.txt "$MODEL" out/v3_metal.bin
 ```
 
@@ -65,17 +66,46 @@ of `ple_embd` so the native side can compare against the exact 16 row IDs
 llama.cpp hashed and gathered. Any missing `(position, layer, name, shape)`
 record fails the run.
 
-## Formats and comparison
+## Canonical QSA record forms for native exports
+
+In serial single-sequence decode at zero-based position `step` with
+`compress_ratio = 4` and `k_blocks = 512`, `visible_pools = (step + 1) // 4`,
+`visible_cells = step + 1`, and the incomplete tail is
+`[visible_pools * 4, ..., step]` (0 to 3 cells, disjoint from all complete
+pools). `compare_captures.py` canonicalizes QSA records to the visible range so
+native exports may use their natural unpadded shapes:
+
+- `indexer_top_k-<il>`: `I32`, 1-D `[N, 1, 1, 1]`, **no duplicate indices**,
+  all entries `>= 0`. Canonicalized to the visible subset
+  `{b | 0 <= b < visible_pools}`, which must have exact cardinality
+  `min(visible_pools, 512)`. Native may export natural unpadded
+  `N = min(visible_pools, 512)`.
+- `indexer_sel-<il>`: either `F32`/`F16` 1-D `[M, 1, 1, 1]` with `M >= step + 1`
+  (values strictly `0.0` selected or `-inf` masked, with all padded entries
+  `[step + 1:]` equal to `-inf`), or `I32` 1-D `[K, 1, 1, 1]` of unique
+  selected cell indices in `[0, step]`. Canonicalized to the selected cell set
+  in `[0, step]`, which must equal the exact union of the 4 cells per selected
+  visible pool plus every incomplete-tail cell `[visible_pools * 4 .. step]`.
+- `indexer_score-<il>`: `F32`/`F16`, 1-D `[P, 1, 1, 1]` with
+  `P >= visible_pools`. Only finite floats or `-inf` are permitted (`NaN` and
+  `+inf` fail). Visible entries `[:visible_pools]` must be finite; any padded
+  entries `[visible_pools:]` must be `-inf`. Canonicalized to `arr[:visible_pools]`
+  in F64. May be captured inline in `.captures` or in a separate score file
+  passed via `--ref-scores` / `--cand-scores`.
+
+## Formats, P1 gate, and planted-bug verification
 
 `GLMREF01` (logits), `GLMCAP01` (captures), and `OUTPUT.manifest.json` follow
 the exact little-endian formats documented in `scripts/reference/glm53/README.md`.
 
-Compare two capture sets (or two logits-only runs with `--logits-only`) using:
-
 ```sh
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
 uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \
-  --gate scripts/reference/qwen4/p1-bounds.json \
+  --gate scripts/reference/qwen4/p1-bounds.json --corpus v3_frontier \
   --ref-scores REF_SCORES.captures --cand-scores CAND_SCORES.captures
 uv run scripts/reference/qwen4/verify_planted_bugs.py --manifest cases.json
 ```
+
+Gate exit codes: `0` = `PASS`, `1` = `FAIL`, `2` = structural error,
+`3` = `INCOMPLETE` (returned for `--logits-only --gate` or whenever a required
+frozen calibration value such as `calibrated_score_error` is `null`).

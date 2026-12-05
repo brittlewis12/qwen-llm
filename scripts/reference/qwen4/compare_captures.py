@@ -3,42 +3,49 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy"]
 # ///
-"""Strict comparison tool for Qwen4 / GLM same-artifact oracle outputs.
+"""Strict comparison and P1 gate tool for Qwen4 / GLM same-artifact oracle outputs.
 
 Compares a reference run and a candidate run written in GLMREF01 (logits) and
 GLMCAP01 (named graph tensor captures) formats:
 
-- Structural checks (always fatal): matching vocab, token count, token IDs,
-  strictly matching capture record keys (step, layer, occurrence, name),
-  matching shapes and compatible dtypes, finite floats (except 0.0 / -inf
-  selection masks).
-- Logits: full-vocabulary KL(ref || cand), worst-row and percentile absolute
-  logit errors (both per-row max and all-entry), relative RMS error, top-1
-  agreement, reference margin at every disagreement, and reference-logit regret
-  of the candidate's argmax choice.
-- Captures: max abs and relative RMS error per record (with per-HC-stream
-  breakdown for l_last), exact ordered comparison for integer records (such as
-  ple_rows), exact unordered set comparison for indexer_top_k, and exact
-  selected-cell comparison for indexer_sel masks.
+- Structural checks (always fatal, exit 2): matching vocab, step set, token IDs,
+  strictly matching capture record keys (step, layer, occurrence, name), valid
+  dtypes, exact shapes (with visible-range canonicalization for QSA records
+  indexer_top_k, indexer_sel, and indexer_score), duplicate-free top-k indices,
+  and finite floats (scores allow finite or -inf only; NaN / +inf fail).
+- Streaming logits comparison: reads GLMREF01 row by row (O(vocab) RAM) and
+  reports full-vocabulary KL(ref || cand) in F64, worst-row and percentile
+  absolute logit errors, relative RMS, top-1 agreement, reference margin at
+  every disagreement, and reference-logit regret.
+- Gate mode (--gate BOUNDS):
+  - Enforces corpus ID hash and exact filtered_steps x capture_points coverage.
+  - Evaluates all serial bounds (KL max/mean, logit rel RMS, top-1 margin rule,
+    per-HC-stream l_last rel RMS, ple_embd, ple_gate, ple_gated_value,
+    ple_conv_out, result_norm, exact ple_rows, QSA selection + qsa_score_err
+    against the frozen calibrated_score_error in BOUNDS).
+  - Never lets a candidate calibrate its own QSA delta; returns INCOMPLETE
+    (exit 3) when --logits-only is used or when calibrated_score_error is null
+    and required. Exits 0 only on full PASS, 1 on FAIL, 2 on structural error.
 
 Usage:
   uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin
   uv run scripts/reference/qwen4/compare_captures.py --logits-only REF.bin CAND.bin
-  uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin --gate scripts/reference/qwen4/p1-bounds.json
-  uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin --gate BOUNDS.json \
+  uv run scripts/reference/qwen4/compare_captures.py REF.bin CAND.bin \\
+      --gate scripts/reference/qwen4/p1-bounds.json --corpus v3_frontier \\
       --ref-scores REF_SCORES.captures --cand-scores CAND_SCORES.captures --json out.json
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -48,6 +55,18 @@ DTYPES: dict[int, np.dtype] = {
     26: np.dtype("<i4"),  # GGML_TYPE_I32
 }
 DTYPE_NAMES: dict[int, str] = {0: "F32", 1: "F16", 26: "I32"}
+QSA_CANONICAL_NAMES = frozenset({"indexer_top_k", "indexer_sel", "indexer_score"})
+
+# Streaming quantile thresholds for all-entry abs logit errors
+EXACT_ENTRY_LIMIT = 25_000_000  # <= 100 MiB exact buffer
+HIST_BINS = 65_536
+HIST_LOG_MIN = -12.0  # 1e-12
+HIST_LOG_MAX = 6.0    # 1e6
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_STRUCTURAL = 2
+EXIT_INCOMPLETE = 3
 
 
 class ComparisonError(RuntimeError):
@@ -76,12 +95,7 @@ def _read_exact(f, n: int, what: str, path: Path) -> bytes:
     return data
 
 
-def read_logits(path: Path) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
-    """Read a GLMREF01 logits file -> (vocab, positions[count], tokens[count], logits[count, vocab] f32).
-
-    Accepts both contiguous (0..count-1) and filtered step sets as long as
-    recorded positions are strictly increasing.
-    """
+def _open_logits_header(path: Path) -> tuple[int, int]:
     if not path.is_file():
         raise ComparisonError(f"missing logits file: {path}")
     file_size = path.stat().st_size
@@ -90,32 +104,52 @@ def read_logits(path: Path) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
         if magic != b"GLMREF01":
             raise ComparisonError(f"{path}: expected magic GLMREF01, got {magic!r}")
         vocab, count = struct.unpack("<II", _read_exact(f, 8, "header", path))
-        if vocab == 0 or count == 0:
-            raise ComparisonError(f"{path}: empty logits file (vocab={vocab}, count={count})")
-        row_bytes = 8 + 4 * vocab
-        expected_size = 16 + count * row_bytes
-        if file_size != expected_size:
-            raise ComparisonError(
-                f"{path}: file size {file_size} does not match expected {expected_size} "
-                f"(vocab={vocab}, count={count})"
-            )
-        positions = np.empty(count, dtype=np.uint32)
-        tokens = np.empty(count, dtype=np.uint32)
-        logits = np.empty((count, vocab), dtype=np.float32)
+    if vocab == 0 or count == 0:
+        raise ComparisonError(f"{path}: empty logits file (vocab={vocab}, count={count})")
+    expected_size = 16 + count * (8 + 4 * vocab)
+    if file_size != expected_size:
+        raise ComparisonError(
+            f"{path}: file size {file_size} does not match expected {expected_size} "
+            f"(vocab={vocab}, count={count})"
+        )
+    return vocab, count
+
+
+def iter_logits_rows(path: Path) -> tuple[int, int, Iterator[tuple[int, int, np.ndarray]]]:
+    """Validate header and return (vocab, count, row_iterator) streaming one row at a time."""
+    vocab, count = _open_logits_header(path)
+
+    def _gen() -> Iterator[tuple[int, int, np.ndarray]]:
         prev_pos = -1
-        for i in range(count):
-            pos, token = struct.unpack("<II", _read_exact(f, 8, f"row {i} header", path))
-            if int(pos) <= prev_pos:
-                raise ComparisonError(
-                    f"{path}: row {i} has non-increasing position {pos} after {prev_pos}"
-                )
-            prev_pos = int(pos)
-            positions[i] = pos
-            tokens[i] = token
-            row = np.frombuffer(_read_exact(f, 4 * vocab, f"row {i} logits", path), dtype="<f4")
-            if not np.all(np.isfinite(row)):
-                raise ComparisonError(f"{path}: non-finite logits at position {pos}")
-            logits[i] = row
+        with path.open("rb") as f:
+            f.seek(16)
+            for i in range(count):
+                pos, token = struct.unpack("<II", _read_exact(f, 8, f"row {i} header", path))
+                if int(pos) <= prev_pos:
+                    raise ComparisonError(
+                        f"{path}: row {i} has non-increasing position {pos} after {prev_pos}"
+                    )
+                prev_pos = int(pos)
+                row = np.frombuffer(
+                    _read_exact(f, 4 * vocab, f"row {i} logits", path), dtype="<f4"
+                ).copy()
+                if not np.all(np.isfinite(row)):
+                    raise ComparisonError(f"{path}: non-finite logits at position {pos}")
+                yield int(pos), int(token), row
+
+    return vocab, count, _gen()
+
+
+def read_logits(path: Path) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Read a GLMREF01 logits file -> (vocab, positions[count], tokens[count], logits[count, vocab] f32)."""
+    vocab, count, gen = iter_logits_rows(path)
+    positions = np.empty(count, dtype=np.uint32)
+    tokens = np.empty(count, dtype=np.uint32)
+    logits = np.empty((count, vocab), dtype=np.float32)
+    for i, (pos, token, row) in enumerate(gen):
+        positions[i] = pos
+        tokens[i] = token
+        logits[i] = row
     return vocab, positions, tokens, logits
 
 
@@ -184,43 +218,123 @@ def _rel_rms(ref: np.ndarray, cand: np.ndarray) -> tuple[float, float]:
     return max_abs, rel_rms
 
 
+class _StreamingEntryQuantiles:
+    """Exact percentiles up to EXACT_ENTRY_LIMIT entries, else 65,536-bin log-histogram."""
+
+    def __init__(self, total_entries: int) -> None:
+        self.total = total_entries
+        self.exact = total_entries <= EXACT_ENTRY_LIMIT
+        self.max_val = 0.0
+        if self.exact:
+            self._buf = np.empty(total_entries, dtype=np.float32)
+            self._offset = 0
+        else:
+            self._zeros = 0
+            self._underflow = 0
+            self._overflow = 0
+            self._hist = np.zeros(HIST_BINS, dtype=np.int64)
+            self._scale = HIST_BINS / (HIST_LOG_MAX - HIST_LOG_MIN)
+
+    def update(self, abs_diff: np.ndarray) -> None:
+        if abs_diff.size == 0:
+            return
+        row_max = float(np.max(abs_diff))
+        if row_max > self.max_val:
+            self.max_val = row_max
+        if self.exact:
+            n = abs_diff.size
+            self._buf[self._offset : self._offset + n] = abs_diff.astype(np.float32, copy=False)
+            self._offset += n
+            return
+        zero_mask = abs_diff == 0.0
+        self._zeros += int(np.count_nonzero(zero_mask))
+        pos = abs_diff[~zero_mask]
+        if pos.size == 0:
+            return
+        logs = np.log10(pos)
+        under = logs < HIST_LOG_MIN
+        over = logs >= HIST_LOG_MAX
+        self._underflow += int(np.count_nonzero(under))
+        self._overflow += int(np.count_nonzero(over))
+        mid = logs[~(under | over)]
+        if mid.size:
+            bins = np.floor((mid - HIST_LOG_MIN) * self._scale).astype(np.int64)
+            bins = np.clip(bins, 0, HIST_BINS - 1)
+            self._hist += np.bincount(bins, minlength=HIST_BINS)
+
+    def quantiles(self) -> dict[str, float]:
+        if self.exact:
+            arr = self._buf[: self._offset]
+            return {
+                "p50": float(np.percentile(arr, 50)),
+                "p95": float(np.percentile(arr, 95)),
+                "p99": float(np.percentile(arr, 99)),
+                "p999": float(np.percentile(arr, 99.9)),
+                "max": self.max_val,
+            }
+        cdf = np.cumsum(self._hist)
+
+        def _q(pct: float) -> float:
+            target = (pct / 100.0) * self.total
+            if target <= self._zeros:
+                return 0.0
+            rem = target - self._zeros
+            if rem <= self._underflow:
+                return 10.0 ** HIST_LOG_MIN
+            rem -= self._underflow
+            if rem > int(cdf[-1]):
+                return self.max_val
+            idx = int(np.searchsorted(cdf, rem, side="left"))
+            idx = min(idx, HIST_BINS - 1)
+            log_center = HIST_LOG_MIN + (idx + 0.5) / self._scale
+            return min(10.0 ** log_center, self.max_val)
+
+        return {
+            "p50": _q(50.0),
+            "p95": _q(95.0),
+            "p99": _q(99.0),
+            "p999": _q(99.9),
+            "max": self.max_val,
+        }
+
+
 def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
-    ref_vocab, ref_positions, ref_tokens, ref_logits = read_logits(ref_path)
-    cand_vocab, cand_positions, cand_tokens, cand_logits = read_logits(cand_path)
+    ref_vocab, ref_count, ref_iter = iter_logits_rows(ref_path)
+    cand_vocab, cand_count, cand_iter = iter_logits_rows(cand_path)
     if ref_vocab != cand_vocab:
         raise ComparisonError(f"vocab mismatch: ref={ref_vocab} cand={cand_vocab}")
-    if len(ref_positions) != len(cand_positions) or not np.array_equal(ref_positions, cand_positions):
-        ref_set = set(int(x) for x in ref_positions.tolist())
-        cand_set = set(int(x) for x in cand_positions.tolist())
-        missing = sorted(ref_set - cand_set)
-        extra = sorted(cand_set - ref_set)
+    if ref_count != cand_count:
         raise ComparisonError(
-            f"logit step-set mismatch: ref_count={len(ref_positions)} cand_count={len(cand_positions)} "
-            f"missing_from_cand={missing[:10]} extra_in_cand={extra[:10]}"
-        )
-    if not np.array_equal(ref_tokens, cand_tokens):
-        mismatches = np.flatnonzero(ref_tokens != cand_tokens)
-        idx = int(mismatches[0])
-        raise ComparisonError(
-            f"token ID mismatch at position {int(ref_positions[idx])}: "
-            f"ref={int(ref_tokens[idx])} cand={int(cand_tokens[idx])}"
+            f"logit step-set mismatch: ref_count={ref_count} cand_count={cand_count}"
         )
 
-    count = len(ref_tokens)
+    count = ref_count
+    positions = np.empty(count, dtype=np.uint32)
+    tokens = np.empty(count, dtype=np.uint32)
     per_pos: list[dict[str, Any]] = []
     disagreements: list[dict[str, Any]] = []
     kl_vals = np.empty(count, dtype=np.float64)
     row_max_abs = np.empty(count, dtype=np.float64)
     row_rel_rms = np.empty(count, dtype=np.float64)
     regret_vals = np.empty(count, dtype=np.float64)
-    abs_diffs_all = np.empty((count, ref_vocab), dtype=np.float32)
+    entry_q = _StreamingEntryQuantiles(count * ref_vocab)
 
-    for i in range(count):
-        step = int(ref_positions[i])
-        r = ref_logits[i].astype(np.float64)
-        c = cand_logits[i].astype(np.float64)
-        diff = np.abs(c - r)
-        abs_diffs_all[i] = diff.astype(np.float32)
+    for i, ((r_pos, r_tok, r_row), (c_pos, c_tok, c_row)) in enumerate(zip(ref_iter, cand_iter)):
+        if r_pos != c_pos:
+            raise ComparisonError(
+                f"logit step-set mismatch at row {i}: ref_pos={r_pos} cand_pos={c_pos}"
+            )
+        if r_tok != c_tok:
+            raise ComparisonError(
+                f"token ID mismatch at position {r_pos}: ref={r_tok} cand={c_tok}"
+            )
+        positions[i] = r_pos
+        tokens[i] = r_tok
+
+        r = r_row.astype(np.float64)
+        c = c_row.astype(np.float64)
+        abs_diff = np.abs(c - r)
+        entry_q.update(abs_diff)
 
         max_abs, rel_rms = _rel_rms(r, c)
         p = _log_softmax_f64(r)
@@ -231,7 +345,6 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
 
         ref_top1 = int(np.argmax(r))
         cand_top1 = int(np.argmax(c))
-        # Reference margin: ref[top1] - ref[top2].
         top2 = np.partition(r, -2)[-2:]
         ref_margin = float(top2[1] - top2[0])
         regret = float(r[ref_top1] - r[cand_top1])
@@ -242,8 +355,8 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
         regret_vals[i] = regret
 
         entry = {
-            "step": step,
-            "token_id": int(ref_tokens[i]),
+            "step": r_pos,
+            "token_id": r_tok,
             "kl": kl,
             "max_abs": max_abs,
             "rel_rms": rel_rms,
@@ -259,8 +372,8 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
             cand_margin = float(cand_top2[1] - cand_top2[0])
             disagreements.append(
                 {
-                    "step": step,
-                    "token_id": int(ref_tokens[i]),
+                    "step": r_pos,
+                    "token_id": r_tok,
                     "ref_top1": ref_top1,
                     "cand_top1": cand_top1,
                     "ref_margin": ref_margin,
@@ -271,16 +384,16 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
                 }
             )
 
-    flat_abs = abs_diffs_all.ravel()
     agree_count = count - len(disagreements)
-    worst_kl_step = int(ref_positions[int(np.argmax(kl_vals))])
-    worst_abs_step = int(ref_positions[int(np.argmax(row_max_abs))])
-    worst_rms_step = int(ref_positions[int(np.argmax(row_rel_rms))])
+    worst_kl_step = int(positions[int(np.argmax(kl_vals))])
+    worst_abs_step = int(positions[int(np.argmax(row_max_abs))])
+    worst_rms_step = int(positions[int(np.argmax(row_rel_rms))])
 
     return {
         "vocab": ref_vocab,
         "count": count,
-        "positions": [int(x) for x in ref_positions.tolist()],
+        "positions": [int(x) for x in positions.tolist()],
+        "tokens": [int(x) for x in tokens.tolist()],
         "kl": {
             "max": float(np.max(kl_vals)),
             "mean": float(np.mean(kl_vals)),
@@ -297,13 +410,7 @@ def compare_logits(ref_path: Path, cand_path: Path) -> dict[str, Any]:
             "p99": float(np.percentile(row_max_abs, 99)),
             "worst_step": worst_abs_step,
         },
-        "entry_abs": {
-            "p50": float(np.percentile(flat_abs, 50)),
-            "p95": float(np.percentile(flat_abs, 95)),
-            "p99": float(np.percentile(flat_abs, 99)),
-            "p999": float(np.percentile(flat_abs, 99.9)),
-            "max": float(np.max(flat_abs)),
-        },
+        "entry_abs": entry_q.quantiles(),
         "rel_rms": {
             "max": float(np.max(row_rel_rms)),
             "mean": float(np.mean(row_rel_rms)),
@@ -333,16 +440,195 @@ def _format_key(key: tuple[int, int, int, str]) -> str:
     return f"(step={step}, {lname}, occ={occ})"
 
 
-def _compare_capture_pair(ref: CaptureRecord, cand: CaptureRecord) -> dict[str, Any]:
-    if ref.ne != cand.ne:
-        raise ComparisonError(
-            f"shape mismatch at {_format_key(ref.key)}: ref={ref.ne} cand={cand.ne}"
+def _visible_pools(step: int, compress_ratio: int = 4) -> int:
+    return (step + 1) // compress_ratio
+
+
+def _canonical_topk(
+    rec: CaptureRecord,
+    *,
+    role: str,
+    compress_ratio: int = 4,
+    k_blocks: int = 512,
+    strict_raise: bool = True,
+) -> tuple[set[int], str | None]:
+    """Validate and canonicalize indexer_top_k to the visible pool set [0, visible_pools)."""
+    if rec.ggml_type != 26:
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: expected I32 for indexer_top_k")
+    if rec.ne[1:] != (1, 1, 1):
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_top_k must be 1-D, got {rec.ne}")
+    vals = [int(x) for x in rec.data.tolist()]
+    if any(v < 0 for v in vals):
+        msg = f"{role} {_format_key(rec.key)}: negative index in indexer_top_k"
+        if strict_raise:
+            raise ComparisonError(msg)
+        return set(), msg
+    if len(set(vals)) != len(vals):
+        msg = (
+            f"{role} {_format_key(rec.key)}: duplicate indices in indexer_top_k "
+            f"(unique={len(set(vals))} != size={len(vals)})"
         )
-    if ref.ggml_type != cand.ggml_type:
-        raise ComparisonError(
-            f"dtype mismatch at {_format_key(ref.key)}: "
-            f"ref={DTYPE_NAMES[ref.ggml_type]} cand={DTYPE_NAMES[cand.ggml_type]}"
+        if strict_raise:
+            raise ComparisonError(msg)
+        return set(), msg
+    n_vis = _visible_pools(rec.step, compress_ratio)
+    expected_k = min(n_vis, k_blocks)
+    vis = {v for v in vals if 0 <= v < n_vis}
+    if len(vis) != expected_k:
+        msg = (
+            f"{role} {_format_key(rec.key)}: expected {expected_k} unique visible pools "
+            f"in [0, {n_vis}), got {len(vis)}"
         )
+        if strict_raise:
+            raise ComparisonError(msg)
+        return vis, msg
+    return vis, None
+
+
+def _canonical_sel(
+    rec: CaptureRecord,
+    *,
+    role: str,
+    strict_raise: bool = True,
+) -> tuple[set[int], str | None]:
+    """Validate and canonicalize indexer_sel to selected cells in [0, step]."""
+    if rec.ne[1:] != (1, 1, 1):
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_sel must be 1-D, got {rec.ne}")
+    n_cells = rec.step + 1
+    if rec.ggml_type in (0, 1):
+        arr = rec.data.astype(np.float64)
+        if arr.size < n_cells:
+            raise ComparisonError(
+                f"{role} {_format_key(rec.key)}: indexer_sel length {arr.size} < visible cells {n_cells}"
+            )
+        if not np.all((arr == 0.0) | np.isneginf(arr)):
+            raise ComparisonError(
+                f"{role} {_format_key(rec.key)}: indexer_sel mask must contain only 0.0 and -inf"
+            )
+        if arr.size > n_cells and not np.all(np.isneginf(arr[n_cells:])):
+            bad = [int(i) + n_cells for i in np.flatnonzero(arr[n_cells:] == 0.0)[:8].tolist()]
+            msg = f"{role} {_format_key(rec.key)}: indexer_sel enables future/padded cells {bad}"
+            if strict_raise:
+                raise ComparisonError(msg)
+            return {int(i) for i in np.flatnonzero(arr == 0.0).tolist()}, msg
+        return {int(i) for i in np.flatnonzero(arr[:n_cells] == 0.0).tolist()}, None
+    if rec.ggml_type == 26:
+        vals = [int(x) for x in rec.data.tolist()]
+        if len(set(vals)) != len(vals):
+            msg = f"{role} {_format_key(rec.key)}: duplicate cell indices in I32 indexer_sel"
+            if strict_raise:
+                raise ComparisonError(msg)
+            return set(vals), msg
+        bad = [v for v in vals if v < 0 or v >= n_cells]
+        if bad:
+            msg = f"{role} {_format_key(rec.key)}: out-of-range cell indices {bad[:8]} for step {rec.step}"
+            if strict_raise:
+                raise ComparisonError(msg)
+            return set(vals), msg
+        return set(vals), None
+    raise ComparisonError(f"{role} {_format_key(rec.key)}: unsupported dtype for indexer_sel")
+
+
+def _canonical_score(
+    rec: CaptureRecord,
+    *,
+    role: str,
+    compress_ratio: int = 4,
+) -> np.ndarray:
+    """Validate and canonicalize indexer_score to finite F64 vector of length visible_pools.
+
+    Scores may be finite or -inf only; NaN or +inf ALWAYS raise ComparisonError.
+    Visible entries [0, visible_pools) must be finite; padded entries [visible_pools:] must be -inf.
+    """
+    if rec.ggml_type not in (0, 1):
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_score must be F32 or F16")
+    if rec.ne[1:] != (1, 1, 1):
+        raise ComparisonError(f"{role} {_format_key(rec.key)}: indexer_score must be 1-D, got {rec.ne}")
+    arr = rec.data.astype(np.float64)
+    if np.any(np.isnan(arr)) or np.any(np.isposinf(arr)):
+        raise ComparisonError(
+            f"{role} {_format_key(rec.key)}: indexer_score contains NaN or +inf (only finite or -inf allowed)"
+        )
+    n_vis = _visible_pools(rec.step, compress_ratio)
+    if arr.size < n_vis:
+        raise ComparisonError(
+            f"{role} {_format_key(rec.key)}: indexer_score length {arr.size} < visible_pools {n_vis}"
+        )
+    vis = arr[:n_vis]
+    if n_vis > 0 and not np.all(np.isfinite(vis)):
+        raise ComparisonError(
+            f"{role} {_format_key(rec.key)}: visible pool(s) in [0, {n_vis}) have -inf score"
+        )
+    if arr.size > n_vis and not np.all(np.isneginf(arr[n_vis:])):
+        raise ComparisonError(
+            f"{role} {_format_key(rec.key)}: padded pool(s) >= {n_vis} have finite score (expected -inf)"
+        )
+    return vis
+
+
+def _annotate_topk_scores(
+    ref_vis_blocks: set[int],
+    cand_vis_blocks: set[int],
+    ref_vis_scores: np.ndarray,
+    k_blocks: int = 512,
+) -> dict[str, Any]:
+    """Summarize canonical visible reference indexer_score values around a top-k disagreement."""
+    n_vis = ref_vis_scores.size
+    visible_indices = set(range(n_vis))
+    ref_visible = sorted(ref_vis_blocks & visible_indices)
+    unselected_visible = sorted(visible_indices - ref_vis_blocks)
+
+    missing = sorted(ref_vis_blocks - cand_vis_blocks)
+    extra = sorted(cand_vis_blocks - ref_vis_blocks)
+
+    ref_min_sel = float(min(ref_vis_scores[b] for b in ref_visible)) if ref_visible else float("nan")
+    ref_max_unsel = (
+        float(max(ref_vis_scores[b] for b in unselected_visible)) if unselected_visible else float("-inf")
+    )
+    tau = float(np.sort(ref_vis_scores)[-k_blocks]) if n_vis >= k_blocks else ref_min_sel
+    cutoff_margin = (
+        float(ref_min_sel - ref_max_unsel)
+        if math.isfinite(ref_min_sel) and math.isfinite(ref_max_unsel)
+        else float("nan")
+    )
+    missing_scores = [{"block": b, "ref_score": float(ref_vis_scores[b])} for b in missing]
+    extra_scores = [{"block": b, "ref_score": float(ref_vis_scores[b])} for b in extra]
+    missing_vals = [float(ref_vis_scores[b]) for b in missing]
+    extra_vals = [float(ref_vis_scores[b]) for b in extra]
+    max_swap_gap = (
+        float(max(missing_vals) - min(extra_vals))
+        if missing_vals and extra_vals
+        else float("nan")
+    )
+    return {
+        "visible_pools": n_vis,
+        "tau": tau,
+        "ref_min_selected_score": ref_min_sel,
+        "ref_max_unselected_score": ref_max_unsel,
+        "ref_cutoff_margin": cutoff_margin,
+        "max_swap_score_gap": max_swap_gap,
+        "missing_block_scores": missing_scores[:12],
+        "extra_block_scores": extra_scores[:12],
+    }
+
+
+def _compare_capture_pair(
+    ref: CaptureRecord,
+    cand: CaptureRecord,
+    *,
+    compress_ratio: int = 4,
+    k_blocks: int = 512,
+) -> dict[str, Any]:
+    if ref.name not in QSA_CANONICAL_NAMES:
+        if ref.ne != cand.ne:
+            raise ComparisonError(
+                f"shape mismatch at {_format_key(ref.key)}: ref={ref.ne} cand={cand.ne}"
+            )
+        if ref.ggml_type != cand.ggml_type:
+            raise ComparisonError(
+                f"dtype mismatch at {_format_key(ref.key)}: "
+                f"ref={DTYPE_NAMES[ref.ggml_type]} cand={DTYPE_NAMES[cand.ggml_type]}"
+            )
 
     base_entry: dict[str, Any] = {
         "step": ref.step,
@@ -352,82 +638,75 @@ def _compare_capture_pair(ref: CaptureRecord, cand: CaptureRecord) -> dict[str, 
         "dtype": DTYPE_NAMES[ref.ggml_type],
         "ne": list(ref.ne),
     }
+    if ref.ne != cand.ne:
+        base_entry["cand_ne"] = list(cand.ne)
+    if ref.ggml_type != cand.ggml_type:
+        base_entry["cand_dtype"] = DTYPE_NAMES[cand.ggml_type]
 
-    # Unordered integer set: indexer_top_k
+    # 1. indexer_top_k: duplicate-free, canonicalized to visible pools [0, visible_pools)
     if ref.name == "indexer_top_k":
-        if ref.ggml_type != 26:
-            raise ComparisonError(f"{_format_key(ref.key)}: expected I32 for indexer_top_k")
-        r_sorted = np.sort(ref.data)
-        c_sorted = np.sort(cand.data)
-        exact = bool(np.array_equal(r_sorted, c_sorted))
-        r_set = set(int(x) for x in ref.data.tolist())
-        c_set = set(int(x) for x in cand.data.tolist())
-        missing = sorted(r_set - c_set)
-        extra = sorted(c_set - r_set)
+        r_vis, _ = _canonical_topk(
+            ref, role="reference", compress_ratio=compress_ratio, k_blocks=k_blocks, strict_raise=True
+        )
+        c_vis, cand_err = _canonical_topk(
+            cand, role="candidate", compress_ratio=compress_ratio, k_blocks=k_blocks, strict_raise=False
+        )
+        missing = sorted(r_vis - c_vis)
+        extra = sorted(c_vis - r_vis)
+        exact = (cand_err is None) and (len(missing) == 0) and (len(extra) == 0)
         base_entry.update(
             {
                 "kind": "unordered_int_set",
                 "exact_match": exact,
-                "count": int(ref.data.size),
+                "visible_pools": _visible_pools(ref.step, compress_ratio),
+                "count": len(r_vis),
                 "missing_count": len(missing),
                 "extra_count": len(extra),
                 "missing_sample": missing[:8],
                 "extra_sample": extra[:8],
+                "validation_error": cand_err,
             }
         )
         return base_entry
 
-    # Selection mask / indices: indexer_sel
+    # 2. indexer_sel: canonicalized to selected cells in [0, step]
     if ref.name == "indexer_sel":
-        if ref.ggml_type in (0, 1):
-            r64 = ref.data.astype(np.float64)
-            c64 = cand.data.astype(np.float64)
-            r_valid = np.all((r64 == 0.0) | np.isneginf(r64))
-            c_valid = np.all((c64 == 0.0) | np.isneginf(c64))
-            if not r_valid or not c_valid:
-                raise ComparisonError(
-                    f"{_format_key(ref.key)}: indexer_sel mask must contain only 0.0 and -inf"
-                )
-            r_sel = set(int(i) for i in np.flatnonzero(r64 == 0.0).tolist())
-            c_sel = set(int(i) for i in np.flatnonzero(c64 == 0.0).tolist())
-            missing = sorted(r_sel - c_sel)
-            extra = sorted(c_sel - r_sel)
-            exact = (len(missing) == 0 and len(extra) == 0)
-            base_entry.update(
-                {
-                    "kind": "selection_mask",
-                    "exact_match": exact,
-                    "ref_selected": len(r_sel),
-                    "cand_selected": len(c_sel),
-                    "missing_count": len(missing),
-                    "extra_count": len(extra),
-                    "missing_sample": missing[:8],
-                    "extra_sample": extra[:8],
-                }
-            )
-            return base_entry
-        if ref.ggml_type == 26:
-            r_sorted = np.sort(ref.data)
-            c_sorted = np.sort(cand.data)
-            exact = bool(np.array_equal(r_sorted, c_sorted))
-            r_set = set(int(x) for x in ref.data.tolist())
-            c_set = set(int(x) for x in cand.data.tolist())
-            missing = sorted(r_set - c_set)
-            extra = sorted(c_set - r_set)
-            base_entry.update(
-                {
-                    "kind": "unordered_int_set",
-                    "exact_match": exact,
-                    "count": int(ref.data.size),
-                    "missing_count": len(missing),
-                    "extra_count": len(extra),
-                    "missing_sample": missing[:8],
-                    "extra_sample": extra[:8],
-                }
-            )
-            return base_entry
+        r_sel, _ = _canonical_sel(ref, role="reference", strict_raise=True)
+        c_sel, cand_err = _canonical_sel(cand, role="candidate", strict_raise=False)
+        missing = sorted(r_sel - c_sel)
+        extra = sorted(c_sel - r_sel)
+        exact = (cand_err is None) and (len(missing) == 0) and (len(extra) == 0)
+        base_entry.update(
+            {
+                "kind": "selection_mask",
+                "exact_match": exact,
+                "ref_selected": len(r_sel),
+                "cand_selected": len(c_sel),
+                "missing_count": len(missing),
+                "extra_count": len(extra),
+                "missing_sample": missing[:8],
+                "extra_sample": extra[:8],
+                "validation_error": cand_err,
+            }
+        )
+        return base_entry
 
-    # Ordered integer records (e.g., ple_rows)
+    # 3. indexer_score (inline capture): finite or -inf only, canonicalized to [0, visible_pools)
+    if ref.name == "indexer_score":
+        r_vis = _canonical_score(ref, role="reference", compress_ratio=compress_ratio)
+        c_vis = _canonical_score(cand, role="candidate", compress_ratio=compress_ratio)
+        max_abs, rel_rms = _rel_rms(r_vis, c_vis)
+        base_entry.update(
+            {
+                "kind": "score",
+                "visible_pools": int(r_vis.size),
+                "max_abs": max_abs,
+                "rel_rms": rel_rms,
+            }
+        )
+        return base_entry
+
+    # 4. Ordered integer records (e.g., ple_rows)
     if ref.ggml_type == 26:
         diff_idx = np.flatnonzero(ref.data != cand.data)
         exact = diff_idx.size == 0
@@ -446,7 +725,7 @@ def _compare_capture_pair(ref: CaptureRecord, cand: CaptureRecord) -> dict[str, 
         )
         return base_entry
 
-    # Float records
+    # 5. General float records (must be strictly finite)
     if not np.all(np.isfinite(ref.data)):
         raise ComparisonError(f"{_format_key(ref.key)}: non-finite values in reference capture")
     if not np.all(np.isfinite(cand.data)):
@@ -461,7 +740,6 @@ def _compare_capture_pair(ref: CaptureRecord, cand: CaptureRecord) -> dict[str, 
         }
     )
 
-    # Per-HC-stream breakdown for l_last: ggml ne=[n_embd, hc, 1, 1] -> row-major (hc, n_embd)
     if ref.name == "l_last" and ref.ne[1] > 1 and ref.ne[2] == 1 and ref.ne[3] == 1:
         hc = int(ref.ne[1])
         width = int(ref.ne[0])
@@ -476,68 +754,26 @@ def _compare_capture_pair(ref: CaptureRecord, cand: CaptureRecord) -> dict[str, 
     return base_entry
 
 
-def _annotate_topk_scores(
-    ref_blocks: np.ndarray,
-    cand_blocks: np.ndarray,
-    scores_arr: np.ndarray,
-) -> dict[str, Any]:
-    """Summarize reference indexer_score values around a top-k selection disagreement."""
-    scores = scores_arr.astype(np.float64)
-    n_pool = scores.size
-    r_set = {int(b) for b in ref_blocks.tolist() if 0 <= int(b) < n_pool}
-    c_set = {int(b) for b in cand_blocks.tolist() if 0 <= int(b) < n_pool}
-    finite_mask = np.isfinite(scores)
-    visible_indices = {int(i) for i in np.flatnonzero(finite_mask).tolist()}
-    ref_visible = sorted(r_set & visible_indices)
-    unselected_visible = sorted(visible_indices - r_set)
-
-    missing = sorted(r_set - c_set)
-    extra = sorted(c_set - r_set)
-
-    ref_min_sel = float(min(scores[b] for b in ref_visible)) if ref_visible else float("nan")
-    ref_max_unsel = (
-        float(max(scores[b] for b in unselected_visible)) if unselected_visible else float("-inf")
-    )
-    cutoff_margin = (
-        float(ref_min_sel - ref_max_unsel)
-        if math.isfinite(ref_min_sel) and math.isfinite(ref_max_unsel)
-        else float("nan")
-    )
-
-    missing_scores = [{"block": b, "ref_score": float(scores[b])} for b in missing]
-    extra_scores = [{"block": b, "ref_score": float(scores[b])} for b in extra]
-    missing_finite = [float(scores[b]) for b in missing if math.isfinite(scores[b])]
-    extra_finite = [float(scores[b]) for b in extra if math.isfinite(scores[b])]
-    max_swap_gap = (
-        float(max(missing_finite) - min(extra_finite))
-        if missing_finite and extra_finite
-        else float("nan")
-    )
-    return {
-        "visible_pools": len(visible_indices),
-        "ref_min_selected_score": ref_min_sel,
-        "ref_max_unselected_score": ref_max_unsel,
-        "ref_cutoff_margin": cutoff_margin,
-        "max_swap_score_gap": max_swap_gap,
-        "missing_block_scores": missing_scores[:12],
-        "extra_block_scores": extra_scores[:12],
-    }
-
-
 def compare_capture_files(
     ref_cap_path: Path,
     cand_cap_path: Path,
     ref_scores_path: Path | None = None,
+    *,
+    ref_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    cand_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    ref_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    compress_ratio: int = 4,
+    k_blocks: int = 512,
 ) -> dict[str, Any]:
-    ref_records = read_captures(ref_cap_path)
-    cand_records = read_captures(cand_cap_path)
-    score_records: dict[tuple[int, int, int, str], CaptureRecord] = {}
-    if ref_scores_path is not None:
-        score_records = read_captures(ref_scores_path)
-    else:
-        for k, rec in ref_records.items():
-            if rec.name == "indexer_score":
-                score_records[k] = rec
+    if ref_records is None:
+        ref_records = read_captures(ref_cap_path)
+    if cand_records is None:
+        cand_records = read_captures(cand_cap_path)
+    if ref_score_records is None:
+        if ref_scores_path is not None:
+            ref_score_records = read_captures(ref_scores_path)
+        else:
+            ref_score_records = {k: v for k, v in ref_records.items() if v.name == "indexer_score"}
 
     ref_keys = set(ref_records.keys())
     cand_keys = set(cand_records.keys())
@@ -555,18 +791,40 @@ def compare_capture_files(
 
     per_record: list[dict[str, Any]] = []
     selection_disagreements: list[dict[str, Any]] = []
-    # Group summaries by (name, layer, occurrence) across all steps
     groups: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
 
     for key in sorted(ref_keys):
-        res = _compare_capture_pair(ref_records[key], cand_records[key])
+        res = _compare_capture_pair(
+            ref_records[key],
+            cand_records[key],
+            compress_ratio=compress_ratio,
+            k_blocks=k_blocks,
+        )
         if res["name"] in ("indexer_top_k", "indexer_sel") and not res["exact_match"]:
             skey = (res["step"], res["layer"], res["occurrence"], "indexer_score")
-            if res["name"] == "indexer_top_k" and skey in score_records:
+            if (
+                res["name"] == "indexer_top_k"
+                and res.get("validation_error") is None
+                and skey in ref_score_records
+            ):
+                r_vis_b, _ = _canonical_topk(
+                    ref_records[key],
+                    role="reference",
+                    compress_ratio=compress_ratio,
+                    k_blocks=k_blocks,
+                )
+                c_vis_b, _ = _canonical_topk(
+                    cand_records[key],
+                    role="candidate",
+                    compress_ratio=compress_ratio,
+                    k_blocks=k_blocks,
+                    strict_raise=False,
+                )
+                r_vis_sc = _canonical_score(
+                    ref_score_records[skey], role="reference", compress_ratio=compress_ratio
+                )
                 res["ref_score_context"] = _annotate_topk_scores(
-                    ref_records[key].data,
-                    cand_records[key].data,
-                    score_records[skey].data,
+                    r_vis_b, c_vis_b, r_vis_sc, k_blocks=k_blocks
                 )
             selection_disagreements.append(res)
         per_record.append(res)
@@ -588,7 +846,7 @@ def compare_capture_files(
             "steps": len(items),
             "shapes": [list(s) for s in shapes],
         }
-        if kind == "float":
+        if kind in ("float", "score"):
             max_abs_vals = [it["max_abs"] for it in items]
             rel_rms_vals = [it["rel_rms"] for it in items]
             worst_abs_item = max(items, key=lambda it: it["max_abs"])
@@ -640,17 +898,67 @@ def compare_capture_files(
     }
 
 
+def _parse_step_spec(spec: str, token_count: int) -> list[int]:
+    steps: set[int] = set()
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "-" in item:
+            lo_s, hi_s = item.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if lo < 0 or hi < lo or hi >= token_count:
+                raise ComparisonError(f"invalid step range {item!r} for token_count={token_count}")
+            steps.update(range(lo, hi + 1))
+        else:
+            v = int(item)
+            if v < 0 or v >= token_count:
+                raise ComparisonError(f"invalid step {v} for token_count={token_count}")
+            steps.add(v)
+    return sorted(steps)
+
+
+def _split_capture_point(label: str) -> tuple[str, int]:
+    if "-" in label:
+        base, suffix = label.rsplit("-", 1)
+        if suffix.isdigit():
+            return base, int(suffix)
+    return label, -1
+
+
+def expected_capture_points(bounds: dict[str, Any]) -> set[tuple[str, int]]:
+    cp = bounds.get("capture_points")
+    if not cp:
+        return set()
+    pts: set[tuple[str, int]] = set()
+    for il in cp.get("l_last_layers", []):
+        pts.add(("l_last", int(il)))
+    for label in cp.get("ple_records", []):
+        pts.add(_split_capture_point(label))
+    for label in cp.get("head_records", []):
+        pts.add(_split_capture_point(label))
+    qsa_layers = [int(il) for il in cp.get("qsa_layers", [])]
+    for name in cp.get("qsa_records", []):
+        for il in qsa_layers:
+            pts.add((name, il))
+    return pts
+
+
 def _make_criterion(
     name: str,
-    passed: bool,
-    value: float | int,
-    bound: float | int,
+    status: str,  # "PASS", "FAIL", or "INCOMPLETE"
+    value: float | int | None,
+    bound: float | int | None,
     worst_offender: dict[str, Any],
     detail: str = "",
     exact_violation: bool = False,
 ) -> dict[str, Any]:
-    if exact_violation:
+    assert status in ("PASS", "FAIL", "INCOMPLETE")
+    passed = status == "PASS"
+    if status == "INCOMPLETE" or value is None or bound is None:
         ratio: float | None = None
+    elif exact_violation:
+        ratio = None
     elif bound == 0:
         ratio = 0.0 if value == 0 else None
         if value != 0:
@@ -659,8 +967,9 @@ def _make_criterion(
         ratio = float(value) / float(bound)
     return {
         "name": name,
-        "status": "PASS" if passed else "FAIL",
+        "status": status,
         "passed": passed,
+        "incomplete": status == "INCOMPLETE",
         "value": value,
         "bound": bound,
         "ratio": ratio,
@@ -670,235 +979,508 @@ def _make_criterion(
     }
 
 
+def _load_full_corpus_ids(
+    *,
+    ref_logits: Path,
+    ids_file: Path | None,
+    ref_manifest: Path | None,
+    lg: dict[str, Any],
+    expected_count: int | None,
+) -> tuple[list[int] | None, str]:
+    if ids_file is not None:
+        if not ids_file.is_file():
+            raise ComparisonError(f"missing --ids-file: {ids_file}")
+        ids = [int(x) for x in ids_file.read_text(encoding="utf-8").split()]
+        return ids, f"ids-file:{ids_file.name}"
+    manifest_path = ref_manifest or Path(f"{ref_logits}.manifest.json")
+    if manifest_path.is_file():
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(doc.get("tokens"), list):
+            return [int(x) for x in doc["tokens"]], f"manifest:{manifest_path.name}"
+    if expected_count is not None and lg["count"] == expected_count and lg["positions"] == list(range(expected_count)):
+        return list(lg["tokens"]), "logits_rows"
+    return None, "unavailable"
+
+
+def _evaluate_corpus_and_coverage(
+    *,
+    ref_logits: Path,
+    lg: dict[str, Any],
+    ref_records: dict[tuple[int, int, int, str], CaptureRecord] | None,
+    bounds: dict[str, Any],
+    corpus_name: str | None,
+    ids_file: Path | None,
+    ref_manifest: Path | None,
+    logits_only: bool,
+) -> list[dict[str, Any]]:
+    criteria: list[dict[str, Any]] = []
+    corpora = bounds.get("corpora") or {}
+
+    # 1. Corpus ID hash and step-set verification
+    selected_corpus = corpus_name
+    corp_entry: dict[str, Any] | None = None
+    if selected_corpus is not None:
+        if selected_corpus not in corpora:
+            criteria.append(
+                _make_criterion(
+                    "corpus_coverage",
+                    "FAIL",
+                    1,
+                    0,
+                    {"record": f"corpus:{selected_corpus}"},
+                    detail=f"unknown corpus {selected_corpus!r}; known={sorted(corpora)}",
+                    exact_violation=True,
+                )
+            )
+            return criteria
+        corp_entry = corpora[selected_corpus]
+
+    full_ids, id_source = _load_full_corpus_ids(
+        ref_logits=ref_logits,
+        ids_file=ids_file,
+        ref_manifest=ref_manifest,
+        lg=lg,
+        expected_count=int(corp_entry["token_count"]) if corp_entry else None,
+    )
+
+    # Auto-detect corpus if --corpus omitted but full IDs match a registered corpus hash
+    if selected_corpus is None and full_ids is not None:
+        digest = hashlib.sha256(" ".join(str(x) for x in full_ids).encode("utf-8")).hexdigest()
+        for cname, centry in corpora.items():
+            if centry.get("ids_sha256") == digest and int(centry.get("token_count", -1)) == len(full_ids):
+                selected_corpus = cname
+                corp_entry = centry
+                break
+        if selected_corpus is None and ids_file is not None:
+            criteria.append(
+                _make_criterion(
+                    "corpus_coverage",
+                    "FAIL",
+                    1,
+                    0,
+                    {"record": id_source},
+                    detail=f"ids_sha256 {digest} does not match any corpus in bounds",
+                    exact_violation=True,
+                )
+            )
+            return criteria
+
+    expected_steps: list[int] | None = None
+    if corp_entry is not None:
+        exp_count = int(corp_entry["token_count"])
+        exp_hash = str(corp_entry["ids_sha256"])
+        if full_ids is None:
+            criteria.append(
+                _make_criterion(
+                    "corpus_coverage",
+                    "FAIL",
+                    1,
+                    0,
+                    {"record": f"corpus:{selected_corpus}"},
+                    detail="cannot verify full corpus IDs hash (provide --ids-file or manifest.json)",
+                    exact_violation=True,
+                )
+            )
+            return criteria
+        actual_hash = hashlib.sha256(" ".join(str(x) for x in full_ids).encode("utf-8")).hexdigest()
+        if len(full_ids) != exp_count or actual_hash != exp_hash:
+            criteria.append(
+                _make_criterion(
+                    "corpus_coverage",
+                    "FAIL",
+                    1,
+                    0,
+                    {"record": f"corpus:{selected_corpus}"},
+                    detail=(
+                        f"corpus ID hash/count mismatch ({id_source}): got len={len(full_ids)} "
+                        f"sha256={actual_hash[:12]} expected len={exp_count} sha256={exp_hash[:12]}"
+                    ),
+                    exact_violation=True,
+                )
+            )
+            return criteria
+        # Verify recorded logit tokens match the verified corpus IDs at every recorded position
+        for pos, tok in zip(lg["positions"], lg["tokens"]):
+            if pos >= len(full_ids) or full_ids[pos] != tok:
+                criteria.append(
+                    _make_criterion(
+                        "corpus_coverage",
+                        "FAIL",
+                        1,
+                        0,
+                        {"step": pos, "record": f"corpus:{selected_corpus}"},
+                        detail=f"recorded token {tok} at step {pos} != corpus ID {full_ids[pos] if pos < len(full_ids) else 'OOB'}",
+                        exact_violation=True,
+                    )
+                )
+                return criteria
+        if corp_entry.get("filtered_steps"):
+            expected_steps = _parse_step_spec(str(corp_entry["filtered_steps"]), exp_count)
+        else:
+            expected_steps = list(range(exp_count))
+        if lg["positions"] != expected_steps:
+            missing_s = sorted(set(expected_steps) - set(lg["positions"]))
+            extra_s = sorted(set(lg["positions"]) - set(expected_steps))
+            criteria.append(
+                _make_criterion(
+                    "corpus_coverage",
+                    "FAIL",
+                    len(missing_s) + len(extra_s),
+                    0,
+                    {"record": f"corpus:{selected_corpus}"},
+                    detail=(
+                        f"logit steps do not match corpus {selected_corpus}: "
+                        f"missing={missing_s[:8]} extra={extra_s[:8]}"
+                    ),
+                    exact_violation=True,
+                )
+            )
+            return criteria
+        criteria.append(
+            _make_criterion(
+                "corpus_coverage",
+                "PASS",
+                0,
+                0,
+                {"record": f"corpus:{selected_corpus}"},
+                detail=f"verified {selected_corpus} ({exp_count} ids, sha256={exp_hash[:12]}, {len(expected_steps)} steps via {id_source})",
+            )
+        )
+
+    # 2. Exact capture_points x expected_steps coverage (when captures are present)
+    if not logits_only and ref_records is not None:
+        req_points = expected_capture_points(bounds)
+        if req_points:
+            step_list = expected_steps if expected_steps is not None else list(lg["positions"])
+            expected_keys = {(s, layer, name) for s in step_list for (name, layer) in req_points}
+            # Allow optional inline indexer_score alongside the required capture_points
+            actual_keys = {
+                (k[0], k[1], k[3]) for k in ref_records.keys() if k[3] != "indexer_score"
+            }
+            missing_k = sorted(expected_keys - actual_keys)
+            extra_k = sorted(actual_keys - expected_keys)
+            if missing_k or extra_k:
+                sample_m = [f"({s},{n if l < 0 else f'{n}-{l}'})" for s, l, n in missing_k[:6]]
+                sample_e = [f"({s},{n if l < 0 else f'{n}-{l}'})" for s, l, n in extra_k[:6]]
+                criteria.append(
+                    _make_criterion(
+                        "capture_coverage",
+                        "FAIL",
+                        len(missing_k) + len(extra_k),
+                        0,
+                        {"record": "capture_points"},
+                        detail=f"missing={len(missing_k)} {sample_m} extra={len(extra_k)} {sample_e}",
+                        exact_violation=True,
+                    )
+                )
+            else:
+                criteria.append(
+                    _make_criterion(
+                        "capture_coverage",
+                        "PASS",
+                        0,
+                        0,
+                        {"record": "capture_points"},
+                        detail=f"exact {len(step_list)} steps x {len(req_points)} capture points ({len(expected_keys)} records)",
+                    )
+                )
+
+    return criteria
+
+
 def _evaluate_qsa_gate(
     ref_records: dict[tuple[int, int, int, str], CaptureRecord],
     cand_records: dict[tuple[int, int, int, str], CaptureRecord],
     ref_score_records: dict[tuple[int, int, int, str], CaptureRecord],
     cand_score_records: dict[tuple[int, int, int, str], CaptureRecord],
     qsa_cfg: dict[str, Any],
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     k_blocks = int(qsa_cfg["k_blocks"])
     compress_ratio = int(qsa_cfg.get("compress_ratio", 4))
     delta_mult = float(qsa_cfg["delta_multiplier"])
+    score_err_mult = float(qsa_cfg.get("score_err_bound_multiplier", 3.0))
     exact_ties_allowed = bool(qsa_cfg.get("exact_ties_allowed", True))
+    frozen_cal_err_raw = qsa_cfg.get("calibrated_score_error")
+    frozen_cal_err: float | None = None if frozen_cal_err_raw is None else float(frozen_cal_err_raw)
+
+    criteria: list[dict[str, Any]] = []
 
     topk_keys = sorted(k for k in ref_records if k[3] == "indexer_top_k")
     sel_keys = sorted(k for k in ref_records if k[3] == "indexer_sel")
-    if not topk_keys and not sel_keys:
-        return _make_criterion(
-            "qsa_selection",
-            passed=False,
-            value=1,
-            bound=0,
-            worst_offender={"record": "indexer_top_k/indexer_sel"},
-            detail="missing required QSA selection records",
-            exact_violation=True,
+    if not topk_keys or not sel_keys:
+        criteria.append(
+            _make_criterion(
+                "qsa_selection",
+                "FAIL",
+                1,
+                0,
+                {"record": "indexer_top_k/indexer_sel"},
+                detail="missing required QSA selection records",
+                exact_violation=True,
+            )
         )
+        return criteria
 
-    agreeing_positions: list[tuple[int, int, int]] = []
+    # Validate top-k (duplicate-free, visible-pool canonical) and sel (mask + tail decomposition).
     swapped_positions: list[tuple[int, int, int, set[int], set[int]]] = []
-    tail_failures: list[dict[str, Any]] = []
-
     topk_by_pos: dict[tuple[int, int, int], tuple[set[int], set[int]]] = {}
+
     for key in topk_keys:
         step, layer, occ, _ = key
-        r_set = {int(x) for x in ref_records[key].data.tolist()}
-        c_set = {int(x) for x in cand_records[key].data.tolist()}
-        missing = r_set - c_set
-        extra = c_set - r_set
-        topk_by_pos[(step, layer, occ)] = (missing, extra)
-        if not missing and not extra:
-            agreeing_positions.append((step, layer, occ))
-        else:
+        r_vis, _ = _canonical_topk(
+            ref_records[key],
+            role="reference",
+            compress_ratio=compress_ratio,
+            k_blocks=k_blocks,
+            strict_raise=True,
+        )
+        c_vis, cand_err = _canonical_topk(
+            cand_records[key],
+            role="candidate",
+            compress_ratio=compress_ratio,
+            k_blocks=k_blocks,
+            strict_raise=False,
+        )
+        if cand_err is not None:
+            criteria.append(
+                _make_criterion(
+                    "qsa_selection",
+                    "FAIL",
+                    1,
+                    0,
+                    {"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
+                    detail=cand_err,
+                    exact_violation=True,
+                )
+            )
+            return criteria
+        topk_by_pos[(step, layer, occ)] = (r_vis, c_vis)
+        missing = r_vis - c_vis
+        extra = c_vis - r_vis
+        if missing or extra:
             swapped_positions.append((step, layer, occ, missing, extra))
 
-    # Always verify indexer_sel consistency (catches tail-block off-by-one unconditionally).
+    # Verify exact block + incomplete-tail decomposition for EVERY indexer_sel record.
+    tail_failures: list[dict[str, Any]] = []
     for key in sel_keys:
         step, layer, occ, _ = key
-        r_rec = ref_records[key]
-        c_rec = cand_records[key]
-        if r_rec.ggml_type in (0, 1):
-            r_cells = {int(i) for i in np.flatnonzero(r_rec.data == 0.0).tolist()}
-            c_cells = {int(i) for i in np.flatnonzero(c_rec.data == 0.0).tolist()}
-        else:
-            r_cells = {int(x) for x in r_rec.data.tolist()}
-            c_cells = {int(x) for x in c_rec.data.tolist()}
-        actual_drop = r_cells - c_cells
-        actual_add = c_cells - r_cells
-        if (step, layer, occ) in topk_by_pos:
-            missing, extra = topk_by_pos[(step, layer, occ)]
-            exp_drop = {compress_ratio * b + r for b in missing for r in range(compress_ratio)}
-            exp_add = {compress_ratio * b + r for b in extra for r in range(compress_ratio)}
-            if actual_drop != exp_drop or actual_add != exp_add:
-                unexpected = sorted((actual_drop ^ exp_drop) | (actual_add ^ exp_add))
-                tail_failures.append(
-                    {
-                        "step": step,
-                        "layer": layer,
-                        "record": f"indexer_sel-{layer}",
-                        "unexpected_cells": unexpected[:8],
-                        "unexpected_count": len(unexpected),
-                    }
-                )
-        elif actual_drop or actual_add:
-            unexpected = sorted(actual_drop | actual_add)
+        r_sel, _ = _canonical_sel(ref_records[key], role="reference", strict_raise=True)
+        c_sel, cand_sel_err = _canonical_sel(cand_records[key], role="candidate", strict_raise=False)
+        if cand_sel_err is not None:
             tail_failures.append(
                 {
                     "step": step,
                     "layer": layer,
                     "record": f"indexer_sel-{layer}",
-                    "unexpected_cells": unexpected[:8],
-                    "unexpected_count": len(unexpected),
+                    "unexpected_count": 1,
+                    "detail": cand_sel_err,
+                }
+            )
+            continue
+        n_vis = _visible_pools(step, compress_ratio)
+        tail_cells = set(range(n_vis * compress_ratio, step + 1))
+        if (step, layer, occ) not in topk_by_pos:
+            if r_sel != c_sel:
+                diff = sorted(r_sel ^ c_sel)
+                tail_failures.append(
+                    {
+                        "step": step,
+                        "layer": layer,
+                        "record": f"indexer_sel-{layer}",
+                        "unexpected_cells": diff[:8],
+                        "unexpected_count": len(diff),
+                    }
+                )
+            continue
+        r_vis_b, c_vis_b = topk_by_pos[(step, layer, occ)]
+        exp_r_cells = {compress_ratio * b + r for b in r_vis_b for r in range(compress_ratio)} | tail_cells
+        exp_c_cells = {compress_ratio * b + r for b in c_vis_b for r in range(compress_ratio)} | tail_cells
+        if r_sel != exp_r_cells:
+            raise ComparisonError(
+                f"reference indexer_sel-{layer} at step={step} inconsistent with indexer_top_k + tail"
+            )
+        if c_sel != exp_c_cells:
+            diff = sorted(c_sel ^ exp_c_cells)
+            tail_failures.append(
+                {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_sel-{layer}",
+                    "unexpected_cells": diff[:8],
+                    "unexpected_count": len(diff),
                 }
             )
 
     if tail_failures:
         worst = max(tail_failures, key=lambda x: x["unexpected_count"])
-        return _make_criterion(
-            "qsa_selection",
-            passed=False,
-            value=len(tail_failures),
-            bound=0,
-            worst_offender=worst,
-            detail=(
-                f"indexer_sel tail/mask mismatch unexplained by indexer_top_k "
-                f"({len(tail_failures)} record(s); worst step={worst['step']} layer={worst['layer']} "
-                f"cells={worst['unexpected_cells']})"
-            ),
-            exact_violation=True,
+        detail = worst.get("detail") or (
+            f"indexer_sel tail/mask mismatch ({len(tail_failures)} record(s); "
+            f"worst step={worst['step']} layer={worst['layer']} cells={worst.get('unexpected_cells')})"
         )
+        criteria.append(
+            _make_criterion(
+                "qsa_selection",
+                "FAIL",
+                len(tail_failures),
+                0,
+                worst,
+                detail=detail,
+                exact_violation=True,
+            )
+        )
+        return criteria
+
+    # Evaluate qsa_score_err whenever both reference and candidate score captures are supplied.
+    have_both_scores = bool(ref_score_records) and bool(cand_score_records)
+    if have_both_scores:
+        common_score_keys = sorted(
+            k for k in (set(ref_score_records.keys()) & set(cand_score_records.keys())) if k[3] == "indexer_score"
+        )
+        worst_sc_err = 0.0
+        worst_sc_key: tuple[int, int, int, str] | None = None
+        measured_pairs = 0
+        for skey in common_score_keys:
+            r_sc = _canonical_score(ref_score_records[skey], role="reference", compress_ratio=compress_ratio)
+            c_sc = _canonical_score(cand_score_records[skey], role="candidate", compress_ratio=compress_ratio)
+            if r_sc.size == 0:
+                continue
+            measured_pairs += 1
+            err = float(np.max(np.abs(c_sc - r_sc)))
+            if err >= worst_sc_err:
+                worst_sc_err = err
+                worst_sc_key = skey
+        wo_sc = (
+            {"step": worst_sc_key[0], "layer": worst_sc_key[1], "record": f"indexer_score-{worst_sc_key[1]}"}
+            if worst_sc_key
+            else {"record": "indexer_score"}
+        )
+        if measured_pairs == 0:
+            criteria.append(
+                _make_criterion(
+                    "qsa_score_err",
+                    "FAIL",
+                    1,
+                    0,
+                    wo_sc,
+                    detail="score captures provided but no common visible-pool indexer_score records found",
+                    exact_violation=True,
+                )
+            )
+        elif frozen_cal_err is None:
+            criteria.append(
+                _make_criterion(
+                    "qsa_score_err",
+                    "INCOMPLETE",
+                    worst_sc_err,
+                    None,
+                    wo_sc,
+                    detail=(
+                        f"frozen calibrated_score_error is null in bounds; measured max abs score error="
+                        f"{_fmt_float(worst_sc_err)} over {measured_pairs} (step,layer) pairs"
+                    ),
+                )
+            )
+        else:
+            score_bound = score_err_mult * frozen_cal_err
+            ok = worst_sc_err <= score_bound
+            criteria.append(
+                _make_criterion(
+                    "qsa_score_err",
+                    "PASS" if ok else "FAIL",
+                    worst_sc_err,
+                    score_bound,
+                    wo_sc,
+                    detail=(
+                        f"{score_err_mult:g}x frozen calibrated_score_error ({_fmt_float(frozen_cal_err)}) "
+                        f"across {measured_pairs} (step,layer) pairs"
+                    ),
+                )
+            )
 
     if not swapped_positions:
-        return _make_criterion(
-            "qsa_selection",
-            passed=True,
-            value=0.0,
-            bound=0.0,
-            worst_offender={"record": "indexer_top_k/indexer_sel"},
-            detail=f"exact match on all {len(topk_keys)} indexer_top_k and {len(sel_keys)} indexer_sel records",
+        criteria.append(
+            _make_criterion(
+                "qsa_selection",
+                "PASS",
+                0.0,
+                0.0,
+                {"record": "indexer_top_k/indexer_sel"},
+                detail=f"exact visible-pool match on all {len(topk_keys)} indexer_top_k and {len(sel_keys)} indexer_sel records",
+            )
         )
+        return criteria
 
-    # Swaps occurred: must have both reference and candidate indexer_score captures.
-    if not ref_score_records or not cand_score_records:
+    # Swaps occurred: must have BOTH reference and candidate score captures.
+    if not have_both_scores:
         step, layer, _, missing, extra = swapped_positions[0]
-        return _make_criterion(
-            "qsa_selection",
-            passed=False,
-            value=len(swapped_positions),
-            bound=0,
-            worst_offender={
-                "step": step,
-                "layer": layer,
-                "record": f"indexer_top_k-{layer}",
-                "missing_count": len(missing),
-                "extra_count": len(extra),
-            },
-            detail=(
-                f"{len(swapped_positions)} QSA top-k swap(s) occurred without both --ref-scores "
-                f"and --cand-scores; refusing to guess"
-            ),
-            exact_violation=True,
-        )
-
-    # Calibrate score error strictly from positions where indexer_top_k sets agree.
-    cal_errors: list[float] = []
-    for step, layer, occ in agreeing_positions:
-        skey = (step, layer, occ, "indexer_score")
-        if skey not in ref_score_records or skey not in cand_score_records:
-            continue
-        r_sc = ref_score_records[skey].data.astype(np.float64)
-        c_sc = cand_score_records[skey].data.astype(np.float64)
-        if r_sc.shape != c_sc.shape:
-            return _make_criterion(
+        criteria.append(
+            _make_criterion(
                 "qsa_selection",
-                passed=False,
-                value=1,
-                bound=0,
-                worst_offender={"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
-                detail=f"indexer_score shape mismatch at step={step} layer={layer}: {r_sc.shape} vs {c_sc.shape}",
+                "FAIL",
+                len(swapped_positions),
+                0,
+                {
+                    "step": step,
+                    "layer": layer,
+                    "record": f"indexer_top_k-{layer}",
+                    "missing_count": len(missing),
+                    "extra_count": len(extra),
+                },
+                detail=(
+                    f"{len(swapped_positions)} QSA top-k swap(s) occurred without both --ref-scores "
+                    f"and --cand-scores; refusing to guess"
+                ),
                 exact_violation=True,
             )
-        r_fin = np.isfinite(r_sc)
-        c_fin = np.isfinite(c_sc)
-        if not np.array_equal(r_fin, c_fin):
-            return _make_criterion(
-                "qsa_selection",
-                passed=False,
-                value=1,
-                bound=0,
-                worst_offender={"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
-                detail=f"indexer_score visibility mask mismatch at step={step} layer={layer}",
-                exact_violation=True,
-            )
-        if np.any(r_fin):
-            cal_errors.append(float(np.max(np.abs(c_sc[r_fin] - r_sc[r_fin]))))
-
-    if not cal_errors:
-        step, layer, _, _, _ = swapped_positions[0]
-        return _make_criterion(
-            "qsa_selection",
-            passed=False,
-            value=len(swapped_positions),
-            bound=0,
-            worst_offender={"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
-            detail="cannot calibrate QSA score error: no agreeing (step, layer) positions present in both score captures",
-            exact_violation=True,
         )
+        return criteria
 
-    calibrated_score_err = max(cal_errors)
-    delta = delta_mult * calibrated_score_err
-
+    delta: float | None = None if frozen_cal_err is None else (delta_mult * frozen_cal_err)
     worst_violation: dict[str, Any] | None = None
     worst_dist = -1.0
     worst_any: dict[str, Any] = {}
+    any_nonzero_swap = False
     hard_violation = False
 
     for step, layer, occ, missing, extra in swapped_positions:
         skey = (step, layer, occ, "indexer_score")
-        if skey not in ref_score_records:
-            return _make_criterion(
-                "qsa_selection",
-                passed=False,
-                value=1,
-                bound=0,
-                worst_offender={"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
-                detail=f"missing reference indexer_score for swapped step={step} layer={layer}",
-                exact_violation=True,
+        if skey not in ref_score_records or skey not in cand_score_records:
+            criteria.append(
+                _make_criterion(
+                    "qsa_selection",
+                    "FAIL",
+                    1,
+                    0,
+                    {"step": step, "layer": layer, "record": f"indexer_score-{layer}"},
+                    detail=f"missing ref or cand indexer_score for swapped step={step} layer={layer}",
+                    exact_violation=True,
+                )
             )
-        scores = ref_score_records[skey].data.astype(np.float64)
-        vis_mask = np.isfinite(scores)
-        vis_scores = scores[vis_mask]
+            return criteria
+        vis_scores = _canonical_score(
+            ref_score_records[skey], role="reference", compress_ratio=compress_ratio
+        )
+        _canonical_score(cand_score_records[skey], role="candidate", compress_ratio=compress_ratio)
         if vis_scores.size <= k_blocks:
-            return _make_criterion(
-                "qsa_selection",
-                passed=False,
-                value=len(missing),
-                bound=0,
-                worst_offender={"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
-                detail=f"swap at step={step} layer={layer} with only {vis_scores.size} <= {k_blocks} visible pools",
-                exact_violation=True,
+            criteria.append(
+                _make_criterion(
+                    "qsa_selection",
+                    "FAIL",
+                    len(missing),
+                    0,
+                    {"step": step, "layer": layer, "record": f"indexer_top_k-{layer}"},
+                    detail=f"swap at step={step} layer={layer} with only {vis_scores.size} <= {k_blocks} visible pools",
+                    exact_violation=True,
+                )
             )
+            return criteria
         tau = float(np.sort(vis_scores)[-k_blocks])
         for role, blocks in (("dropped", missing), ("added", extra)):
             for b in sorted(blocks):
-                if b < 0 or b >= scores.size or not math.isfinite(float(scores[b])):
-                    return _make_criterion(
-                        "qsa_selection",
-                        passed=False,
-                        value=1,
-                        bound=0,
-                        worst_offender={
-                            "step": step,
-                            "layer": layer,
-                            "record": f"indexer_top_k-{layer}",
-                            "block": b,
-                        },
-                        detail=f"{role} block {b} at step={step} layer={layer} is not a finite visible pool",
-                        exact_violation=True,
-                    )
-                sc_b = float(scores[b])
+                sc_b = float(vis_scores[b])
                 dist = abs(sc_b - tau)
-                near_tie = (dist == 0.0 and exact_ties_allowed) or (dist <= delta)
+                if dist > 0.0:
+                    any_nonzero_swap = True
                 info = {
                     "step": step,
                     "layer": layer,
@@ -909,59 +1491,143 @@ def _evaluate_qsa_gate(
                     "tau": tau,
                     "dist_to_tau": dist,
                     "delta": delta,
-                    "calibrated_score_error": calibrated_score_err,
+                    "frozen_calibrated_score_error": frozen_cal_err,
                 }
                 if dist > worst_dist:
                     worst_dist = dist
                     worst_any = info
-                if not near_tie:
-                    if worst_violation is None or dist > worst_violation["dist_to_tau"]:
-                        worst_violation = info
-                    if delta == 0.0:
-                        hard_violation = True
+                if delta is not None:
+                    near_tie = (dist == 0.0 and exact_ties_allowed) or (dist <= delta)
+                    if not near_tie:
+                        if worst_violation is None or dist > worst_violation["dist_to_tau"]:
+                            worst_violation = info
+                        if delta == 0.0:
+                            hard_violation = True
+
+    if delta is None:
+        if not any_nonzero_swap and exact_ties_allowed:
+            criteria.append(
+                _make_criterion(
+                    "qsa_selection",
+                    "PASS",
+                    0.0,
+                    0.0,
+                    worst_any,
+                    detail=f"all {len(swapped_positions)} swapped layer-step(s) are exact ties at tau",
+                )
+            )
+        else:
+            criteria.append(
+                _make_criterion(
+                    "qsa_selection",
+                    "INCOMPLETE",
+                    max(0.0, worst_dist),
+                    None,
+                    worst_any,
+                    detail=(
+                        f"{len(swapped_positions)} non-tie QSA swap(s) (max |score-tau|={_fmt_float(worst_dist)}) "
+                        f"cannot be judged while calibrated_score_error is null in bounds"
+                    ),
+                )
+            )
+        return criteria
 
     if worst_violation is not None:
-        return _make_criterion(
-            "qsa_selection",
-            passed=False,
-            value=worst_violation["dist_to_tau"],
-            bound=delta,
-            worst_offender=worst_violation,
-            detail=(
-                f"swap outside near-tie band (delta={_fmt_float(delta)} = {delta_mult}x "
-                f"cal_err={_fmt_float(calibrated_score_err)} from {len(cal_errors)} agreeing pairs): "
-                f"step={worst_violation['step']} layer={worst_violation['layer']} "
-                f"{worst_violation['role']} block={worst_violation['block']} "
-                f"|score-tau|={_fmt_float(worst_violation['dist_to_tau'])}"
-            ),
-            exact_violation=hard_violation,
+        criteria.append(
+            _make_criterion(
+                "qsa_selection",
+                "FAIL",
+                worst_violation["dist_to_tau"],
+                delta,
+                worst_violation,
+                detail=(
+                    f"swap outside frozen near-tie band (delta={_fmt_float(delta)} = {delta_mult:g}x "
+                    f"frozen cal_err={_fmt_float(frozen_cal_err)}): step={worst_violation['step']} "
+                    f"layer={worst_violation['layer']} {worst_violation['role']} block={worst_violation['block']} "
+                    f"|score-tau|={_fmt_float(worst_violation['dist_to_tau'])}"
+                ),
+                exact_violation=hard_violation,
+            )
         )
+        return criteria
 
+    criteria.append(
+        _make_criterion(
+            "qsa_selection",
+            "PASS",
+            max(0.0, worst_dist),
+            delta,
+            worst_any,
+            detail=(
+                f"all {len(swapped_positions)} swapped layer-step(s) within frozen near-tie band "
+                f"(delta={_fmt_float(delta)} = {delta_mult:g}x {_fmt_float(frozen_cal_err)})"
+            ),
+        )
+    )
+    return criteria
+
+
+def _gate_float_tensor(
+    caps: dict[str, Any],
+    tensor_name: str,
+    criterion_name: str,
+    bound: float,
+) -> dict[str, Any]:
+    recs = [r for r in caps["per_record"] if r["name"] == tensor_name]
+    if not recs:
+        return _make_criterion(
+            criterion_name,
+            "FAIL",
+            1,
+            0,
+            {"record": tensor_name},
+            detail=f"missing required {tensor_name} records",
+            exact_violation=True,
+        )
+    worst = max(recs, key=lambda r: float(r["rel_rms"]))
+    val = float(worst["rel_rms"])
+    label = f"{tensor_name}-{worst['layer']}" if worst["layer"] >= 0 else tensor_name
     return _make_criterion(
-        "qsa_selection",
-        passed=True,
-        value=max(0.0, worst_dist),
-        bound=delta,
-        worst_offender=worst_any,
-        detail=(
-            f"all {len(swapped_positions)} swapped layer-step(s) within near-tie band "
-            f"(delta={_fmt_float(delta)}, cal_err={_fmt_float(calibrated_score_err)} "
-            f"from {len(cal_errors)} agreeing pairs)"
-        ),
+        criterion_name,
+        "PASS" if val <= bound else "FAIL",
+        val,
+        bound,
+        {"step": worst["step"], "layer": worst["layer"], "record": label, "max_abs": worst["max_abs"]},
     )
 
 
 def evaluate_gate(
     report: dict[str, Any],
     bounds: dict[str, Any],
+    *,
+    ref_logits: Path,
     ref_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     cand_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     ref_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
     cand_score_records: dict[tuple[int, int, int, str], CaptureRecord] | None = None,
+    corpus_name: str | None = None,
+    ids_file: Path | None = None,
+    ref_manifest: Path | None = None,
 ) -> dict[str, Any]:
     sb = bounds["serial_bounds"]
     lg = report["logits"]
+    caps = report.get("captures")
+    logits_only = caps is None
     criteria: list[dict[str, Any]] = []
+
+    # 0. Corpus ID hash & capture_points coverage
+    criteria.extend(
+        _evaluate_corpus_and_coverage(
+            ref_logits=ref_logits,
+            lg=lg,
+            ref_records=ref_records,
+            bounds=bounds,
+            corpus_name=corpus_name,
+            ids_file=ids_file,
+            ref_manifest=ref_manifest,
+            logits_only=logits_only,
+        )
+    )
 
     # 1. KL(ref, cand) worst
     kl_max = float(lg["kl"]["max"])
@@ -969,10 +1635,10 @@ def evaluate_gate(
     criteria.append(
         _make_criterion(
             "kl_max",
-            passed=kl_max <= kl_max_bound,
-            value=kl_max,
-            bound=kl_max_bound,
-            worst_offender={"step": lg["kl"]["worst_step"], "layer": -1, "record": "logits"},
+            "PASS" if kl_max <= kl_max_bound else "FAIL",
+            kl_max,
+            kl_max_bound,
+            {"step": lg["kl"]["worst_step"], "layer": -1, "record": "logits"},
         )
     )
 
@@ -982,10 +1648,10 @@ def evaluate_gate(
     criteria.append(
         _make_criterion(
             "kl_mean",
-            passed=kl_mean <= kl_mean_bound,
-            value=kl_mean,
-            bound=kl_mean_bound,
-            worst_offender={"step": None, "layer": -1, "record": f"logits({lg['count']} pos)"},
+            "PASS" if kl_mean <= kl_mean_bound else "FAIL",
+            kl_mean,
+            kl_mean_bound,
+            {"step": None, "layer": -1, "record": f"logits({lg['count']} pos)"},
         )
     )
 
@@ -995,10 +1661,10 @@ def evaluate_gate(
     criteria.append(
         _make_criterion(
             "logit_rel_rms_max",
-            passed=logit_rms <= logit_rms_bound,
-            value=logit_rms,
-            bound=logit_rms_bound,
-            worst_offender={"step": lg["rel_rms"]["worst_step"], "layer": -1, "record": "logits"},
+            "PASS" if logit_rms <= logit_rms_bound else "FAIL",
+            logit_rms,
+            logit_rms_bound,
+            {"step": lg["rel_rms"]["worst_step"], "layer": -1, "record": "logits"},
         )
     )
 
@@ -1015,10 +1681,10 @@ def evaluate_gate(
         criteria.append(
             _make_criterion(
                 "top1_margin_agreement",
-                passed=False,
-                value=float(worst_d["ref_margin"]),
-                bound=margin_thresh,
-                worst_offender={
+                "FAIL",
+                float(worst_d["ref_margin"]),
+                margin_thresh,
+                {
                     "step": worst_d["step"],
                     "layer": -1,
                     "record": "logits",
@@ -1039,17 +1705,26 @@ def evaluate_gate(
         criteria.append(
             _make_criterion(
                 "top1_margin_agreement",
-                passed=True,
-                value=max_dis_margin,
-                bound=margin_thresh,
-                worst_offender={"step": worst_step, "layer": -1, "record": "logits"},
+                "PASS",
+                max_dis_margin,
+                margin_thresh,
+                {"step": worst_step, "layer": -1, "record": "logits"},
                 detail=f"agree {lg['top1']['agree']}/{lg['top1']['total']}; 0 violations above margin {_fmt_float(margin_thresh)}",
             )
         )
 
-    # Capture-level criteria (only skipped when --logits-only was explicitly requested)
-    caps = report.get("captures")
-    if caps is not None:
+    if logits_only:
+        criteria.append(
+            _make_criterion(
+                "captures_present",
+                "INCOMPLETE",
+                None,
+                None,
+                {"record": "captures"},
+                detail="--logits-only omits activation, PLE, and QSA capture checks; gate is INCOMPLETE",
+            )
+        )
+    else:
         # 5. Every captured HC stream rel RMS worst
         hc_bound = float(sb["hc_stream_rel_rms_max"])
         worst_hc: dict[str, Any] | None = None
@@ -1069,10 +1744,10 @@ def evaluate_gate(
             criteria.append(
                 _make_criterion(
                     "hc_stream_rel_rms_max",
-                    passed=False,
-                    value=1,
-                    bound=0,
-                    worst_offender={"record": "l_last"},
+                    "FAIL",
+                    1,
+                    0,
+                    {"record": "l_last"},
                     detail="missing required l_last HC stream records",
                     exact_violation=True,
                 )
@@ -1081,23 +1756,34 @@ def evaluate_gate(
             criteria.append(
                 _make_criterion(
                     "hc_stream_rel_rms_max",
-                    passed=worst_hc["rel_rms"] <= hc_bound,
-                    value=worst_hc["rel_rms"],
-                    bound=hc_bound,
-                    worst_offender=worst_hc,
+                    "PASS" if worst_hc["rel_rms"] <= hc_bound else "FAIL",
+                    worst_hc["rel_rms"],
+                    hc_bound,
+                    worst_hc,
                 )
             )
 
-        # 6. ple_rows exact
+        # 6. Gated PLE and result_norm continuous tensors (when present in serial_bounds)
+        for tensor_name, bound_key in (
+            ("ple_embd", "ple_embd_rel_rms_max"),
+            ("ple_gate", "ple_gate_rel_rms_max"),
+            ("ple_gated_value", "ple_gated_value_rel_rms_max"),
+            ("ple_conv_out", "ple_conv_out_rel_rms_max"),
+            ("result_norm", "result_norm_rel_rms_max"),
+        ):
+            if bound_key in sb:
+                criteria.append(_gate_float_tensor(caps, tensor_name, bound_key, float(sb[bound_key])))
+
+        # 7. ple_rows exact
         ple_recs = [r for r in caps["per_record"] if r["name"] == "ple_rows"]
         if not ple_recs:
             criteria.append(
                 _make_criterion(
                     "ple_rows_exact",
-                    passed=False,
-                    value=1,
-                    bound=0,
-                    worst_offender={"record": "ple_rows"},
+                    "FAIL",
+                    1,
+                    0,
+                    {"record": "ple_rows"},
                     detail="missing required ple_rows records",
                     exact_violation=True,
                 )
@@ -1109,10 +1795,10 @@ def evaluate_gate(
                 criteria.append(
                     _make_criterion(
                         "ple_rows_exact",
-                        passed=False,
-                        value=len(ple_bad),
-                        bound=0,
-                        worst_offender={
+                        "FAIL",
+                        len(ple_bad),
+                        0,
+                        {
                             "step": worst_p["step"],
                             "layer": -1,
                             "record": "ple_rows",
@@ -1127,16 +1813,16 @@ def evaluate_gate(
                 criteria.append(
                     _make_criterion(
                         "ple_rows_exact",
-                        passed=True,
-                        value=0,
-                        bound=0,
-                        worst_offender={"step": None, "layer": -1, "record": "ple_rows"},
+                        "PASS",
+                        0,
+                        0,
+                        {"step": None, "layer": -1, "record": "ple_rows"},
                         detail=f"exact {len(ple_recs)}/{len(ple_recs)} steps",
                     )
                 )
 
-        # 7. QSA selection (exact or near-tie rule)
-        criteria.append(
+        # 8. QSA selection + qsa_score_err
+        criteria.extend(
             _evaluate_qsa_gate(
                 ref_records or {},
                 cand_records or {},
@@ -1146,13 +1832,22 @@ def evaluate_gate(
             )
         )
 
-    overall_passed = all(c["passed"] for c in criteria)
+    any_fail = any(c["status"] == "FAIL" for c in criteria)
+    any_incomplete = any(c["status"] == "INCOMPLETE" for c in criteria)
+    if any_fail:
+        status = "FAIL"
+    elif any_incomplete:
+        status = "INCOMPLETE"
+    else:
+        status = "PASS"
+
     return {
         "bounds_name": bounds.get("name", "unknown"),
         "schema_version": bounds.get("schema_version"),
-        "logits_only": caps is None,
-        "status": "PASS" if overall_passed else "FAIL",
-        "passed": overall_passed,
+        "logits_only": logits_only,
+        "status": status,
+        "passed": status == "PASS",
+        "incomplete": status == "INCOMPLETE",
         "criteria": criteria,
     }
 
@@ -1167,8 +1862,15 @@ def run_comparison(
     cand_scores: Path | None = None,
     logits_only: bool = False,
     bounds: dict[str, Any] | None = None,
+    corpus_name: str | None = None,
+    ids_file: Path | None = None,
+    ref_manifest: Path | None = None,
 ) -> dict[str, Any]:
     """Run full comparison (and optional gate evaluation). Raises ComparisonError on structural failures."""
+    qsa_cfg = (bounds or {}).get("qsa_near_tie") or {}
+    compress_ratio = int(qsa_cfg.get("compress_ratio", 4))
+    k_blocks = int(qsa_cfg.get("k_blocks", 512))
+
     report: dict[str, Any] = {
         "ref_logits": str(ref_logits),
         "cand_logits": str(cand_logits),
@@ -1196,17 +1898,28 @@ def run_comparison(
         else:
             cand_score_recs = {k: v for k, v in cand_recs.items() if v.name == "indexer_score"}
         report["captures"] = compare_capture_files(
-            ref_cap_path, cand_cap_path, ref_scores_path=ref_scores
+            ref_cap_path,
+            cand_cap_path,
+            ref_scores_path=ref_scores,
+            ref_records=ref_recs,
+            cand_records=cand_recs,
+            ref_score_records=ref_score_recs,
+            compress_ratio=compress_ratio,
+            k_blocks=k_blocks,
         )
 
     if bounds is not None:
         report["gate"] = evaluate_gate(
             report,
             bounds,
+            ref_logits=ref_logits,
             ref_records=ref_recs,
             cand_records=cand_recs,
             ref_score_records=ref_score_recs,
             cand_score_records=cand_score_recs,
+            corpus_name=corpus_name,
+            ids_file=ids_file,
+            ref_manifest=ref_manifest,
         )
     return report
 
@@ -1298,7 +2011,7 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
             if g["occurrence"] != 0:
                 rec_label += f"#{g['occurrence']}"
             shape_str = ", ".join(str(s) for s in g["shapes"])
-            if g["kind"] == "float":
+            if g["kind"] in ("float", "score"):
                 res_str = (
                     f"max_abs={_fmt_float(g['max_abs_max'])} (step {g['max_abs_worst_step']}), "
                     f"rel_rms={_fmt_float(g['rel_rms_max'])} (mean {_fmt_float(g['rel_rms_mean'])})"
@@ -1339,7 +2052,7 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
                     )
                     gap_str = _fmt_float(sc["max_swap_score_gap"])
                 else:
-                    cutoff_str = "n/a"
+                    cutoff_str = sd.get("validation_error") or "n/a"
                     gap_str = "n/a"
                 lines.append(
                     f"| {sd['step']} | {sd['layer']} | `{sd['name']}` | "
@@ -1355,8 +2068,16 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
         lines.append("| Criterion | Status | Value | Bound | Ratio | Worst offender |")
         lines.append("|---|---|---:|---:|---:|---|")
         for c in gate["criteria"]:
-            val_str = _fmt_float(float(c["value"])) if isinstance(c["value"], float) else str(c["value"])
-            bnd_str = _fmt_float(float(c["bound"])) if isinstance(c["bound"], float) else str(c["bound"])
+            val_str = (
+                "n/a"
+                if c["value"] is None
+                else (_fmt_float(float(c["value"])) if isinstance(c["value"], float) else str(c["value"]))
+            )
+            bnd_str = (
+                "n/a"
+                if c["bound"] is None
+                else (_fmt_float(float(c["bound"])) if isinstance(c["bound"], float) else str(c["bound"]))
+            )
             if c["exact_violation"]:
                 ratio_str = "inf"
             elif c["ratio"] is None:
@@ -1380,6 +2101,13 @@ def format_report(report: dict[str, Any], show_per_position: bool = False) -> st
     return "\n".join(lines)
 
 
+def _write_json(path: Path | None, payload: dict[str, Any]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compare two GLMREF01/GLMCAP01 oracle runs.")
     parser.add_argument("ref_logits", type=Path, help="Reference GLMREF01 logits file")
@@ -1390,7 +2118,7 @@ def main(argv: list[str] | None = None) -> int:
         "--ref-scores",
         type=Path,
         default=None,
-        help="Optional reference GLMCAP01 file containing indexer_score records for selection disagreement context",
+        help="Optional reference GLMCAP01 file containing indexer_score records",
     )
     parser.add_argument(
         "--cand-scores",
@@ -1398,10 +2126,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional candidate GLMCAP01 file containing indexer_score records (required by --gate on QSA swaps)",
     )
-    parser.add_argument("--gate", type=Path, default=None, help="Apply frozen bounds JSON and exit nonzero on FAIL")
-    parser.add_argument("--logits-only", action="store_true", help="Compare logits only (skip .captures)")
+    parser.add_argument("--gate", type=Path, default=None, help="Apply frozen bounds JSON and exit nonzero unless PASS")
+    parser.add_argument("--corpus", type=str, default=None, help="Named corpus in BOUNDS.corpora to enforce coverage against")
+    parser.add_argument("--ids-file", type=Path, default=None, help="Space-separated corpus token IDs file for hash verification")
+    parser.add_argument("--ref-manifest", type=Path, default=None, help="Override reference manifest.json path")
+    parser.add_argument("--logits-only", action="store_true", help="Compare logits only (reports INCOMPLETE under --gate)")
     parser.add_argument("--per-position", action="store_true", help="Include per-position logit table")
-    parser.add_argument("--json", type=Path, default=None, help="Write full JSON report to PATH")
+    parser.add_argument("--json", type=Path, default=None, help="Write JSON report to PATH (written on FAIL/INCOMPLETE too)")
     parser.add_argument(
         "--check-exact",
         action="store_true",
@@ -1412,8 +2143,10 @@ def main(argv: list[str] | None = None) -> int:
     bounds_doc: dict[str, Any] | None = None
     if args.gate is not None:
         if not args.gate.is_file():
-            print(f"compare_captures: ERROR: missing bounds file: {args.gate}", file=sys.stderr)
-            return 2
+            err = f"missing bounds file: {args.gate}"
+            _write_json(args.json, {"error": err, "status": "FAIL"})
+            print(f"compare_captures: ERROR: {err}", file=sys.stderr)
+            return EXIT_STRUCTURAL
         bounds_doc = json.loads(args.gate.read_text(encoding="utf-8"))
 
     try:
@@ -1426,26 +2159,55 @@ def main(argv: list[str] | None = None) -> int:
             cand_scores=args.cand_scores,
             logits_only=args.logits_only,
             bounds=bounds_doc,
+            corpus_name=args.corpus,
+            ids_file=args.ids_file,
+            ref_manifest=args.ref_manifest,
         )
     except ComparisonError as exc:
+        err_payload: dict[str, Any] = {
+            "ref_logits": str(args.ref_logits),
+            "cand_logits": str(args.cand_logits),
+            "structural_error": str(exc),
+        }
         if bounds_doc is not None:
+            err_payload["gate"] = {
+                "bounds_name": bounds_doc.get("name", "unknown"),
+                "schema_version": bounds_doc.get("schema_version"),
+                "status": "FAIL",
+                "passed": False,
+                "incomplete": False,
+                "criteria": [
+                    _make_criterion(
+                        "structural_integrity",
+                        "FAIL",
+                        1,
+                        0,
+                        {"record": "structural"},
+                        detail=str(exc),
+                        exact_violation=True,
+                    )
+                ],
+            }
             print(f"## Gate verdict: **FAIL** (`{bounds_doc.get('name', 'unknown')}`)")
             print(f"\n- `structural_integrity`: **FAIL** — {exc}")
+        _write_json(args.json, err_payload)
         print(f"compare_captures: ERROR: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_STRUCTURAL
 
-    if args.json is not None:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(report, indent=2) + "\n")
-
+    _write_json(args.json, report)
     print(format_report(report, show_per_position=args.per_position))
 
-    if bounds_doc is not None and not report["gate"]["passed"]:
-        return 1
+    if bounds_doc is not None:
+        gstatus = report["gate"]["status"]
+        if gstatus == "PASS":
+            return EXIT_PASS
+        if gstatus == "INCOMPLETE":
+            return EXIT_INCOMPLETE
+        return EXIT_FAIL
     if args.check_exact and report["captures"] is not None:
         if report["captures"]["exact_record_failures"] > 0:
-            return 1
-    return 0
+            return EXIT_FAIL
+    return EXIT_PASS
 
 
 if __name__ == "__main__":

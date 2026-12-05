@@ -1159,7 +1159,8 @@ kernel void kernel_qwen4exp_qsa_publish_kv_f16(
     value_cache[destination] = half(value[index]);
 }
 
-kernel void kernel_qwen4exp_qsa_attention_logits_f16(
+template <bool HalfOperands>
+kernel void qsa_attention_logits_f16(
         constant qwen4exp_qsa_attention_args & args [[buffer(0)]],
         device const float * query [[buffer(1)]],
         device const half * key_cache [[buffer(2)]],
@@ -1187,13 +1188,21 @@ kernel void kernel_qwen4exp_qsa_attention_logits_f16(
     const ulong key_start = ((ulong)uint(position) * args.kv_heads + kv_head) * args.head_dim;
     float partial = 0.0f;
     for (uint dimension = uint(simd_lane); dimension < 256u; dimension += 32u) {
-        partial += query_row[dimension] * float(key_cache[key_start + dimension]);
+        const float q = query_row[dimension];
+        partial += (HalfOperands ? float(half(q)) : q) * float(key_cache[key_start + dimension]);
     }
     partial = simd_sum(partial);
     if (simd_lane == 0u) logits[output_index] = partial * args.scale;
 }
 
-kernel void kernel_qwen4exp_qsa_attention_softmax_value_f16(
+typedef decltype(qsa_attention_logits_f16<false>) qsa_attention_logits_f16_t;
+template [[host_name("kernel_qwen4exp_qsa_attention_logits_f16")]]
+kernel qsa_attention_logits_f16_t qsa_attention_logits_f16<false>;
+template [[host_name("kernel_qwen4exp_qsa_logits_f16_operands_probe")]]
+kernel qsa_attention_logits_f16_t qsa_attention_logits_f16<true>;
+
+template <bool HalfOperands>
+kernel void qsa_attention_softmax_value_f16(
         constant qwen4exp_qsa_attention_args & args [[buffer(0)]],
         device const float * raw_gate [[buffer(1)]],
         device const half * value_cache [[buffer(2)]],
@@ -1246,15 +1255,24 @@ kernel void kernel_qwen4exp_qsa_attention_softmax_value_f16(
         const int position = token_ids[slot];
         if (position < 0 || uint(position) >= args.cache_capacity) continue;
         const ulong value_start = ((ulong)uint(position) * args.kv_heads + kv_head) * args.head_dim;
-        accumulator += float(value_cache[value_start + lane])
-            * head_logits[slot];
+        // Dense packed QSA converts normalized probabilities before P.V.
+        const float mass = head_logits[slot];
+        const float p = HalfOperands && scratch[8] > 0.0f
+            ? float(half(mass / scratch[8])) : mass;
+        accumulator += float(value_cache[value_start + lane]) * p;
     }
     const uint output_index = query_head * args.head_dim + lane;
     const float gate = 1.0f / (1.0f + exp(-raw_gate[output_index]));
     output[output_index] = scratch[8] > 0.0f
-        ? accumulator / scratch[8] * gate
+        ? (HalfOperands ? accumulator : accumulator / scratch[8]) * gate
         : 0.0f;
 }
+
+typedef decltype(qsa_attention_softmax_value_f16<false>) qsa_attention_softmax_value_f16_t;
+template [[host_name("kernel_qwen4exp_qsa_attention_softmax_value_f16")]]
+kernel qsa_attention_softmax_value_f16_t qsa_attention_softmax_value_f16<false>;
+template [[host_name("kernel_qwen4exp_qsa_softmax_value_f16_operands_probe")]]
+kernel qsa_attention_softmax_value_f16_t qsa_attention_softmax_value_f16<true>;
 
 kernel void kernel_qwen4exp_qsa_attention_logits_packed_f16(
         constant qwen4exp_qsa_packed_attention_args & args [[buffer(0)]],

@@ -5811,7 +5811,14 @@ fn encode_attention_logits_tensors(
     id_count: usize,
 ) -> Result<(), MetalError> {
     let g = geometry;
-    let pso = ctx.pipeline("kernel_qwen4exp_qsa_attention_logits_f16")?;
+    let kernel = "kernel_qwen4exp_qsa_attention_logits_f16";
+    #[cfg(test)]
+    let kernel = if crate::qwen4exp_precision_probe::f16_dense_attention() {
+        "kernel_qwen4exp_qsa_logits_f16_operands_probe"
+    } else {
+        kernel
+    };
+    let pso = ctx.pipeline(kernel)?;
     enc.set_pipeline(&pso);
     enc.set_bytes(0, &attention_args(g, id_count));
     enc.set_tensor(1, query);
@@ -5867,7 +5874,14 @@ fn encode_attention_softmax_value_tensors(
     id_count: usize,
 ) -> Result<(), MetalError> {
     let g = geometry;
-    let pso = ctx.pipeline("kernel_qwen4exp_qsa_attention_softmax_value_f16")?;
+    let kernel = "kernel_qwen4exp_qsa_attention_softmax_value_f16";
+    #[cfg(test)]
+    let kernel = if crate::qwen4exp_precision_probe::f16_dense_attention() {
+        "kernel_qwen4exp_qsa_softmax_value_f16_operands_probe"
+    } else {
+        kernel
+    };
+    let pso = ctx.pipeline(kernel)?;
     enc.set_pipeline(&pso);
     enc.set_bytes(0, &attention_args(g, id_count));
     enc.set_tensor(1, raw_gate);

@@ -318,12 +318,14 @@ EXPERT_NATIVE_GATE_UP("iq2_xxs", 66, 16, expert_dequantize_iq2_xxs)
 // one high-bit byte four, scales apply once per eight-weight group, and the
 // mins use the activation sums. Same bindings, grid (n_out / 4 threadgroups
 // of four simdgroups, one channel each), guards and epilogue as
-// kernel_expert_native_f32; F32 operands only (the host never sends the
-// half-operand flag for Q5_K). Summation order differs from the one-row
+// kernel_expert_native_f32. The test-only half-operand specialization keeps
+// this lane mapping and rounds decoded coefficients before the dot product.
+// Summation order differs from the one-row
 // kernel (decode probe on M5: q_b -13%, attention output_b -17%, shared
 // gate -19%).
+template <bool HalfOperands>
 [[max_total_threads_per_threadgroup(128)]]
-kernel void kernel_expert_native_q5_K_f32_split(
+kernel void expert_native_q5_K_split(
         constant expert_native_args & args [[buffer(0)]],
         device const uchar * bank [[buffer(1)]],
         device const float * input [[buffer(2)]],
@@ -391,6 +393,25 @@ kernel void kernel_expert_native_q5_K_f32_split(
         sc16[1] = a[2] & kmask1;
         sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
         sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
+        if (HalfOperands) {
+            const float4 dl = float(dh[0]) * float4(sc8[0], sc8[1], sc8[4], sc8[5]);
+            const float4 ml = float(dh[1]) * float4(sc8[2], sc8[3], sc8[6], sc8[7]);
+            float4 acc = 0.0f;
+            QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
+                const uchar h = qh[l];
+                const float4 q = float4(
+                    (q1[l] & 15u) + ((h & hm1) ? 16u : 0u),
+                    (q1[l] >> 4) + ((h & hm2) ? 16u : 0u),
+                    (q2[l] & 15u) + ((h & hm3) ? 16u : 0u),
+                    (q2[l] >> 4) + ((h & hm4) ? 16u : 0u));
+                const float4 w = float4(half4(dl * q - ml));
+                const float4 v = float4(half4(yl[l], yl[l + 8], yh[l], yh[l + 8]));
+                acc = fma(w, v, acc);
+            }
+            sum += (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            y1 += 4 * 256;
+            continue;
+        }
         float4 acc1 = 0.0f;
         float4 acc2 = 0.0f;
         QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
@@ -414,7 +435,7 @@ kernel void kernel_expert_native_q5_K_f32_split(
     }
     const float value = simd_sum(sum);
     if (lane == 0) {
-        if (args.mode == 1) {
+        if (projection == 1) {
             const float g = min(output[out_index], args.clamp);
             const float u = clamp(value, -args.clamp, args.clamp);
             output[out_index] = (g / (1.0f + exp(-g))) * u;
@@ -423,6 +444,12 @@ kernel void kernel_expert_native_q5_K_f32_split(
         }
     }
 }
+
+typedef decltype(expert_native_q5_K_split<false>) expert_native_q5_K_split_t;
+template [[host_name("kernel_expert_native_q5_K_f32_split")]]
+kernel expert_native_q5_K_split_t expert_native_q5_K_split<false>;
+template [[host_name("kernel_expert_native_q5_K_f16_operands_probe")]]
+kernel expert_native_q5_K_split_t expert_native_q5_K_split<true>;
 
 // Probe-only extension of the Q5_K work split above: the exact same lane
 // mapping (four channels per 128-thread threadgroup, one per simdgroup; each

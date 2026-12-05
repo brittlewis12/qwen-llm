@@ -495,6 +495,14 @@ fn bank_pipeline(
             format!("no native expert kernel for {:?}", bank.dtype),
         )
     })?;
+    #[cfg(test)]
+    let pipeline = if crate::qwen4exp_precision_probe::f16_projections()
+        && pipeline == "kernel_expert_native_q5_K_f32_split"
+    {
+        "kernel_expert_native_q5_K_f16_operands_probe".into()
+    } else {
+        pipeline
+    };
     check_expert_bank(
         kernel,
         bank,
@@ -700,23 +708,16 @@ pub fn encode_all_slots_gate_up_swiglu_native(
     top_k: usize,
     clamp: f32,
 ) -> Result<(), MetalError> {
+    let operands = NativeOperands::F32;
+    #[cfg(test)]
+    let operands = if crate::qwen4exp_precision_probe::f16_projections() {
+        NativeOperands::Half
+    } else {
+        operands
+    };
     encode_gate_up(
-        ctx,
-        enc,
-        gate_bank,
-        up_bank,
-        input,
-        ids,
-        status,
-        output,
-        n_in,
-        n_out,
-        experts,
-        top_k,
-        clamp,
-        None,
-        NativeOperands::F32,
-        false,
+        ctx, enc, gate_bank, up_bank, input, ids, status, output, n_in, n_out, experts, top_k,
+        clamp, None, operands, false,
     )
 }
 
@@ -1202,20 +1203,15 @@ pub fn encode_all_slots_down_native(
     experts: usize,
     top_k: usize,
 ) -> Result<(), MetalError> {
+    let operands = NativeOperands::F32;
+    #[cfg(test)]
+    let operands = if crate::qwen4exp_precision_probe::f16_projections() {
+        NativeOperands::Half
+    } else {
+        operands
+    };
     encode_down(
-        ctx,
-        enc,
-        bank,
-        input,
-        ids,
-        status,
-        output,
-        n_in,
-        n_out,
-        experts,
-        top_k,
-        None,
-        NativeOperands::F32,
+        ctx, enc, bank, input, ids, status, output, n_in, n_out, experts, top_k, None, operands,
     )
 }
 

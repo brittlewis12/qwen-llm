@@ -245,6 +245,10 @@ pub fn encode_mat_vec_dispatch(
         name: "(weight at mat_vec dispatch)".to_string(),
         dtype: weight.dtype,
     })?;
+    #[cfg(test)]
+    let staged = crate::qwen4exp_precision_probe::bfloat_operand(ctx, enc, weight, x)?;
+    #[cfg(test)]
+    let x = staged.as_ref().unwrap_or(x);
     Ok(kernel(ctx, enc, weight, x, y, n_in, n_out)?)
 }
 

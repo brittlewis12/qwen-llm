@@ -2177,11 +2177,22 @@ pub fn encode_mat_vec_q8_0_f32(
         });
     }
     let use_lcpp = mat_vec_q8_0_lcpp_enabled();
-    let pso = ctx.pipeline(if use_lcpp {
+    let kernel = if use_lcpp {
         "kernel_mat_vec_q8_0_f32_lcpp"
     } else {
         "kernel_mat_vec_q8_0_f32"
-    })?;
+    };
+    #[cfg(test)]
+    let kernel = if crate::qwen4exp_precision_probe::f16_projections() {
+        assert!(
+            use_lcpp,
+            "the rounding probe preserves the LCPP lane mapping"
+        );
+        "kernel_mat_vec_q8_0_f16_operands_probe"
+    } else {
+        kernel
+    };
+    let pso = ctx.pipeline(kernel)?;
     enc.set_pipeline(&pso);
 
     #[repr(C)]
@@ -2620,7 +2631,14 @@ pub fn encode_shared_swiglu_q8_0_f32(
             ),
         });
     }
-    let pso = ctx.pipeline("kernel_shared_swiglu_q8_0_f32_lcpp")?;
+    let kernel = "kernel_shared_swiglu_q8_0_f32_lcpp";
+    #[cfg(test)]
+    let kernel = if crate::qwen4exp_precision_probe::f16_projections() {
+        "kernel_shared_swiglu_q8_0_f16_operands_probe"
+    } else {
+        kernel
+    };
+    let pso = ctx.pipeline(kernel)?;
     enc.set_pipeline(&pso);
 
     #[repr(C)]

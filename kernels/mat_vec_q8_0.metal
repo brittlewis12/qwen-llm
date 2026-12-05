@@ -85,7 +85,8 @@ kernel void kernel_mat_vec_q8_0_f32(
     }
 }
 
-kernel void kernel_mat_vec_q8_0_f32_lcpp(
+template <bool HalfOperands>
+kernel void mat_vec_q8_0_f32_lcpp(
         constant mat_vec_q8_0_args & args   [[buffer(0)]],
         device const uchar         * weight [[buffer(1)]],
         device const float         * x      [[buffer(2)]],
@@ -116,7 +117,7 @@ kernel void kernel_mat_vec_q8_0_f32_lcpp(
 
     for (uint ib = ib0; ib < nb; ib += NSG * NQ) {
         for (ushort i = 0; i < NQ; ++i) {
-            xv[i] = xb[i];
+            xv[i] = HalfOperands ? float(half(xb[i])) : xb[i];
         }
 
         for (ushort row = 0; row < NR0; ++row) {
@@ -129,9 +130,11 @@ kernel void kernel_mat_vec_q8_0_f32_lcpp(
 
             float sumq = 0.0f;
             for (ushort i = 0; i < NQ; ++i) {
-                sumq += (float)qs[i] * xv[i];
+                float q = float(qs[i]);
+                if (HalfOperands) q = float(half(q * float(dh[0])));
+                sumq += q * xv[i];
             }
-            sumf[row] += sumq * (float)dh[0];
+            sumf[row] += HalfOperands ? sumq : sumq * float(dh[0]);
         }
 
         xb += (ulong)NSG * NQ * QK8_0;
@@ -162,6 +165,12 @@ kernel void kernel_mat_vec_q8_0_f32_lcpp(
         }
     }
 }
+
+typedef decltype(mat_vec_q8_0_f32_lcpp<false>) mat_vec_q8_0_lcpp_t;
+template [[host_name("kernel_mat_vec_q8_0_f32_lcpp")]]
+kernel mat_vec_q8_0_lcpp_t mat_vec_q8_0_f32_lcpp<false>;
+template [[host_name("kernel_mat_vec_q8_0_f16_operands_probe")]]
+kernel mat_vec_q8_0_lcpp_t mat_vec_q8_0_f32_lcpp<true>;
 
 struct mat_vec_q8_x3_args { uint n_in; uint n0; uint n1; uint n2; };
 // Matrix selection is uniform within each two-row threadgroup. Everything
@@ -638,7 +647,8 @@ kernel void kernel_mat_vec_q8_0_f32_lcpp_batch(
     }
 }
 
-kernel void kernel_shared_swiglu_q8_0_f32_lcpp(
+template <bool HalfOperands>
+kernel void shared_swiglu_q8_0_f32_lcpp(
         constant mat_vec_q8_0_args & args        [[buffer(0)]],
         device const uchar         * gate_weight [[buffer(1)]],
         device const uchar         * up_weight   [[buffer(2)]],
@@ -672,7 +682,7 @@ kernel void kernel_shared_swiglu_q8_0_f32_lcpp(
 
     for (uint ib = ib0; ib < nb; ib += NSG * NQ) {
         for (ushort i = 0; i < NQ; ++i) {
-            xv[i] = xb[i];
+            xv[i] = HalfOperands ? float(half(xb[i])) : xb[i];
         }
 
         for (ushort row = 0; row < NR0; ++row) {
@@ -691,11 +701,17 @@ kernel void kernel_shared_swiglu_q8_0_f32_lcpp(
             float sum_gate = 0.0f;
             float sum_up = 0.0f;
             for (ushort i = 0; i < NQ; ++i) {
-                sum_gate += (float)gate_qs[i] * xv[i];
-                sum_up += (float)up_qs[i] * xv[i];
+                float gate = float(gate_qs[i]);
+                float up = float(up_qs[i]);
+                if (HalfOperands) {
+                    gate = float(half(gate * float(gate_dh[0])));
+                    up = float(half(up * float(up_dh[0])));
+                }
+                sum_gate += gate * xv[i];
+                sum_up += up * xv[i];
             }
-            sumg[row] += sum_gate * (float)gate_dh[0];
-            sumu[row] += sum_up * (float)up_dh[0];
+            sumg[row] += HalfOperands ? sum_gate : sum_gate * float(gate_dh[0]);
+            sumu[row] += HalfOperands ? sum_up : sum_up * float(up_dh[0]);
         }
 
         xb += (ulong)NSG * NQ * QK8_0;
@@ -733,6 +749,12 @@ kernel void kernel_shared_swiglu_q8_0_f32_lcpp(
         }
     }
 }
+
+typedef decltype(shared_swiglu_q8_0_f32_lcpp<false>) shared_swiglu_q8_0_lcpp_t;
+template [[host_name("kernel_shared_swiglu_q8_0_f32_lcpp")]]
+kernel shared_swiglu_q8_0_lcpp_t shared_swiglu_q8_0_f32_lcpp<false>;
+template [[host_name("kernel_shared_swiglu_q8_0_f16_operands_probe")]]
+kernel shared_swiglu_q8_0_lcpp_t shared_swiglu_q8_0_f32_lcpp<true>;
 
 kernel void kernel_ds4_shared_swiglu_q8_0_f32_lcpp(
         constant ds4_shared_swiglu_q8_0_args & args [[buffer(0)]],

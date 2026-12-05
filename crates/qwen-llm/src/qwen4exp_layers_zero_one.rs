@@ -56,6 +56,7 @@ fn capture_composition_stage(
     source: &MetalTensor,
     width: usize,
 ) -> Result<(), Qwen4ExpLayersZeroOneError> {
+    crate::qwen4exp_precision_probe::boundary::stage(ctx, enc, layer, phase, source, width)?;
     encode_qwen4exp_composition_trace(
         ctx,
         enc,
@@ -972,6 +973,8 @@ pub(crate) fn validate_and_preflight_packed(
             ));
         }
         row_ids.extend_from_slice(&rows);
+        #[cfg(test)]
+        crate::qwen4exp_precision_probe::boundary::packed_ple_history(&advanced);
         next_history = advanced;
     }
     Ok((next_history, row_ids))

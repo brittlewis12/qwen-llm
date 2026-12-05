@@ -48,6 +48,7 @@ fn capture_composition_stage(
     source: &MetalTensor,
     width: usize,
 ) -> Result<(), Qwen4ExpLayerZeroError> {
+    crate::qwen4exp_precision_probe::boundary::stage(ctx, enc, LAYER, phase, source, width)?;
     encode_qwen4exp_composition_trace(
         ctx,
         enc,

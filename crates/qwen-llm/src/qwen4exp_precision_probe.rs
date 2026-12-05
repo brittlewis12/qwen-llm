@@ -7,6 +7,7 @@ use objc2_metal::MTLSize;
 use std::cell::{Cell, RefCell};
 
 mod replay;
+pub(crate) use replay::boundary;
 
 #[derive(Clone, Copy, Default)]
 struct F16Staging {

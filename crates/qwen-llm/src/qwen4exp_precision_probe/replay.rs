@@ -20,6 +20,9 @@ use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+#[path = "boundary.rs"]
+pub(crate) mod boundary;
+
 const MODEL: Fixture = Fixture {
     id: "qwen4-35b-a3b-ud-q4_k_xl",
     env: &[],

@@ -1117,6 +1117,53 @@ unsafe fn encode_gated_delta_net_packed_inner(
         enc,
         Qwen4ExpPackedProfileLabel::detail("gdn.recurrence", layer, MixerKind::GatedDeltaNet),
     )?;
+    #[cfg(test)]
+    crate::qwen4exp_precision_probe::boundary::GdnInterior::at_eos(tokens, |capture, rows| {
+        let prefix =
+            |tensor: &MetalTensor, width| tensor.view_subrange(0, vec![width as u64, rows as u64]);
+        let conv = g.conv_state_elements();
+        encode_copy_offset_f32(
+            ctx,
+            enc,
+            &qkv,
+            rows * g.conv_width() - conv,
+            &capture.conv,
+            conv,
+        )?;
+        encode_copy_offset_f32(
+            ctx,
+            enc,
+            delta_state,
+            0,
+            &capture.delta,
+            g.delta_state_elements(),
+        )?;
+        // Replay this prefix with the actual packed operands and initial state.
+        // The original command still executes the ordinary full recurrence.
+        crate::metal::encode_gdn_step_decay_packed_f32(
+            ctx,
+            enc,
+            &prefix(&query_norm, g.key_width()),
+            &prefix(&key_norm, g.key_width()),
+            &prefix(&value, g.value_width()),
+            &prefix(&decay, g.value_heads()),
+            &prefix(&beta, g.value_heads()),
+            &capture.delta,
+            &prefix(&capture.recurrent, g.value_width()),
+            rows,
+            g.value_heads(),
+            g.key_heads(),
+            g.head_dim(),
+        )?;
+        encode_copy_offset_f32(
+            ctx,
+            enc,
+            &capture.recurrent,
+            (rows - 1) * g.value_width(),
+            &capture.expected_last,
+            g.value_width(),
+        )
+    })?;
     let captured_recurrence = {
         #[cfg(test)]
         {
@@ -1154,6 +1201,8 @@ unsafe fn encode_gated_delta_net_packed_inner(
             g.head_dim,
         )?;
     }
+    #[cfg(test)]
+    crate::qwen4exp_precision_probe::boundary::GdnInterior::record_last(ctx, enc, &recurrent)?;
     end_optional(&mut profile, enc, marker)?;
     let marker = begin_optional(
         &mut profile,

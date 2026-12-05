@@ -1534,6 +1534,27 @@ so concurrent clients queue behind the request in flight. A startup line
 records the engine's reason (`serve batch: family=qwen4exp max_active=1
 native=false reason=...`).
 
+**Prefix reuse.** The server keeps the model's own ids; the encoder strips
+outer whitespace from reasoning and content when a client replays the turn. The
+model writes tight output almost always (no outer whitespace in 207 sampled
+generations, including 40 at temperature 1.6), and then the replayed history is
+token-for-token the consumed history: a follow-up reuses the whole previous
+turn (273 input tokens, 251 matched; 401, 374). When turn 1 did write outer
+whitespace (two sampled cases, a leading space in content), the live state is
+not a prefix of the re-rendered prompt and reuse falls back to the transcript
+boundary snapshot taken before turn 1's generation header: 25 of 90 and 25 of 83
+tokens matched, so the previous assistant turn and the new user turn are
+prefilled serially. The cost is paid once: the follow-up captures its own
+prompt, which already holds the stripped history, so the third turn matched 123
+of 141 and 110 of 128.
+
+Limits: a mid-conversation system or developer item is refused by the shared
+item parser (head only); there is no Qwen4 drafter; the owner scheduler is not
+used (see above); `x_qwen.template_style` is refused (Qwen4 defines no house
+departures from its encoder); a sampling request with `x_qwen.top_k: 0` on the
+GPU sampler returned a 500 (`gpu_sampler: all logits are negative infinity`) in
+one measured case and is not investigated here.
+
 ## Wire subset (Open Responses)
 
 This section describes the Qwen/DeepSeek/Muse chat profiles; K2's narrower raw and

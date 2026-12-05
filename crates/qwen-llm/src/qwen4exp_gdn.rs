@@ -1890,6 +1890,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
+    mod prefill_parity;
+
     fn packed_test_context() -> Option<MetalContext> {
         crate::test_fixtures::metal_context_or_skip()
     }

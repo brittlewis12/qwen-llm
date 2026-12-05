@@ -295,6 +295,48 @@ semantics").
   break deterministically and count as near-ties. Selection injection (native
   forced to the reference set) keeps the continuous bounds meaningful where
   sets differ.
+- Decision injection, amended 2026-12-04 before any serial corpus was judged.
+  Recorded natural-mode verdict: native serial fails the continuous bounds on
+  v2 and v3 because MoE routing flips at near-ties and the flip cascades. At
+  v3 step 9 layer 0 the engines pick different 8th experts with 8th-9th
+  router-logit margins of 1.4e-6 (native) and 7.1e-5 (llama.cpp); injecting
+  llama.cpp's experts there restores every layer to about 1e-4. On v2, steps
+  0-143 agree, and injecting the two root flips (step 160 layer 30, step 200
+  layer 21) removes all 18 downstream flips. llama.cpp itself differs between
+  n_ctx 256 and 1024 on v2. HF in BF16 activations flips seven of eight layer-0
+  experts relative to FP32, so this router is decided by noise at near-ties.
+  The judged serial mode therefore:
+  - injects the reference's selected MoE expert ids (native computes the
+    routing weights itself, over exactly the injected ids, in the reference's
+    order) and selected QSA blocks at every step and layer, from a reference
+    capture that covers every step and layer at one fixed n_ctx per corpus
+    (native's n_ctx recorded alongside);
+  - applies the continuous bounds above unchanged, and also gates the scores
+    each selection sorts on (MoE router logits, QSA indexer scores) at 1e-3
+    relative RMS worst;
+  - checks decisions at every (step, layer): native's own selection, ranked
+    on its pre-override scores (the same scores the engine ranks on), must
+    equal the reference's except for swaps whose members' reference scores
+    all lie within delta of the reference selection boundary (the midpoint of
+    the 8th and 9th experts, or of the 512th and 513th blocks). delta is four
+    times the measured maximum absolute score error at that (step, layer),
+    capped at 4e-3 times the RMS of the reference scores there (four times
+    the 1e-3 relative-RMS bound, so a bug cannot widen its own tolerance).
+    Ties break by lower id. Predicted before freezing, from natural-mode
+    captures that are identical to injected mode up to the first flip: both
+    v2 root flips are allowed (step 160 layer 30: swap distance 7.0e-4,
+    delta 9.3e-3; step 200 layer 21: 9.5e-6 against 1.4e-4);
+  - requires selection-only planted bugs (a router row read from the wrong
+    expert, top-k off by one, a wrong indexer key-pooling stride) to fail the
+    decision check by at least ten times, measured as the worst violating
+    swap's distance from the boundary divided by delta;
+  - reports flip counts and margins, and reports natural mode without gating.
+  The global QSA delta from the v1 pilot (native-vs-llama.cpp indexer score
+  error at most 3.59e-3, p99 2.91e-3, over 980 entries) is kept as
+  provenance and superseded by the local rule. Expected and recorded now: on
+  the 4,200-position corpus, gradual drift without flips may push HC-stream
+  relative RMS past 1e-3 even in injected mode; that would be a finding, not
+  a reason to loosen the bound.
 - Planted bugs: before any corpus is judged, each of these must fail the gate
   by at least ten times its bound: PLE dropped, two HC streams swapped, PLE
   history off by one, history carried across EOS, a wrong rope section, the

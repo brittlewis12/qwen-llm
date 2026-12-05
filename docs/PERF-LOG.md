@@ -6,6 +6,29 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-05 - Qwen4 Decode Geometry Gates: Top-K And Split PASS, HC Rejected
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, separate tg128 ABBA processes
+  under both locks. Top-k (`49480bc68`) N power-of-two 32..512/K1..16:
+  v3 4,308 full logits bitwise, 8K selector **8.08→0.32ms**.
+  Split (`0049278c8`) 1..3 query heads/SIMD, 4 SIMD/KV, unchanged
+  GQA12 specialization: **8.19→0.49ms** value path.
+- M4 mean A→B tok/s d0/8K/32K: top-k **41.90→60.93 /
+  31.61→40.27 / 30.90→39.38**; split **61.51→61.72 /
+  40.64→56.90 / 39.73→55.55**. Combined 8K ~1.78x prior baseline.
+  New 8K census 17.51ms: Q8 matvec 7.07, Q5_K expert 1.29,
+  Q4_K expert 0.95, Q6_K head 0.83, QSA logits 0.64ms.
+- Split v3/v4 dNLL +0.000582/-0.003494, KL 0.000572/0.009615.
+  HC operator passes but v4 +0.012014/KL 0.031295 **fail**; candidate
+  removed, not timed. Exact N2..4 Q8 output guard `a367d4fbf`:
+  Qwen4 K4096/H2048 independent matvec bitwise.
+- M5 combined (loaded) d0/8K/32K **55.34→78.85 / 38.35→75.20 /
+  35.74→77.97**; indicative, especially 32K with rising last-A load.
+  Combined v4 exactly repeats M4. M5 focused 10/10, tripwire/CLI/fmt pass.
+  Next: Q8 projection bandwidth and A3B experts; shared M4 pool device
+  gate unchanged.
+  [All samples, quality, load and census](bench/2026-12-05-qwen4-decode-gates/README.md).
+
 ## 2026-12-05 - Qwen4-35B-A3B M4 Baseline And Census: Two Flash-Next Shape Gates Cost 48% Of 8K Decode
 
 - M4 Max, `Qwen4-35B-A3B` UD-Q4_K_XL, release build of main `8339fbd95`

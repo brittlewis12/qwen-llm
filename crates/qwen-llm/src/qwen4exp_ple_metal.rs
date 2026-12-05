@@ -847,14 +847,6 @@ pub(crate) unsafe fn encode_qwen4exp_ple_packed_motor(
     )?;
     encode_gate_packed(ctx, enc, &key_norm, &query_norm, &value, &gated, g, tokens)?;
     encode_grouped_rms_norm_packed(ctx, enc, &gated, weights.conv_norm, &conv_input, g, tokens)?;
-    #[cfg(test)]
-    crate::qwen4exp_precision_probe::boundary::packed_ple_conv(
-        ctx,
-        enc,
-        &conv_input,
-        g.hyper_width(),
-        tokens,
-    )?;
     encode_conv_epilogue_packed(
         ctx,
         enc,

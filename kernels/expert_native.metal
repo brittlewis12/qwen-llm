@@ -3,7 +3,6 @@
 #include <metal_stdlib>
 using namespace metal;
 #include "native_dequant_f32.h"
-#include "research/qwen4exp_stochastic_round.h"
 #include "iq2_xs_grid.metalh"
 #include "iq2_xxs_decode.metalh"
 #include "mxfp4_decode.metalh"
@@ -114,30 +113,11 @@ inline float expert_native_half_dot(device const uchar * row,
     return simd_sum(partial);
 }
 
-template <ushort BYTES, ushort NL,
-          void (*DEQ)(device const uchar *, short, thread float4x4 &)>
-inline float expert_native_stochastic_dot(device const uchar * row,
-                                          device const float * x,
-                                          uint n_in, ushort lane,
-                                          uint2 seeds, uint weight_base, uint activation_base) {
-    float partial = 0.0f;
-    for (uint k = uint(lane) * 16u; k < n_in; k += 512u) {
-        float4x4 decoded;
-        DEQ(row + (k / (16u * NL)) * BYTES, short((k / 16u) % NL), decoded);
-        QT_FOR_UNROLL (uint i = 0; i < 16; ++i) {
-            const float w = q4_stochastic_half(decoded[i / 4][i % 4], seeds.x, weight_base + k + i);
-            const float v = q4_stochastic_half(x[k + i], seeds.y, activation_base + k + i);
-            partial = fma(w, v, partial);
-        }
-    }
-    return simd_sum(partial);
-}
-
 // DENSE: 0=quantized, 1=F32, 2=F16, 3=BF16. Dense tails permit any K;
 // quantized K is an integral number of storage blocks, checked by the host.
 template <ushort BYTES, ushort NL,
           void (*DEQ)(device const uchar *, short, thread float4x4 &),
-          ushort DENSE = 0, bool MXFP4 = false, bool Stochastic = false>
+          ushort DENSE = 0, bool MXFP4 = false>
 [[max_total_threads_per_threadgroup(128)]]
 kernel void kernel_expert_native_f32(
         constant expert_native_args & args [[buffer(0)]],
@@ -146,7 +126,6 @@ kernel void kernel_expert_native_f32(
         device const int * ids [[buffer(3)]],
         device const int * status [[buffer(4)]],
         device float * output [[buffer(5)]],
-        constant uint2 & probe_seeds [[buffer(6)]],
         uint3 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort simd [[simdgroup_index_in_threadgroup]]) {
@@ -172,11 +151,7 @@ kernel void kernel_expert_native_f32(
     const uint projection = args.mode & EXPERT_NATIVE_PROJECTION_MASK;
     device const float * x = input + (projection == 2 ? selected : ulong(token)) * args.n_in;
     if ((args.mode & EXPERT_NATIVE_HALF_OPERANDS) != 0) {
-        const float value = Stochastic
-            ? expert_native_stochastic_dot<BYTES, NL, DEQ>(row, x, args.n_in, lane,
-                probe_seeds, (uint(expert) * args.n_out + channel) * args.n_in,
-                projection == 2 ? slot * args.n_in : 0u)
-            : expert_native_half_dot<BYTES, NL, DEQ>(row, x, args.n_in, lane);
+        const float value = expert_native_half_dot<BYTES, NL, DEQ>(row, x, args.n_in, lane);
         if (lane == 0) {
             if (projection == 1) {
                 const float g = min(output[out_index], args.clamp);
@@ -256,11 +231,6 @@ template [[host_name("kernel_expert_native_iq2_xxs_f32")]] kernel expert_native_
 template [[host_name("kernel_expert_native_mxfp4_f32")]] kernel expert_native_t kernel_expert_native_f32<17, 2, expert_dequantize_mxfp4, 0, true>;
 template [[host_name("kernel_expert_native_iq1_s_f32")]] kernel expert_native_t kernel_expert_native_f32<50, 16, expert_dequantize_iq1_s>;
 template [[host_name("kernel_expert_native_iq1_m_f32")]] kernel expert_native_t kernel_expert_native_f32<56, 16, expert_dequantize_iq1_m>;
-
-template [[host_name("kernel_expert_native_q4_K_stochastic_operands_probe")]]
-kernel expert_native_t kernel_expert_native_f32<QT_Q4_K_BYTES, QT_Q4_K_NL, latent_dequantize_q4_K, 0, false, true>;
-template [[host_name("kernel_expert_native_q6_K_stochastic_operands_probe")]]
-kernel expert_native_t kernel_expert_native_f32<QT_Q6_K_BYTES, QT_Q6_K_NL, latent_dequantize_q6_K, 0, false, true>;
 
 // Fused gate/up + SwiGLU for one storage type. A 4-simdgroup threadgroup owns
 // two adjacent channels: simdgroups 0-1 compute gate, 2-3 compute up, then
@@ -348,25 +318,21 @@ EXPERT_NATIVE_GATE_UP("iq2_xxs", 66, 16, expert_dequantize_iq2_xxs)
 // one high-bit byte four, scales apply once per eight-weight group, and the
 // mins use the activation sums. Same bindings, grid (n_out / 4 threadgroups
 // of four simdgroups, one channel each), guards and epilogue as
-// kernel_expert_native_f32. The test-only half-operand specialization keeps
-// this lane mapping and rounds decoded coefficients before the dot product.
-// Summation order differs from the one-row
+// kernel_expert_native_f32; F32 operands only (the host never sends the
+// half-operand flag for Q5_K). Summation order differs from the one-row
 // kernel (decode probe on M5: q_b -13%, attention output_b -17%, shared
 // gate -19%).
-template <ushort Rounding>
 [[max_total_threads_per_threadgroup(128)]]
-kernel void expert_native_q5_K_split(
+kernel void kernel_expert_native_q5_K_f32_split(
         constant expert_native_args & args [[buffer(0)]],
         device const uchar * bank [[buffer(1)]],
         device const float * input [[buffer(2)]],
         device const int * ids [[buffer(3)]],
         device const int * status [[buffer(4)]],
         device float * output [[buffer(5)]],
-        constant uint2 & probe_seeds [[buffer(6)]],
         uint3 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort simd [[simdgroup_index_in_threadgroup]]) {
-    constexpr bool HalfOperands = Rounding != 0;
     const uint channel = group.x * 4u + uint(simd);
     const uint slot = group.y;
     const uint token = group.z;
@@ -425,40 +391,6 @@ kernel void expert_native_q5_K_split(
         sc16[1] = a[2] & kmask1;
         sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
         sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
-        if (HalfOperands) {
-            const float4 dl = float(dh[0]) * float4(sc8[0], sc8[1], sc8[4], sc8[5]);
-            const float4 ml = float(dh[1]) * float4(sc8[2], sc8[3], sc8[6], sc8[7]);
-            float4 acc = 0.0f;
-            QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
-                const uchar h = qh[l];
-                const float4 q = float4(
-                    (q1[l] & 15u) + ((h & hm1) ? 16u : 0u),
-                    (q1[l] >> 4) + ((h & hm2) ? 16u : 0u),
-                    (q2[l] & 15u) + ((h & hm3) ? 16u : 0u),
-                    (q2[l] >> 4) + ((h & hm4) ? 16u : 0u));
-                float4 w;
-                float4 v;
-                if (Rounding == 2) {
-                    const float4 decoded = dl * q - ml;
-                    const float4 activation = float4(yl[l], yl[l + 8], yh[l], yh[l + 8]);
-                    const uint base = uint(y1 - x) + l;
-                    const uint weight_base = (uint(expert) * args.n_out + channel) * args.n_in;
-                    QT_FOR_UNROLL (uint j = 0; j < 4; ++j) {
-                        const uint k = base + (j / 2u) * 128u + (j % 2u) * 32u;
-                        w[j] = q4_stochastic_half(decoded[j], probe_seeds.x, weight_base + k);
-                        v[j] = q4_stochastic_half(activation[j], probe_seeds.y,
-                            (projection == 2 ? slot * args.n_in : 0u) + k);
-                    }
-                } else {
-                    w = float4(half4(dl * q - ml));
-                    v = float4(half4(yl[l], yl[l + 8], yh[l], yh[l + 8]));
-                }
-                acc = fma(w, v, acc);
-            }
-            sum += (acc[0] + acc[1]) + (acc[2] + acc[3]);
-            y1 += 4 * 256;
-            continue;
-        }
         float4 acc1 = 0.0f;
         float4 acc2 = 0.0f;
         QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
@@ -482,7 +414,7 @@ kernel void expert_native_q5_K_split(
     }
     const float value = simd_sum(sum);
     if (lane == 0) {
-        if (projection == 1) {
+        if (args.mode == 1) {
             const float g = min(output[out_index], args.clamp);
             const float u = clamp(value, -args.clamp, args.clamp);
             output[out_index] = (g / (1.0f + exp(-g))) * u;
@@ -491,15 +423,6 @@ kernel void expert_native_q5_K_split(
         }
     }
 }
-
-typedef decltype(expert_native_q5_K_split<0>) expert_native_q5_K_split_t;
-template [[host_name("kernel_expert_native_q5_K_f32_split")]]
-kernel expert_native_q5_K_split_t expert_native_q5_K_split<0>;
-template [[host_name("kernel_expert_native_q5_K_f16_operands_probe")]]
-kernel expert_native_q5_K_split_t expert_native_q5_K_split<1>;
-
-template [[host_name("kernel_expert_native_q5_K_stochastic_operands_probe")]]
-kernel expert_native_q5_K_split_t expert_native_q5_K_split<2>;
 
 // Probe-only extension of the Q5_K work split above: the exact same lane
 // mapping (four channels per 128-thread threadgroup, one per simdgroup; each

@@ -416,7 +416,7 @@ fn plan_qwen4exp_prefill_execution_from(
     })
 }
 
-pub(crate) fn prefill_command_ranges_from(
+fn prefill_command_ranges_from(
     start: usize,
     count: usize,
     rows: Option<usize>,

@@ -29,8 +29,6 @@ mod controls;
 
 #[cfg(test)]
 pub(crate) mod frontier_capture;
-#[cfg(test)]
-mod layer_one_swap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Qwen4ExpGdnError {
@@ -602,8 +600,6 @@ pub fn encode_gated_delta_net<'a>(
 ) -> Result<GatedDeltaNetMetalRead<'a>, Qwen4ExpGdnError> {
     validate_decode(ctx, enc, input, weights, workspace)?;
     reserve_command(workspace, enc)?;
-    #[cfg(test)]
-    let swap = layer_one_swap::serial_before(ctx, enc, weights, input, workspace)?;
 
     let geometry = workspace.geometry;
     encode_mat_vec_dispatch(
@@ -634,8 +630,6 @@ pub fn encode_gated_delta_net<'a>(
         geometry.value_width(),
         geometry.hidden_size,
     )?;
-    #[cfg(test)]
-    layer_one_swap::serial_after(ctx, enc, swap, &workspace.output)?;
 
     Ok(GatedDeltaNetMetalRead { workspace })
 }
@@ -1117,66 +1111,10 @@ unsafe fn encode_gated_delta_net_packed_inner(
         enc,
         Qwen4ExpPackedProfileLabel::detail("gdn.recurrence", layer, MixerKind::GatedDeltaNet),
     )?;
-    #[cfg(test)]
-    crate::qwen4exp_precision_probe::boundary::GdnInterior::at_eos(tokens, |capture, rows| {
-        let prefix =
-            |tensor: &MetalTensor, width| tensor.view_subrange(0, vec![width as u64, rows as u64]);
-        let conv = g.conv_state_elements();
-        encode_copy_offset_f32(
-            ctx,
-            enc,
-            &qkv,
-            rows * g.conv_width() - conv,
-            &capture.conv,
-            conv,
-        )?;
-        encode_copy_offset_f32(
-            ctx,
-            enc,
-            delta_state,
-            0,
-            &capture.delta,
-            g.delta_state_elements(),
-        )?;
-        // Replay this prefix with the actual packed operands and initial state.
-        // The original command still executes the ordinary full recurrence.
-        crate::metal::encode_gdn_step_decay_packed_f32(
-            ctx,
-            enc,
-            &prefix(&query_norm, g.key_width()),
-            &prefix(&key_norm, g.key_width()),
-            &prefix(&value, g.value_width()),
-            &prefix(&decay, g.value_heads()),
-            &prefix(&beta, g.value_heads()),
-            &capture.delta,
-            &prefix(&capture.recurrent, g.value_width()),
-            rows,
-            g.value_heads(),
-            g.key_heads(),
-            g.head_dim(),
-        )?;
-        encode_copy_offset_f32(
-            ctx,
-            enc,
-            &capture.recurrent,
-            (rows - 1) * g.value_width(),
-            &capture.expected_last,
-            g.value_width(),
-        )
-    })?;
     let captured_recurrence = {
         #[cfg(test)]
         {
             frontier_capture::checkpoint(ctx, enc, frontier.as_ref(), delta_state, scratch, tokens)?
-                || layer_one_swap::packed_checkpoint(
-                    ctx,
-                    enc,
-                    weights,
-                    input,
-                    delta_state,
-                    scratch,
-                    tokens,
-                )?
         }
         #[cfg(not(test))]
         {
@@ -1201,8 +1139,6 @@ unsafe fn encode_gated_delta_net_packed_inner(
             g.head_dim,
         )?;
     }
-    #[cfg(test)]
-    crate::qwen4exp_precision_probe::boundary::GdnInterior::record_last(ctx, enc, &recurrent)?;
     end_optional(&mut profile, enc, marker)?;
     let marker = begin_optional(
         &mut profile,
@@ -1238,8 +1174,6 @@ unsafe fn encode_gated_delta_net_packed_inner(
     end_optional(&mut profile, enc, marker)?;
     #[cfg(test)]
     frontier_capture::after(ctx, enc, frontier.as_ref(), input, scratch)?;
-    #[cfg(test)]
-    layer_one_swap::packed_after(ctx, enc, weights, &output, tokens)?;
     Ok(output)
 }
 

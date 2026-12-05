@@ -3421,18 +3421,6 @@ fn encode_selected_index_primitives(
         query_count,
         false,
     )?;
-    #[cfg(test)]
-    if let Some(layer) = QWEN4EXP_QSA_CAPTURE_LAYER.get() {
-        crate::qwen4exp_precision_probe::decisions::packed_qsa(
-            ctx,
-            enc,
-            layer,
-            start_position,
-            query_count,
-            &views.scores,
-            &views.selected_blocks,
-        )?;
-    }
     encode_expand_ids_packed(
         ctx,
         enc,
@@ -4527,17 +4515,6 @@ fn encode_step_parts(
         }
         if visible_blocks > g.block_budget() {
             encode_select_blocks(ctx, enc, workspace, visible_blocks)?;
-            #[cfg(test)]
-            if let Some(layer) = QWEN4EXP_QSA_CAPTURE_LAYER.get() {
-                crate::qwen4exp_precision_probe::decisions::serial_qsa(
-                    ctx,
-                    enc,
-                    layer,
-                    position,
-                    &workspace.scores,
-                    &workspace.selected_blocks,
-                )?;
-            }
         } else {
             encode_fill_blocks(ctx, enc, workspace, visible_blocks, sequence_length)?;
         }
@@ -5834,29 +5811,13 @@ fn encode_attention_logits_tensors(
     id_count: usize,
 ) -> Result<(), MetalError> {
     let g = geometry;
-    let kernel = "kernel_qwen4exp_qsa_attention_logits_f16";
-    #[cfg(test)]
-    let kernel = if crate::qwen4exp_precision_probe::f16_dense_attention() {
-        if crate::qwen4exp_precision_probe::stochastic_active() {
-            "kernel_qwen4exp_qsa_logits_stochastic_operands_probe"
-        } else {
-            "kernel_qwen4exp_qsa_logits_f16_operands_probe"
-        }
-    } else {
-        kernel
-    };
-    let pso = ctx.pipeline(kernel)?;
+    let pso = ctx.pipeline("kernel_qwen4exp_qsa_attention_logits_f16")?;
     enc.set_pipeline(&pso);
     enc.set_bytes(0, &attention_args(g, id_count));
     enc.set_tensor(1, query);
     enc.set_tensor(2, key_cache);
     enc.set_tensor(3, token_ids);
     enc.set_tensor(4, logits);
-    #[cfg(test)]
-    if kernel == "kernel_qwen4exp_qsa_logits_stochastic_operands_probe" {
-        enc.set_bytes(5, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
-    }
-
     let pairs = id_count * g.query_heads;
     enc.dispatch(
         MTLSize {
@@ -5906,18 +5867,7 @@ fn encode_attention_softmax_value_tensors(
     id_count: usize,
 ) -> Result<(), MetalError> {
     let g = geometry;
-    let kernel = "kernel_qwen4exp_qsa_attention_softmax_value_f16";
-    #[cfg(test)]
-    let kernel = if crate::qwen4exp_precision_probe::f16_dense_attention() {
-        if crate::qwen4exp_precision_probe::stochastic_active() {
-            "kernel_qwen4exp_qsa_softmax_value_stochastic_operands_probe"
-        } else {
-            "kernel_qwen4exp_qsa_softmax_value_f16_operands_probe"
-        }
-    } else {
-        kernel
-    };
-    let pso = ctx.pipeline(kernel)?;
+    let pso = ctx.pipeline("kernel_qwen4exp_qsa_attention_softmax_value_f16")?;
     enc.set_pipeline(&pso);
     enc.set_bytes(0, &attention_args(g, id_count));
     enc.set_tensor(1, raw_gate);
@@ -5925,11 +5875,6 @@ fn encode_attention_softmax_value_tensors(
     enc.set_tensor(3, token_ids);
     enc.set_tensor(4, logits);
     enc.set_tensor(5, attention);
-    #[cfg(test)]
-    if kernel == "kernel_qwen4exp_qsa_softmax_value_stochastic_operands_probe" {
-        enc.set_bytes(6, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
-    }
-
     enc.set_threadgroup_memory(0, ATTENTION_SCRATCH_BYTES);
     enc.dispatch(
         MTLSize {

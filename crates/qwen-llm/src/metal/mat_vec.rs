@@ -2177,26 +2177,11 @@ pub fn encode_mat_vec_q8_0_f32(
         });
     }
     let use_lcpp = mat_vec_q8_0_lcpp_enabled();
-    let kernel = if use_lcpp {
+    let pso = ctx.pipeline(if use_lcpp {
         "kernel_mat_vec_q8_0_f32_lcpp"
     } else {
         "kernel_mat_vec_q8_0_f32"
-    };
-    #[cfg(test)]
-    let kernel = if crate::qwen4exp_precision_probe::f16_projections() {
-        assert!(
-            use_lcpp,
-            "the rounding probe preserves the LCPP lane mapping"
-        );
-        if crate::qwen4exp_precision_probe::stochastic_active() {
-            "kernel_mat_vec_q8_0_stochastic_operands_probe"
-        } else {
-            "kernel_mat_vec_q8_0_f16_operands_probe"
-        }
-    } else {
-        kernel
-    };
-    let pso = ctx.pipeline(kernel)?;
+    })?;
     enc.set_pipeline(&pso);
 
     #[repr(C)]
@@ -2215,10 +2200,6 @@ pub fn encode_mat_vec_q8_0_f32(
     enc.set_tensor(1, weight);
     enc.set_tensor(2, x);
     enc.set_tensor(3, y);
-    #[cfg(test)]
-    if kernel == "kernel_mat_vec_q8_0_stochastic_operands_probe" {
-        enc.set_bytes(4, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
-    }
 
     let (nr0, nsg) = if use_lcpp { (2, 4) } else { (1, 2) };
     if use_lcpp {
@@ -2639,18 +2620,7 @@ pub fn encode_shared_swiglu_q8_0_f32(
             ),
         });
     }
-    let kernel = "kernel_shared_swiglu_q8_0_f32_lcpp";
-    #[cfg(test)]
-    let kernel = if crate::qwen4exp_precision_probe::f16_projections() {
-        if crate::qwen4exp_precision_probe::stochastic_active() {
-            "kernel_shared_swiglu_q8_0_stochastic_operands_probe"
-        } else {
-            "kernel_shared_swiglu_q8_0_f16_operands_probe"
-        }
-    } else {
-        kernel
-    };
-    let pso = ctx.pipeline(kernel)?;
+    let pso = ctx.pipeline("kernel_shared_swiglu_q8_0_f32_lcpp")?;
     enc.set_pipeline(&pso);
 
     #[repr(C)]
@@ -2670,10 +2640,6 @@ pub fn encode_shared_swiglu_q8_0_f32(
     enc.set_tensor(2, up_weight);
     enc.set_tensor(3, x);
     enc.set_tensor(4, y);
-    #[cfg(test)]
-    if kernel == "kernel_shared_swiglu_q8_0_stochastic_operands_probe" {
-        enc.set_bytes(5, &crate::qwen4exp_precision_probe::next_stochastic_seeds());
-    }
 
     let nr0 = 2usize;
     let nsg = 4usize;

@@ -18,7 +18,6 @@
 
 #include <metal_stdlib>
 using namespace metal;
-#include "research/qwen4exp_stochastic_round.h"
 
 constant constexpr int  QK8_0      = 32;
 constant constexpr int  Q8_0_BYTES = 34;  // sizeof(half) + 32 int8
@@ -86,18 +85,15 @@ kernel void kernel_mat_vec_q8_0_f32(
     }
 }
 
-template <ushort Rounding>
-kernel void mat_vec_q8_0_f32_lcpp(
+kernel void kernel_mat_vec_q8_0_f32_lcpp(
         constant mat_vec_q8_0_args & args   [[buffer(0)]],
         device const uchar         * weight [[buffer(1)]],
         device const float         * x      [[buffer(2)]],
         device       float         * y      [[buffer(3)]],
-        constant uint2 & probe_seeds [[buffer(4)]],
         threadgroup  float         * shmem  [[threadgroup(0)]],
         uint   tgpig [[threadgroup_position_in_grid]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
-    constexpr bool HalfOperands = Rounding != 0;
     constexpr ushort NW = 32;
     constexpr ushort NQ = NQ_Q80;
     constexpr ushort NR0 = NR0_Q80_LCPP;
@@ -120,8 +116,7 @@ kernel void mat_vec_q8_0_f32_lcpp(
 
     for (uint ib = ib0; ib < nb; ib += NSG * NQ) {
         for (ushort i = 0; i < NQ; ++i) {
-            xv[i] = q4_probe_half<Rounding>(xb[i],
-                Rounding == 2 ? probe_seeds.y : 0u, ib * QK8_0 + il * NQ + i);
+            xv[i] = xb[i];
         }
 
         for (ushort row = 0; row < NR0; ++row) {
@@ -134,13 +129,9 @@ kernel void mat_vec_q8_0_f32_lcpp(
 
             float sumq = 0.0f;
             for (ushort i = 0; i < NQ; ++i) {
-                float q = float(qs[i]);
-                if (HalfOperands) q = q4_probe_half<Rounding>(q * float(dh[0]),
-                    Rounding == 2 ? probe_seeds.x : 0u,
-                    (first_row + row) * args.n_in + ib * QK8_0 + il * NQ + i);
-                sumq += q * xv[i];
+                sumq += (float)qs[i] * xv[i];
             }
-            sumf[row] += HalfOperands ? sumq : sumq * float(dh[0]);
+            sumf[row] += sumq * (float)dh[0];
         }
 
         xb += (ulong)NSG * NQ * QK8_0;
@@ -171,15 +162,6 @@ kernel void mat_vec_q8_0_f32_lcpp(
         }
     }
 }
-
-typedef decltype(mat_vec_q8_0_f32_lcpp<0>) mat_vec_q8_0_lcpp_t;
-template [[host_name("kernel_mat_vec_q8_0_f32_lcpp")]]
-kernel mat_vec_q8_0_lcpp_t mat_vec_q8_0_f32_lcpp<0>;
-template [[host_name("kernel_mat_vec_q8_0_f16_operands_probe")]]
-kernel mat_vec_q8_0_lcpp_t mat_vec_q8_0_f32_lcpp<1>;
-
-template [[host_name("kernel_mat_vec_q8_0_stochastic_operands_probe")]]
-kernel mat_vec_q8_0_lcpp_t mat_vec_q8_0_f32_lcpp<2>;
 
 struct mat_vec_q8_x3_args { uint n_in; uint n0; uint n1; uint n2; };
 // Matrix selection is uniform within each two-row threadgroup. Everything
@@ -656,19 +638,16 @@ kernel void kernel_mat_vec_q8_0_f32_lcpp_batch(
     }
 }
 
-template <ushort Rounding>
-kernel void shared_swiglu_q8_0_f32_lcpp(
+kernel void kernel_shared_swiglu_q8_0_f32_lcpp(
         constant mat_vec_q8_0_args & args        [[buffer(0)]],
         device const uchar         * gate_weight [[buffer(1)]],
         device const uchar         * up_weight   [[buffer(2)]],
         device const float         * x           [[buffer(3)]],
         device       float         * y           [[buffer(4)]],
-        constant uint2 & probe_seeds [[buffer(5)]],
         threadgroup  float         * shmem       [[threadgroup(0)]],
         uint   tgpig [[threadgroup_position_in_grid]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
-    constexpr bool HalfOperands = Rounding != 0;
     constexpr ushort NW = 32;
     constexpr ushort NQ = NQ_Q80;
     constexpr ushort NR0 = NR0_Q80_LCPP;
@@ -693,8 +672,7 @@ kernel void shared_swiglu_q8_0_f32_lcpp(
 
     for (uint ib = ib0; ib < nb; ib += NSG * NQ) {
         for (ushort i = 0; i < NQ; ++i) {
-            xv[i] = q4_probe_half<Rounding>(xb[i],
-                Rounding == 2 ? probe_seeds.y : 0u, ib * QK8_0 + il * NQ + i);
+            xv[i] = xb[i];
         }
 
         for (ushort row = 0; row < NR0; ++row) {
@@ -713,20 +691,11 @@ kernel void shared_swiglu_q8_0_f32_lcpp(
             float sum_gate = 0.0f;
             float sum_up = 0.0f;
             for (ushort i = 0; i < NQ; ++i) {
-                float gate = float(gate_qs[i]);
-                float up = float(up_qs[i]);
-                if (HalfOperands) {
-                    const uint index = (first_row + row) * args.n_in + ib * QK8_0 + il * NQ + i;
-                    gate = q4_probe_half<Rounding>(gate * float(gate_dh[0]),
-                        Rounding == 2 ? probe_seeds.x : 0u, index);
-                    up = q4_probe_half<Rounding>(up * float(up_dh[0]),
-                        Rounding == 2 ? probe_seeds.x ^ 0xb389fa24u : 0u, index);
-                }
-                sum_gate += gate * xv[i];
-                sum_up += up * xv[i];
+                sum_gate += (float)gate_qs[i] * xv[i];
+                sum_up += (float)up_qs[i] * xv[i];
             }
-            sumg[row] += HalfOperands ? sum_gate : sum_gate * float(gate_dh[0]);
-            sumu[row] += HalfOperands ? sum_up : sum_up * float(up_dh[0]);
+            sumg[row] += sum_gate * (float)gate_dh[0];
+            sumu[row] += sum_up * (float)up_dh[0];
         }
 
         xb += (ulong)NSG * NQ * QK8_0;
@@ -764,15 +733,6 @@ kernel void shared_swiglu_q8_0_f32_lcpp(
         }
     }
 }
-
-typedef decltype(shared_swiglu_q8_0_f32_lcpp<0>) shared_swiglu_q8_0_lcpp_t;
-template [[host_name("kernel_shared_swiglu_q8_0_f32_lcpp")]]
-kernel shared_swiglu_q8_0_lcpp_t shared_swiglu_q8_0_f32_lcpp<0>;
-template [[host_name("kernel_shared_swiglu_q8_0_f16_operands_probe")]]
-kernel shared_swiglu_q8_0_lcpp_t shared_swiglu_q8_0_f32_lcpp<1>;
-
-template [[host_name("kernel_shared_swiglu_q8_0_stochastic_operands_probe")]]
-kernel shared_swiglu_q8_0_lcpp_t shared_swiglu_q8_0_f32_lcpp<2>;
 
 kernel void kernel_ds4_shared_swiglu_q8_0_f32_lcpp(
         constant ds4_shared_swiglu_q8_0_args & args [[buffer(0)]],

@@ -3174,9 +3174,6 @@ fn encode_tail_stage(
     workspace: &mut Qwen4ExpTextSessionMetalWorkspace,
     allow_hc_up_mix: bool,
 ) -> Result<(), Qwen4ExpTextSessionError> {
-    // Packed prefill reads each requested logit row through this scalar tail.
-    #[cfg(test)]
-    let _serial_tail = crate::qwen4exp_precision_probe::without_f16_projections();
     let final_read = crate::qwen4exp_metal::encode_final_gated_residual_mix_with_policy(
         ctx,
         enc,

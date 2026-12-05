@@ -194,6 +194,12 @@ Status, 2026-12-04: G1a and G5 (native tokenizer, ordinary encode, reserved
 slots, Qwen4 stops) landed, exact on every fixture case and special slot.
 The llama.cpp oracle, the native scalar path, the chat protocol module and
 the G0 fix are in review on their branches.
+G4a and G5 (identity, labels) and the P2 integration are built on a branch
+that lands after P1: the Qwen4 release identity is read from the file, `qwen
+run --user/--messages` and `qwen serve` render through the segment encoder and
+read output through the id-framed parser, and serve is single-flight with a
+serial prefill because packed prefill, batched decode and the causal executor
+are refused for these dtypes. See SERVE.md, "Qwen4-35B-A3B chat and tools".
 
 Gate bounds are fixed in advance, committed with the harness that applies
 them, and only then used to judge native output.

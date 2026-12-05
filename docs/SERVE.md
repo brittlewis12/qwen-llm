@@ -1469,6 +1469,71 @@ answer. A new session is admitted together with the request's transport
 allowance. These are wiring and cache-correctness checks, not
 reasoning-quality or sustained-service qualification.
 
+## Qwen4-35B-A3B chat and tools
+
+Qwen4 has its own release identity (`qwen info` reports `release:
+qwen4_35b_a3b`) and its own protocol; it never renders through the Qwen3.8
+contract. The identity is read from the file: architecture `qwen4exp`,
+`tokenizer.ggml.pre = "qwen4"` on the Qwen vocabulary, the control tokens the
+framing ids name (`<think>` 248068, `</think>` 248069, `<tool_call>` 248058,
+`</tool_call>` 248059, `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`), EOS
+`<|im_end|>`, the SHA-256 of the published (compatibility-only) chat template,
+and the reference geometry. A name is not evidence. Any other `qwen4exp` file
+keeps refusing `run --user/--messages`, reasoning flags, serve and Lens; raw
+input is unchanged. Efforts are `xhigh`, `high` (default), `low` and `off`
+(`--no-thinking`, `x_qwen.no_thinking`); the generation-config sampling preset
+(temperature 1.0, top-p 0.95, top-k 20, min-p 0) applies at every effort and
+there are no penalties.
+
+**Rendering.** `qwen4_chat` renders segments, scaffolding tokenized with special
+tokens recognized and every piece of message data without, so a tool result
+that spells `</tool_call>` or a user turn that spells `<|im_end|>` stays data.
+Serve maps `instructions` and the head system/developer item to a system turn,
+reasoning items to `reasoning_content`, replayed calls and results to the
+encoder's tool turns (results reordered to call order), and
+`reasoning.effort` to the four levels. `off` with `x_qwen.thinking`, `high`
+with `no_thinking`, and any other effort spelling are 400s on
+`reasoning.effort`. `x_qwen.history_thinking: strip` drops reasoning before the
+last user turn. Prompt ids are exact: nothing is recovered by encoding text.
+
+**Output.** Generated ids travel with their pieces (including across the owner
+and HTTP worker bridge) into `qwen4_chat::ResponseParser`; the text-level
+partition is not used. Framing follows control ids only. A function call is
+committed at its `</tool_call>` id and never before. Whitespace at a channel's
+tail is held and dropped at a boundary (a call, the end of reasoning, the end
+of output); a whitespace-only channel never opens an item. A budget cut inside
+a call keeps the earlier items, drops the call and ends `incomplete` with
+`max_output_tokens`. A stop id inside a call or a think block ends `incomplete`
+with reason `incomplete_tool_call` / `incomplete_reasoning` and an `error`
+output item (`code`, `message`); earlier items are kept. The call byte ceiling
+passed to the parser is the request's `OutputByteCeiling`.
+
+**Policy switches** (environment, read at startup, each defaulting to the
+conservative choice; an unknown value is a startup error):
+
+| Switch | Default | Alternative |
+|---|---|---|
+| `QWEN_QWEN4_MALFORMED_CALL` (a closed call whose markup is wrong) | `incomplete`: end the response `incomplete` with an error item (`malformed_tool_call`), keep earlier items | `skip`: drop that call, log it, continue |
+| `QWEN_QWEN4_AFTER_CALL_TEXT` (non-whitespace text after a call) | `diagnostic`: log it, never deliver it as content | `incomplete`: also end `incomplete` (`text_after_tool_call`) |
+| `QWEN_QWEN4_DUPLICATE_KEYS` (a parameter key written twice) | `malformed`: treat the call as malformed | `last`: accept, last value at the first position (the official parser's rule) |
+| `QWEN_QWEN4_UNDECLARED_FUNCTION` (a call to a name the request did not declare) | `pass`: deliver it, `declared=false` in the logs | `refuse`: treat as malformed |
+
+Delivering text after a call as content is not offered: the response object
+orders reasoning, message and calls, so a message after a call has no slot.
+
+**Prefill, memory and concurrency.** Packed prefill, batched decode and the
+causal executor are refused by the engine for this file's dtypes (IQ4_NL token
+embeddings), so a Qwen4 session is loaded without a packed workspace and
+prefills serially (about 35 tokens/s on an M4 Max): long prompts are slow but
+exact. The GPU PLE banks are shared no-copy mappings of the table (about
+10.7 GiB for IQ4_NL) registered on the first GPU token loop; serve prices that
+registration into the signals its automatic snapshot byte limit reads
+(`serve memory: ... ple_bank_price_bytes=`). Serve is single-flight for Qwen4:
+the owner scheduler's pieces do not carry ids and native batching is refused,
+so concurrent clients queue behind the request in flight. A startup line
+records the engine's reason (`serve batch: family=qwen4exp max_active=1
+native=false reason=...`).
+
 ## Wire subset (Open Responses)
 
 This section describes the Qwen/DeepSeek/Muse chat profiles; K2's narrower raw and

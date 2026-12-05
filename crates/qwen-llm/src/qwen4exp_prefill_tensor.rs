@@ -1,6 +1,7 @@
 //! Additional screened row cohorts for the Flash-Next prompt routes.
 
 mod hc_dot;
+pub(crate) mod ple_mma;
 pub(crate) mod qsa_index_mma;
 pub(crate) mod shapes;
 pub(crate) mod small_f32;

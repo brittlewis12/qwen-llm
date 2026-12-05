@@ -830,7 +830,7 @@ pub(crate) unsafe fn encode_qwen4exp_ple_packed_motor(
             && g.head_dim == 128
             && weight.dtype == GgmlType::BF16
         {
-            crate::metal::encode_mat_mat_bf16_f32(
+            if !crate::qwen4exp_prefill_tensor::ple_mma::try_encode(
                 ctx,
                 enc,
                 weight,
@@ -839,7 +839,18 @@ pub(crate) unsafe fn encode_qwen4exp_ple_packed_motor(
                 g.hidden_size,
                 width,
                 tokens,
-            )?;
+            )? {
+                crate::metal::encode_mat_mat_bf16_f32(
+                    ctx,
+                    enc,
+                    weight,
+                    embedding,
+                    destination,
+                    g.hidden_size,
+                    width,
+                    tokens,
+                )?;
+            }
         } else {
             encode_mat_mat_dispatch_without_fewrow(
                 ctx,

@@ -1149,7 +1149,7 @@ fn calls_carry_declared_and_duplicate_flags() {
         .concat(),
     );
     let (known, unknown) = (&parsed.tool_calls[0], &parsed.tool_calls[1]);
-    assert!(known.declared && unknown.declared == false);
+    assert!(known.declared && !unknown.declared);
     assert_eq!(known.duplicate_keys, ["city"]);
     // Last value at the first position, as the official parser does.
     assert_eq!(args(known), r#"{"city": "c", "zip": "z"}"#);
@@ -1360,6 +1360,618 @@ fn official_parse_cases_match_by_ids() {
     assert!(errors >= 2, "the fixture must pin error cases");
 }
 
+// ---- parser: the differential mutation set -----------------------------------------
+
+const DIVERGENCES: [&str; 7] = [
+    "partial_results",
+    "continues_after_malformed_call",
+    "leftover_text_malformed",
+    "endoftext_stop",
+    "bad_identifier_malformed",
+    "call_size_limit",
+    "after_call_text_diagnostic",
+];
+
+fn mutation_json(parsed: &Parsed) -> Value {
+    let kind = |bad: &MalformedCall| match bad.kind {
+        MalformedKind::Markup => "markup",
+        MalformedKind::LeftoverText => "leftover_text",
+        MalformedKind::BadIdentifier => "bad_identifier",
+        MalformedKind::TooLarge => "too_large",
+    };
+    json!({
+        "reasoning_content": parsed.reasoning,
+        "content": parsed.content,
+        "tool_calls": parsed.tool_calls.iter().map(|c| json!({
+            "name": c.name,
+            "arguments": c.arguments,
+            "declared": c.declared,
+            "duplicate_keys": c.duplicate_keys,
+        })).collect::<Vec<_>>(),
+        "malformed": parsed.malformed_calls.iter().map(kind).collect::<Vec<_>>(),
+        "after_call_text": parsed.after_call_text,
+        "termination": match parsed.termination {
+            Termination::Exhausted => "exhausted".to_owned(),
+            Termination::Stop(id) => format!("stop:{id}"),
+        },
+        "open_block": match parsed.open_block {
+            None => Value::Null,
+            Some(OpenBlock::Think) => json!("think"),
+            Some(OpenBlock::ToolCall { .. }) => json!("tool_call"),
+        },
+    })
+}
+
+fn official_kind(message: &str) -> &'static str {
+    [
+        ("missing </think>", "incomplete_think"),
+        ("missing </tool_call>", "incomplete_tool_call"),
+        ("invalid tool-call", "malformed_tool_call"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| message.contains(needle))
+    .unwrap_or_else(|| panic!("unclassified official error {message}"))
+    .1
+}
+
+fn error_name(error: Option<ParseError>) -> Option<&'static str> {
+    error.map(|e| match e {
+        ParseError::IncompleteThink => "incomplete_think",
+        ParseError::IncompleteToolCall { .. } => "incomplete_tool_call",
+        ParseError::MalformedToolCall { .. } => "malformed_tool_call",
+        ParseError::Token(_) => "token",
+    })
+}
+
+#[test]
+fn differential_mutation_cases_match_the_stated_policy_and_name_every_divergence() {
+    let f = fixture();
+    let set = &f["parse_mutation_cases"];
+    let pieces = Pieces(
+        set["pieces"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(id, hex)| (id.parse().unwrap(), unhex(hex.as_str().unwrap())))
+            .collect(),
+    );
+    let cases = set["cases"].as_array().unwrap();
+    assert!(cases.len() >= 100, "{} cases", cases.len());
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let start = match case["start"].as_str().unwrap() {
+            "reasoning" => ResponseStart::Reasoning,
+            "content" => ResponseStart::Content,
+            _ => ResponseStart::Body,
+        };
+        let tools = tools_of(&case["tools"]);
+        let limits = case["max_call_bytes"]
+            .as_u64()
+            .map_or(ParserLimits::unbounded(), |n| {
+                ParserLimits::max_call_bytes(n as usize)
+            });
+        let input: Vec<i32> = case["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap() as i32)
+            .collect();
+
+        // Stream one id at a time: the events must add up to the result, and
+        // a call still open at the end is never emitted.
+        let mut parser = ResponseParser::new(&pieces, start, &tools, limits);
+        let mut events = Vec::new();
+        for &id in &input {
+            events.extend(parser.push(id).unwrap());
+            if parser.ended() {
+                break;
+            }
+        }
+        let finish = parser.finish();
+        events.extend(finish.events);
+        let parsed = finish.parsed;
+        let text =
+            |pick: fn(&Event) -> Option<&str>| events.iter().filter_map(pick).collect::<String>();
+        assert_eq!(
+            text(|e| match e {
+                Event::Reasoning(t) => Some(t),
+                _ => None,
+            }),
+            parsed.reasoning.clone().unwrap_or_default(),
+            "{name}: reasoning events"
+        );
+        assert_eq!(
+            text(|e| match e {
+                Event::Content(t) => Some(t),
+                _ => None,
+            }),
+            parsed.content.clone().unwrap_or_default(),
+            "{name}: content events"
+        );
+        assert_eq!(
+            text(|e| match e {
+                Event::AfterCall(t) => Some(t),
+                _ => None,
+            }),
+            parsed.after_call_text,
+            "{name}: after-call events"
+        );
+        let called: Vec<&ToolCallOut> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolCall(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            called,
+            parsed.tool_calls.iter().collect::<Vec<_>>(),
+            "{name}"
+        );
+        let malformed = events
+            .iter()
+            .filter(|e| matches!(e, Event::MalformedCall(_)))
+            .count();
+        assert_eq!(malformed, parsed.malformed_calls.len(), "{name}");
+
+        // The stated policy.
+        let got = mutation_json(&parsed);
+        assert_eq!(canonical(&got), canonical(&case["expected"]), "{name}");
+
+        // The official parser, and the declared differences from it.
+        let official = &case["official"];
+        let divergence: Vec<&str> = case["divergence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for d in &divergence {
+            assert!(DIVERGENCES.contains(d), "{name}: unknown divergence {d}");
+            *seen
+                .entry(DIVERGENCES.iter().find(|v| *v == d).unwrap())
+                .or_default() += 1;
+        }
+        let has = |d: &str| divergence.contains(&d);
+        let nonempty = parsed.reasoning.as_deref().is_some_and(|r| !r.is_empty())
+            || parsed.content.is_some()
+            || !parsed.tool_calls.is_empty();
+        if has("endoftext_stop") {
+            assert_eq!(
+                parsed.termination,
+                Termination::Stop(ENDOFTEXT_ID),
+                "{name}"
+            );
+            continue;
+        }
+        assert!(
+            !matches!(parsed.termination, Termination::Stop(ENDOFTEXT_ID)),
+            "{name}"
+        );
+        match official.get("error") {
+            Some(message) => {
+                let kind = official_kind(message.as_str().unwrap());
+                assert_eq!(error_name(parsed.error()), Some(kind), "{name}");
+                assert_eq!(has("partial_results"), nonempty, "{name}: partial_results");
+                assert_eq!(
+                    has("continues_after_malformed_call"),
+                    kind == "malformed_tool_call"
+                        && (!parsed.tool_calls.is_empty() || parsed.malformed_calls.len() > 1),
+                    "{name}: continues_after_malformed_call"
+                );
+                assert!(!has("leftover_text_malformed"), "{name}");
+            }
+            None => {
+                assert!(
+                    !has("partial_results") && !has("continues_after_malformed_call"),
+                    "{name}"
+                );
+                // The official parser ran everything it saw; only the named
+                // stricter rules may make ours differ.
+                assert_eq!(
+                    has("leftover_text_malformed"),
+                    parsed
+                        .malformed_calls
+                        .iter()
+                        .any(|b| b.kind == MalformedKind::LeftoverText),
+                    "{name}"
+                );
+                assert_eq!(
+                    has("bad_identifier_malformed"),
+                    parsed
+                        .malformed_calls
+                        .iter()
+                        .any(|b| b.kind == MalformedKind::BadIdentifier),
+                    "{name}"
+                );
+                assert_eq!(
+                    has("call_size_limit"),
+                    parsed
+                        .malformed_calls
+                        .iter()
+                        .any(|b| b.kind == MalformedKind::TooLarge),
+                    "{name}"
+                );
+                if divergence.is_empty() {
+                    assert!(parsed.is_clean(), "{name}");
+                    let got = parsed_json(&parsed);
+                    assert_eq!(
+                        got["reasoning_content"], official["reasoning_content"],
+                        "{name}"
+                    );
+                    assert_eq!(got["content"], official["content"], "{name}");
+                    let coerced: Vec<&str> = case["coerced"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap())
+                        .collect();
+                    let (ours, theirs) = (
+                        got["tool_calls"].as_array().unwrap(),
+                        official["tool_calls"].as_array().unwrap(),
+                    );
+                    assert_eq!(ours.len(), theirs.len(), "{name}");
+                    for (i, (a, b)) in ours.iter().zip(theirs).enumerate() {
+                        assert_eq!(a["name"], b["name"], "{name}");
+                        let (a, b) = (
+                            a["arguments"].as_object().unwrap(),
+                            b["arguments"].as_object().unwrap(),
+                        );
+                        assert_eq!(
+                            a.keys().collect::<Vec<_>>(),
+                            b.keys().collect::<Vec<_>>(),
+                            "{name}"
+                        );
+                        for (key, value) in a {
+                            if !coerced.contains(&format!("{i}.{key}").as_str()) {
+                                assert_eq!(
+                                    canonical(value),
+                                    canonical(&b[key]),
+                                    "{name} {i}.{key}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if has("after_call_text_diagnostic") {
+            assert!(!parsed.after_call_text.is_empty(), "{name}");
+        }
+        if has("bad_identifier_malformed") {
+            assert!(official.get("error").is_none(), "{name}");
+            assert!(
+                parsed
+                    .malformed_calls
+                    .iter()
+                    .any(|b| b.kind == MalformedKind::BadIdentifier),
+                "{name}"
+            );
+        }
+    }
+    // Every deliberate divergence is exercised at least once.
+    for d in DIVERGENCES {
+        assert!(seen.get(d).copied().unwrap_or(0) > 0, "no case for {d}");
+    }
+    // The set covers what the review asked for.
+    let groups: std::collections::HashSet<&str> =
+        cases.iter().map(|c| c["group"].as_str().unwrap()).collect();
+    for group in [
+        "newline",
+        "markup",
+        "value_close",
+        "stop_in_call",
+        "budget",
+        "control",
+        "limit",
+    ] {
+        assert!(groups.contains(group), "{group}");
+    }
+}
+
+// ---- round trip: parse generated ids, re-render, compare --------------------------
+
+/// The parsed response as the assistant message history would hold it.
+fn message_of(parsed: &Parsed) -> Message {
+    let calls = parsed
+        .tool_calls
+        .iter()
+        .map(|c| {
+            ToolCall::new(
+                None,
+                c.name.clone(),
+                c.arguments
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+    Message::assistant(
+        parsed.content.as_deref().unwrap_or(""),
+        parsed.reasoning.as_deref().unwrap_or(""),
+        calls,
+    )
+}
+
+/// The rendered assistant turn's segments after its header, through
+/// `<|im_end|>` (the trailing newline is the next turn's separator).
+fn assistant_body(message: &Message) -> Vec<Segment> {
+    let mut segments = render(
+        std::slice::from_ref(message),
+        &Tools::none(),
+        RenderOptions::default(),
+    )
+    .unwrap();
+    let header = segments
+        .iter()
+        .rposition(|s| s.text == "<|im_start|>assistant\n")
+        .unwrap();
+    let mut body = segments.split_off(header + 1);
+    assert_eq!(body.pop().unwrap().text, "\n");
+    assert_eq!(body.last().unwrap().text, IM_END);
+    body
+}
+
+struct RoundTrip {
+    name: String,
+    start: ResponseStart,
+    tools: Tools,
+    ids: Vec<i32>,
+}
+
+/// Cases whose response is a complete, clean turn ending at `<|im_end|>`.
+fn round_trip_cases(f: &Value, pieces: &Pieces) -> Vec<RoundTrip> {
+    let mut out = Vec::new();
+    let collect = |set: &[Value], out: &mut Vec<RoundTrip>, prefix: &str| {
+        for case in set {
+            let start = match case["start"].as_str().unwrap() {
+                "reasoning" => ResponseStart::Reasoning,
+                "content" => ResponseStart::Content,
+                _ => ResponseStart::Body,
+            };
+            let tools = tools_of(&case["tools"]);
+            let ids: Vec<i32> = case["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap() as i32)
+                .collect();
+            let limits = ParserLimits::unbounded();
+            let Ok(parsed) = parse_ids(pieces, start, &tools, limits, &ids) else {
+                continue;
+            };
+            if parsed.is_clean() && parsed.termination == Termination::Stop(IM_END_ID) {
+                out.push(RoundTrip {
+                    name: format!("{prefix}{}", case["name"].as_str().unwrap()),
+                    start,
+                    tools,
+                    ids,
+                });
+            }
+        }
+    };
+    collect(f["parse_cases"].as_array().unwrap(), &mut out, "");
+    let set = &f["parse_mutation_cases"];
+    let wanted: Vec<Value> = set["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["divergence"].as_array().unwrap().is_empty())
+        .cloned()
+        .collect();
+    collect(&wanted, &mut out, "mutation:");
+    out
+}
+
+fn fixture_pieces(f: &Value) -> Pieces {
+    let mut table = HashMap::new();
+    for case in f["parse_cases"].as_array().unwrap() {
+        for (id, hex) in case["pieces"].as_object().unwrap() {
+            table.insert(id.parse().unwrap(), unhex(hex.as_str().unwrap()));
+        }
+    }
+    for (id, hex) in f["parse_mutation_cases"]["pieces"].as_object().unwrap() {
+        table.insert(id.parse().unwrap(), unhex(hex.as_str().unwrap()));
+    }
+    Pieces(table)
+}
+
+/// The generated text as history would hold it: a body renders its own think
+/// block; a reasoning start is the text after the prompt's `<think>`; off
+/// mode is the text after the prompt's `<think></think>`.
+fn original_text(case: &RoundTrip, pieces: &Pieces) -> String {
+    let stop = case
+        .ids
+        .iter()
+        .position(|id| STOP_IDS.contains(id))
+        .unwrap();
+    let bytes: Vec<u8> = case.ids[..stop]
+        .iter()
+        .flat_map(|&id| pieces.token_bytes(id).unwrap())
+        .collect();
+    let text = String::from_utf8(bytes).unwrap();
+    let prefix = match case.start {
+        ResponseStart::Reasoning => "<think>",
+        ResponseStart::Content => "<think></think>",
+        ResponseStart::Body => "",
+    };
+    format!("{prefix}{text}<|im_end|>")
+}
+
+/// Every way a re-render may differ from the generated text, with the exact
+/// re-rendered body. Anything not listed here must be byte-identical.
+///
+/// * outer trim: the encoder strips outer whitespace of reasoning and
+///   content (and the history turn ends at `<|im_end|>`, so whitespace after
+///   a call is dropped), keeping history re-encodes stable;
+/// * number forms: a value is re-rendered from its parsed JSON, so under an
+///   `integer` or `number` schema `3.0`, `1e3`, `1.50` and `  7  ` become
+///   `3`, `1000`, `1.5` and `7`, and compact JSON gets Python's separators
+///   (`["x","y"]` becomes `["x", "y"]`). Strings, undeclared parameters and
+///   type mismatches stay verbatim;
+/// * markup canonicalization: CRLF, doubled and missing newlines that parse
+///   cleanly are written back in the canonical layout, and a value's trailing
+///   `\r` before `</parameter>` is read as part of a CRLF (the official
+///   pattern does the same), so it does not survive;
+/// * a value cannot be told from structure when a newline goes missing:
+///   `Paris</parameter>\n<parameter=days>\n3` is one value (no leftover, so
+///   no error); the round trip is exact and the loss happened at parse time;
+/// * duplicate parameter keys collapse to the last value;
+/// * an off-mode body has no think block of its own: history adds the empty
+///   one the prompt had.
+fn documented_rendering(
+    name: &str,
+    baseline: &str,
+    original: &str,
+) -> Option<(&'static str, String)> {
+    const NUMERIC: &str = "<think></think><tool_call>\n<function=lookup>\n<parameter=zip>\n00501\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=ratio>\n1.5\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n<parameter=tags>\n[\"x\", \"y\"]\n</parameter>\n<parameter=where>\n{\"a\": 1}\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n<parameter=free>\n42\n</parameter>\n<parameter=undeclared>\n42\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    let canonical = |reason| Some((reason, baseline.to_owned()));
+    match name {
+        "generated_numeric_forms" => Some(("number forms", NUMERIC.to_owned())),
+        "history_multiline_values" => {
+            Some(("number forms", original.replace("\n  7  \n", "\n7\n")))
+        }
+        "generated_reasoning_then_content" => Some((
+            "outer trim",
+            "<think>I think so.</think>Answer.<|im_end|>".to_owned(),
+        )),
+        "mutation:control/whitespace_after_call" => canonical("outer trim"),
+        "mutation:control/body_without_think" => {
+            Some(("off-mode think block", format!("<think></think>{original}")))
+        }
+        "mutation:markup/duplicate_key" => Some((
+            "duplicate keys",
+            baseline
+                .replace("Paris", "Oslo")
+                .replace("<parameter=days>\n3\n</parameter>\n", ""),
+        )),
+        "mutation:markup/crlf_throughout" | "mutation:markup/value_trailing_cr" => {
+            canonical("markup canonicalization")
+        }
+        // A padded integer is re-rendered as the number it parsed to.
+        "mutation:newline/double_5" | "mutation:newline/double_6" => canonical("number forms"),
+        // Other newline mutations that still parse are exact: the extra or
+        // missing newline became part of a value (`\nParis`, `Paris\n`, or
+        // `Paris</parameter>\n<parameter=days>\n3`, a value that swallowed
+        // the next parameter, which the format cannot tell from a real
+        // value), and values are written back verbatim.
+        _ if name.starts_with("mutation:newline/crlf_")
+            || ["double_1", "double_4", "double_7", "drop_7"]
+                .iter()
+                .any(|n| name == format!("mutation:newline/{n}")) =>
+        {
+            canonical("markup canonicalization")
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn round_trip_through_the_encoder_is_exact_except_for_the_documented_differences() {
+    let f = fixture();
+    let pieces = fixture_pieces(&f);
+    let cases = round_trip_cases(&f, &pieces);
+    assert!(cases.len() >= 50, "{} cases", cases.len());
+    let render_case = |case: &RoundTrip| {
+        let parsed = parse_ids(
+            &pieces,
+            case.start,
+            &case.tools,
+            ParserLimits::unbounded(),
+            &case.ids,
+        )
+        .unwrap();
+        (
+            render_text(&assistant_body(&message_of(&parsed))),
+            original_text(case, &pieces),
+            parsed,
+        )
+    };
+    let baseline = cases
+        .iter()
+        .find(|c| c.name == "mutation:baseline/one_call")
+        .map(|c| render_case(c).1)
+        .unwrap();
+    let (mut exact, mut documented) = (0, HashMap::<&str, usize>::new());
+    let mut problems = String::new();
+    for case in &cases {
+        let (body, original, parsed) = render_case(case);
+        match documented_rendering(&case.name, &baseline, &original) {
+            None if body == original => exact += 1,
+            None => problems.push_str(&format!(
+                "{}: undocumented difference\n  generated: {original:?}\n  rendered:  {body:?}\n",
+                case.name
+            )),
+            Some((reason, want)) => {
+                *documented.entry(reason).or_default() += 1;
+                if body != want {
+                    problems.push_str(&format!(
+                        "{}: documented as {reason} but rendered differently\n  want: {want:?}\n  got:  {body:?}\n",
+                        case.name
+                    ));
+                }
+            }
+        }
+        // Whatever differs, the re-rendered turn parses back to the same
+        // structure: reasoning and content trimmed, values equal as JSON.
+        let again = {
+            let segments = assistant_body(&message_of(&parsed));
+            let mut ids = assemble_ids(&segments, &Bytes::new()).unwrap();
+            // `<think>` opens the body: a Body parse reads it back.
+            ids.push(IM_END_ID);
+            let _ = &mut ids;
+            parse_ids(
+                &Bytes::new(),
+                ResponseStart::Body,
+                &case.tools,
+                ParserLimits::unbounded(),
+                &ids,
+            )
+            .unwrap()
+        };
+        assert!(again.is_clean(), "{}", case.name);
+        assert_eq!(
+            again.reasoning.as_deref().unwrap_or(""),
+            parsed.reasoning.as_deref().unwrap_or("").trim(),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            again.content.as_deref().unwrap_or(""),
+            parsed.content.as_deref().unwrap_or("").trim(),
+            "{}",
+            case.name
+        );
+        // (A duplicate key's flag does not survive: it was collapsed.)
+        let calls = |p: &Parsed| {
+            p.tool_calls
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        canonical(&Value::Object(c.arguments.clone())),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(calls(&again), calls(&parsed), "{}", case.name);
+    }
+    assert!(problems.is_empty(), "{problems}");
+    // Every documented reason really occurs.
+    for reason in [
+        "outer trim",
+        "number forms",
+        "markup canonicalization",
+        "duplicate keys",
+        "off-mode think block",
+    ] {
+        assert!(documented.contains_key(reason), "no case for {reason}");
+    }
+    eprintln!("round trip: {exact} exact, documented {documented:?}");
+}
+
 // ---- model witness ------------------------------------------------------------------
 
 /// Id equality against the reference, through the real tokenizer. Run with
@@ -1381,4 +1993,91 @@ fn witness_chat_case_ids_equal_the_reference() {
         let ids = assemble_ids(&render_case(case), &tokenizer).unwrap();
         assert_eq!(json!(ids), case["ids"], "{}", case["name"]);
     }
+}
+
+/// The real tokenizer against the recorded pieces, and the round trip in ids.
+///
+/// Ids of a parse case (generated through the encoder's own segmentation) must
+/// equal the re-rendered turn's ids wherever the text round-trips exactly.
+/// Mutation cases whose text round-trips must match too, except where the
+/// model wrote a control id inside reasoning, content or a value: the encoder
+/// renders that as ordinary text (it never emits a control id from data), so
+/// those ids differ by design. The text is generated and parsed from ids; the
+/// re-rendered text is tokenized by segment.
+#[test]
+#[ignore = "model witness: needs the Qwen4 GGUF"]
+fn witness_pieces_and_round_trip_ids() {
+    const GGUF: crate::test_fixtures::Fixture = crate::test_fixtures::Fixture {
+        id: "qwen4-35b-a3b-ud-q4_k_xl",
+        env: &[],
+        filename: "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    };
+    let source = crate::gguf::GgufFile::open(GGUF.required()).unwrap();
+    let tokenizer = crate::tokenizer::NativeTokenizer::from_gguf(&source).unwrap();
+    let f = fixture();
+    let pieces = fixture_pieces(&f);
+    for (id, bytes) in &pieces.0 {
+        assert_eq!(&tokenizer.token_bytes(*id).unwrap(), bytes, "piece {id}");
+    }
+    let (mut same, mut boundary) = (0, 0);
+    for case in round_trip_cases(&f, &pieces) {
+        let parsed = parse_ids(
+            &pieces,
+            case.start,
+            &case.tools,
+            ParserLimits::unbounded(),
+            &case.ids,
+        )
+        .unwrap();
+        // The real tokenizer frames and decodes identically.
+        let real = parse_ids(
+            &tokenizer,
+            case.start,
+            &case.tools,
+            ParserLimits::unbounded(),
+            &case.ids,
+        )
+        .unwrap();
+        assert_eq!(real, parsed, "{}", case.name);
+        let original = original_text(&case, &pieces);
+        let body = assistant_body(&message_of(&parsed));
+        if render_text(&body) != original {
+            continue;
+        }
+        let stop = case
+            .ids
+            .iter()
+            .position(|id| STOP_IDS.contains(id))
+            .unwrap();
+        let mut want = match case.start {
+            ResponseStart::Reasoning => vec![THINK_OPEN_ID],
+            ResponseStart::Content => vec![THINK_OPEN_ID, THINK_CLOSE_ID],
+            ResponseStart::Body => vec![],
+        };
+        want.extend(&case.ids[..=stop]);
+        let got = assemble_ids(&body, &tokenizer).unwrap();
+        if case.name.starts_with("mutation:") {
+            if got == want {
+                same += 1;
+            } else {
+                // The one licensed cause: a control id inside reasoning,
+                // content or a value (the model sampled `</think>` or
+                // `<tool_call>` where they mean nothing). Re-rendering writes
+                // it as ordinary text, because data never produces control
+                // ids, so the re-rendered ids hold fewer control ids.
+                let controls = |ids: &[i32]| ids.iter().filter(|&&id| id >= ENDOFTEXT_ID).count();
+                assert!(
+                    case.name.starts_with("mutation:control/") && controls(&got) < controls(&want),
+                    "{}: ids differ for another reason",
+                    case.name
+                );
+                boundary += 1;
+            }
+        } else {
+            assert_eq!(got, want, "{}", case.name);
+        }
+    }
+    eprintln!(
+        "mutation ids: {same} identical, {boundary} differ because data cannot hold control ids"
+    );
 }

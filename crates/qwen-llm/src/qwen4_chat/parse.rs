@@ -163,6 +163,11 @@ pub enum MalformedKind {
     Markup,
     /// Text that is not whitespace lies outside the parameters.
     LeftoverText,
+    /// A function name or parameter key that cannot be an identifier: empty
+    /// (a name), or containing `<`, `>` or a line break. Such text is what a
+    /// dropped newline turns the next tag into (`<parameter=a>Paris\n</parameter>\n<parameter=b>`
+    /// reads as one parameter whose key is everything up to the second `>`).
+    BadIdentifier,
     /// The call exceeded [`ParserLimits::max_call_bytes`].
     TooLarge,
 }
@@ -579,12 +584,28 @@ fn parse_call(text: &str, schemas: &Schemas) -> Result<ToolCallOut, Fault> {
         .or_else(|| after.strip_suffix("</function>\n"))
         .ok_or_else(|| markup("the call does not end with </function>"))?;
     if name.is_empty() {
-        return Err(markup("the function name is empty"));
+        return Err((
+            MalformedKind::BadIdentifier,
+            "the function name is empty".into(),
+        ));
+    }
+    if !identifier_like(name) {
+        return Err((
+            MalformedKind::BadIdentifier,
+            format!("the function name is not an identifier: {name:?}"),
+        ));
     }
     let properties = schemas.0.get(name);
     let mut arguments = Map::new();
     let mut duplicate_keys: Vec<String> = Vec::new();
-    for (key, raw) in parameters(body)? {
+    let found = parameters(body)?;
+    if let Some((key, _)) = found.iter().find(|(key, _)| !identifier_like(key)) {
+        return Err((
+            MalformedKind::BadIdentifier,
+            format!("a parameter key is not an identifier: {key:?}"),
+        ));
+    }
+    for (key, raw) in found {
         let schema = properties.and_then(|properties| properties.get(key));
         if arguments
             .insert(key.to_owned(), coerce(raw, schema))
@@ -600,6 +621,13 @@ fn parse_call(text: &str, schemas: &Schemas) -> Result<ToolCallOut, Fault> {
         declared: properties.is_some(),
         duplicate_keys,
     })
+}
+
+/// Names and keys are read to the first `>` that ends a line, so a damaged
+/// call can yield one that holds markup or line breaks. Anything else, even
+/// odd, passes through: whether it names a real function is the caller's check.
+fn identifier_like(text: &str) -> bool {
+    !text.is_empty() && !text.contains(['<', '>', '\n', '\r'])
 }
 
 /// `_PARAMETER_RE.finditer`: `(?:^|\r?\n)<parameter=KEY>\r?\nVALUE\r?\n</parameter>`

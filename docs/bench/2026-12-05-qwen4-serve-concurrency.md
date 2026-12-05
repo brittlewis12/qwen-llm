@@ -28,4 +28,4 @@ and snapshot reuse).
 Native batching adds 13% aggregate at four clients on this loaded machine; the
 owner without it is 17% below single-flight (interleaved member forwards).
 Single-flight serializes, so its wall time grows linearly with clients; the
-owner's per-client wall is 14.4 s at four clients against 16.3 s.
+owner finishes the four requests in 14.4 s against 16.3 s.

@@ -232,6 +232,22 @@ pub(crate) fn qwen4exp_decode_options_from_env() -> Result<Qwen4ExpDecodeOptions
     })
 }
 
+/// [`qwen4exp_decode_options_from_env`] for a specific file. The causal
+/// executor refuses IQ4_NL token embeddings (like packed prefill and batched
+/// decode), so for such a file it defaults off, which selects the engine's
+/// serial path; an explicit `QWEN4EXP_CAUSAL_EXECUTOR` still wins.
+pub(crate) fn qwen4exp_decode_options_for(
+    gguf: &qwen_llm::gguf::GgufFile,
+) -> Result<Qwen4ExpDecodeOptions> {
+    let mut options = qwen4exp_decode_options_from_env()?;
+    if std::env::var_os(QWEN4EXP_CAUSAL_EXECUTOR_ENV).is_none()
+        && crate::qwen4exp::qwen4exp_packed_prefill_refused(gguf)
+    {
+        options.causal_executor = false;
+    }
+    Ok(options)
+}
+
 pub(crate) fn parse_qwen4exp_decode_flag(
     value: Option<&std::ffi::OsStr>,
     name: &str,

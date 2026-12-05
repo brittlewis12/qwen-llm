@@ -65,6 +65,14 @@ pub(crate) enum RequestProfile {
         sampling: SamplingDefaults,
         limits: OutputLimits,
     },
+    /// Qwen4-35B-A3B: its own segment renderer and id-framed output (never
+    /// the Qwen3.8 contract). Immutable CPU state; the tokenizer is shared.
+    Qwen4 {
+        sampling: SamplingDefaults,
+        limits: OutputLimits,
+        tokenizer: Arc<qwen_llm::tokenizer::Tokenizer>,
+        policy: super::partition_qwen4::Qwen4Policy,
+    },
     DeepSeekV4 {
         style: TemplateStyle,
         /// As for `OrdinaryQwen`.
@@ -183,6 +191,7 @@ impl RequestProfile {
             | Self::FlashNext { style, .. }
             | Self::DeepSeekV4 { style, .. } => Some(*style),
             Self::DeepSeekV41 { .. }
+            | Self::Qwen4 { .. }
             | Self::Muse { .. }
             | Self::K2 { .. }
             | Self::Glm5Next { .. } => None,
@@ -194,6 +203,7 @@ impl RequestProfile {
             Self::OrdinaryQwen { limits, .. }
             | Self::FlashNext { limits, .. }
             | Self::DeepSeekV4 { limits, .. }
+            | Self::Qwen4 { limits, .. }
             | Self::DeepSeekV41 { limits, .. } => Some(limits.max_piece_bytes),
             Self::K2 {
                 max_piece_bytes, ..
@@ -244,6 +254,11 @@ impl RequestProfile {
             Self::FlashNext { sampling, .. } => {
                 *request =
                     crate::open_responses::bind_qwen_request(request, QwenTemplate::Qwen38, true)?;
+                fill_sampling_defaults(request, *sampling);
+                Ok(())
+            }
+            Self::Qwen4 { sampling, .. } => {
+                super::render_qwen4::bind_effort(request)?;
                 fill_sampling_defaults(request, *sampling);
                 Ok(())
             }
@@ -302,6 +317,8 @@ impl RequestProfile {
                 Ok(render::render_qwen_serve_prompt(&bound))
             }
             Self::DeepSeekV41 { .. } => super::protocol_v41::render(request),
+            Self::Qwen4 { .. } => super::render_qwen4::segments(request)
+                .map(|segments| qwen_llm::qwen4_chat::render_text(&segments)),
             Self::DeepSeekV4 { .. } => render_ds4::render_deepseek_v4_serve_prompt(request),
             Self::Muse { template, .. } => {
                 render_muse::render_muse_glimmer_serve_prompt(request, *template)
@@ -323,6 +340,22 @@ impl RequestProfile {
             Self::Glm5Next { .. } => render_glm5_next::render_with_boundaries(request)
                 .map(|(prompt, boundaries)| (prompt, Some(boundaries))),
             _ => self.render(request).map(|prompt| (prompt, None)),
+        }
+    }
+
+    /// The rendered text and exact prompt ids, for a family that renders
+    /// segments (Qwen4): ids are never recovered by encoding the text.
+    pub(crate) fn render_ids(
+        &self,
+        request: &ServeRequest,
+    ) -> Option<Result<(String, Vec<u32>), ServeError>> {
+        match self {
+            Self::Qwen4 { tokenizer, .. } => Some(super::render_qwen4::render_ids(
+                tokenizer,
+                qwen_llm::tokenizer::Tokenizer::n_vocab(tokenizer),
+                request,
+            )),
+            _ => None,
         }
     }
 
@@ -364,6 +397,29 @@ impl RequestProfile {
                 tool_grammar: ToolGrammar::QwenXml,
                 tool_byte_ceiling: Some(ceiling(limits)?),
             },
+            Self::Qwen4 {
+                limits,
+                tokenizer,
+                policy,
+                ..
+            } => {
+                let effort = super::render_qwen4::effort_of(request);
+                OutputProtocol::Qwen4(super::partition_qwen4::Qwen4Output(Arc::new(
+                    super::partition_qwen4::Qwen4OutputConfig {
+                        tokens: Arc::clone(tokenizer) as Arc<_>,
+                        start: crate::qwen4_run::start_for(effort),
+                        tools: super::render_qwen4::tools(request)?,
+                        call_ceiling: ceiling(limits)?,
+                        policy: *policy,
+                        declared: request
+                            .model_request
+                            .tools
+                            .iter()
+                            .map(|tool| tool.name.clone())
+                            .collect(),
+                    },
+                )))
+            }
             Self::DeepSeekV4 { limits, .. } => {
                 let parses_tools = !request.model_request.tools.is_empty();
                 OutputProtocol::Qwen {

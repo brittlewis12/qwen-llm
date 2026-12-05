@@ -87,6 +87,9 @@ pub(crate) enum OutputProtocol {
         eot_token_id: i32,
         declared_tools: Vec<String>,
     },
+    /// Qwen4: framed by generated token ids, never by text (see
+    /// `partition_qwen4`). Output must arrive with its ids.
+    Qwen4(super::partition_qwen4::Qwen4Output),
     /// GLM-5.3-Flash text chat: reasoning pre-opened by the prompt.
     Glm5NextChat,
     /// GLM-5.3-Flash chat with declared tools: calls after `</think>`.
@@ -114,7 +117,16 @@ impl OutputProtocol {
                 preopened_reasoning,
                 ..
             } => *preopened_reasoning,
+            Self::Qwen4(output) => output.0.start == qwen_llm::qwen4_chat::ResponseStart::Reasoning,
         }
+    }
+
+    /// Calls to functions the request did not declare are delivered (the
+    /// partition logs them) rather than suppressed with the other
+    /// non-executable names.
+    pub(crate) fn passes_undeclared(&self) -> bool {
+        matches!(self, Self::Qwen4(output)
+            if output.0.policy.undeclared_function == super::partition_qwen4::UndeclaredPolicy::Pass)
     }
 }
 
@@ -125,6 +137,7 @@ pub(crate) enum OutputPartition {
     K2Tools(super::partition_k2::K2ToolsPartition),
     Glm5NextTools(super::partition_glm5_next::Glm5NextToolsPartition),
     Qwen(QwenOutputPartition),
+    Qwen4(super::partition_qwen4::Qwen4Partition),
     Muse(MuseAtemPartition),
 }
 
@@ -172,6 +185,9 @@ impl OutputPartition {
                 tool_byte_ceiling.map(super::output_memory::OutputByteCeiling::get),
                 headroom,
             )),
+            OutputProtocol::Qwen4(output) => {
+                Self::Qwen4(super::partition_qwen4::Qwen4Partition::new(&output))
+            }
             OutputProtocol::Glm5NextChat => Self::Preopened(super::render_glm5_next::partition()),
             OutputProtocol::Glm5NextTools {
                 definitions,
@@ -205,10 +221,25 @@ impl OutputPartition {
             }
             Self::DeepSeekV41(partition) => partition.push(bytes, events),
             Self::Qwen(partition) => partition.push(bytes, events),
+            Self::Qwen4(partition) => partition.push_text_only(),
             Self::Preopened(partition) => partition.push(bytes, events),
             Self::K2Tools(partition) => partition.push(bytes, events),
             Self::Glm5NextTools(partition) => partition.push(bytes, events),
             Self::Muse(partition) => partition.push(bytes, events),
+        }
+    }
+
+    /// One generated token with its id. Every family but Qwen4 reads the bytes
+    /// alone; Qwen4 reads the id (a piece without one is a server error).
+    pub(crate) fn push_token(
+        &mut self,
+        id: Option<i32>,
+        bytes: &[u8],
+        events: &mut Vec<PartitionEvent>,
+    ) {
+        match (self, id) {
+            (Self::Qwen4(partition), Some(id)) => partition.push_token(id, events),
+            (this, _) => this.push(bytes, events),
         }
     }
 
@@ -217,7 +248,29 @@ impl OutputPartition {
         end: GenerationEnd,
         events: &mut Vec<PartitionEvent>,
     ) -> Result<(), ServeError> {
+        self.finish_with_status(end, events).map(|_| ())
+    }
+
+    /// [`Self::finish`], also reporting why the response is `incomplete` when
+    /// the family's output decided that beyond the token budget (Qwen4).
+    pub(crate) fn finish_with_status(
+        self,
+        end: GenerationEnd,
+        events: &mut Vec<PartitionEvent>,
+    ) -> Result<Option<super::partition_qwen4::Incomplete>, ServeError> {
+        if let Self::Qwen4(partition) = self {
+            return partition.finish(end, events);
+        }
+        self.finish_text(end, events).map(|()| None)
+    }
+
+    fn finish_text(
+        self,
+        end: GenerationEnd,
+        events: &mut Vec<PartitionEvent>,
+    ) -> Result<(), ServeError> {
         match self {
+            Self::Qwen4(_) => unreachable!("Qwen4 finishes through finish_with_status"),
             Self::Raw(mut utf8) => {
                 let text = utf8.finish();
                 if !text.is_empty() {
@@ -240,6 +293,7 @@ impl OutputPartition {
         match self {
             Self::DeepSeekV41(partition) => partition.failure(),
             Self::Qwen(partition) => partition.failure(),
+            Self::Qwen4(partition) => partition.failure(),
             Self::Glm5NextTools(partition) => partition.failure(),
             Self::Raw(_) | Self::Preopened(_) | Self::K2Tools(_) | Self::Muse(_) => None,
         }
@@ -254,6 +308,7 @@ impl OutputPartition {
                 }
             }
             Self::Qwen(partition) => partition.abort(events),
+            Self::Qwen4(partition) => partition.abort(events),
             Self::Muse(partition) => partition.abort(events),
             Self::Preopened(partition) => partition.abort(events),
             Self::DeepSeekV41(_) | Self::K2Tools(_) | Self::Glm5NextTools(_) => {}

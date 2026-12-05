@@ -196,7 +196,7 @@ fn assemble(family: ModelFamily, gguf: &GgufFile, reasoning: Value) -> Result<Va
         Some(family),
         gguf,
         |gguf| {
-            crate::qwen4exp::qwen4exp_prompt_capability_failure(ModelFamily::Qwen4Exp, gguf)
+            crate::qwen4exp::qwen4exp_chat_admission_failure(ModelFamily::Qwen4Exp, gguf)
                 .map(|failure| failure.as_str().to_owned())
         },
         crate::glm5_next::input_capability,
@@ -235,10 +235,17 @@ fn qwen35_moe_capabilities(gguf: &GgufFile) -> Result<Value> {
 }
 
 fn qwen4exp_capabilities(gguf: &GgufFile) -> Result<Value> {
-    let reasoning = if crate::messages::supports_qwen38_release_prompt_protocol(
-        ModelFamily::Qwen4Exp,
-        gguf,
-    ) {
+    let reasoning = if crate::prompt_template::is_qwen4_release(gguf) {
+        // Qwen4's own levels; `off` is the closed-think prompt, which is also
+        // what `--no-thinking` and `enable_thinking=false` mean.
+        serde_json::to_value(crate::prompt_template::ReasoningCapability {
+            levels: qwen_llm::qwen4_chat::Effort::LEVELS.to_vec(),
+            fallback: Some("high"),
+            no_thinking: crate::prompt_template::Support::Supported,
+            thinking: crate::prompt_template::Support::Supported,
+        })?
+    } else if crate::messages::supports_qwen38_release_prompt_protocol(ModelFamily::Qwen4Exp, gguf)
+    {
         serde_json::to_value(crate::prompt_template::ReasoningCapability {
             levels: crate::Qwen38GenerationMode::level_names(),
             fallback: Some("xhigh"),

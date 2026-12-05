@@ -61,6 +61,9 @@ pub(crate) fn release_sampling_defaults(identity: ReleaseIdentity) -> SamplingDe
             SamplingConfig::qwen3_release(1.0, 0)
         }
         ReleaseIdentity::FlashNext => SamplingConfig::qwen38_flash_next(0),
+        // Qwen4's generation_config.json at every effort, `off` included; the
+        // card's non-thinking preset needs penalties, which do not exist.
+        ReleaseIdentity::Qwen4 => SamplingConfig::qwen4_release(0),
         ReleaseIdentity::DeepSeekV41 => crate::deepseek_v41::default_sampling(0),
         ReleaseIdentity::DeepSeekV4 => SamplingConfig::deepseek_v4_0731(0),
         ReleaseIdentity::MuseGlimmer => SamplingConfig::muse_glimmer(0),

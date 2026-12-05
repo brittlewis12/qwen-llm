@@ -165,7 +165,7 @@ pub(crate) fn decode_serial(
                 let bytes = tokenizer
                     .try_decode_piece_bytes(token)
                     .with_context(|| format!("decode {family} token {token}"))?;
-                sink.piece(&bytes)
+                sink.token(token, &bytes)
                     .and_then(|()| sink.tick())
                     .map_err(|error| {
                         *abort = Some(error);

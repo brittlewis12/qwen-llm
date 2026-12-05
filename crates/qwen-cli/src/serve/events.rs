@@ -219,12 +219,20 @@ pub(crate) struct ResponseStream<'a, W: EventWrite> {
     tool_items: Vec<Value>,
     /// Exact executable subset. Empty means no executable calls.
     allowed_tools: Vec<String>,
+    /// Qwen4 policy: calls to names outside this declared set are delivered
+    /// (they are logged by the output partition) instead of suppressed.
+    pass_undeclared: Option<Vec<String>>,
 }
 
 impl<'a, W: EventWrite> ResponseStream<'a, W> {
     /// Set the exact executable tool set. Empty means no executable calls.
     pub(crate) fn set_allowed_tools(&mut self, allowed: Vec<String>) {
         self.allowed_tools = allowed;
+    }
+
+    /// Deliver calls whose name is not in `declared` (the request's tools).
+    pub(crate) fn set_pass_undeclared(&mut self, declared: Vec<String>) {
+        self.pass_undeclared = Some(declared);
     }
 
     pub(crate) fn begin(
@@ -255,6 +263,7 @@ impl<'a, W: EventWrite> ResponseStream<'a, W> {
             last_activity: Instant::now(),
             tool_items: Vec::new(),
             allowed_tools: Vec::new(),
+            pass_undeclared: None,
         };
         stream.reasoning_item_id = format!("rs_{}", stream.response_id);
         stream.message_item_id = format!("msg_{}", stream.response_id);
@@ -561,6 +570,30 @@ impl<'a, W: EventWrite> ResponseStream<'a, W> {
         self.emit("response.output_text.delta", payload)
     }
 
+    /// The item that says why an `incomplete` response ended where it did.
+    fn emit_error_item(&mut self, why: &super::partition_qwen4::Incomplete) -> io::Result<Value> {
+        let item = json!({
+            "id": format!("err_{}", self.response_id),
+            "type": "error",
+            "status": "incomplete",
+            "code": why.error_code,
+            "message": why.error_message,
+        });
+        let output_index = self.output_index;
+        let mut added = item.clone();
+        added["status"] = json!("in_progress");
+        self.emit(
+            "response.output_item.added",
+            json!({"output_index": output_index, "item": added}),
+        )?;
+        self.emit(
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": item.clone()}),
+        )?;
+        self.output_index += 1;
+        Ok(item)
+    }
+
     /// Emit one `function_call` item's full lifecycle.
     fn emit_function_call(&mut self, index: usize, call: &ParsedCall) -> io::Result<()> {
         let item_id = format!("fc_{}_{index}", self.response_id);
@@ -625,7 +658,11 @@ impl<'a, W: EventWrite> ResponseStream<'a, W> {
         if self.open == OpenItem::Message {
             self.close_message("completed")?;
         }
-        if !self.allowed_tools.contains(&call.name) {
+        let undeclared_passes = self
+            .pass_undeclared
+            .as_ref()
+            .is_some_and(|declared| !declared.contains(&call.name));
+        if !self.allowed_tools.contains(&call.name) && !undeclared_passes {
             tracing::info!(
                 target: "qwen_diag",
                 "serve: suppressed call to disallowed tool {:?}",
@@ -643,22 +680,44 @@ impl<'a, W: EventWrite> ResponseStream<'a, W> {
     /// Close open items, emit the terminal response event, and return the
     /// final response object (shared with the non-stream path).
     pub(crate) fn finish(
-        mut self,
+        self,
         stop_reason: StopReason,
         usage: Usage,
         stats: Option<&ServeStats>,
     ) -> io::Result<Value> {
+        self.finish_with(stop_reason, usage, stats, None)
+    }
+
+    /// [`Self::finish`] for a response the family's output decided is
+    /// `incomplete` (Qwen4): items already complete are kept as they are, an
+    /// open item closes complete (its text ended where the call began) unless
+    /// the think block itself was left open, and an error item says why.
+    pub(crate) fn finish_with(
+        mut self,
+        stop_reason: StopReason,
+        usage: Usage,
+        stats: Option<&ServeStats>,
+        incomplete: Option<&super::partition_qwen4::Incomplete>,
+    ) -> io::Result<Value> {
+        let open_status = |stop: StopReason, think: bool| match (incomplete, stop) {
+            (Some(why), _) => {
+                if think && why.open_think {
+                    "incomplete"
+                } else {
+                    "completed"
+                }
+            }
+            (None, StopReason::Eos) => "completed",
+            (None, StopReason::TokenLimit) => "incomplete",
+        };
         match self.open {
-            OpenItem::Reasoning => self.close_reasoning(match stop_reason {
-                StopReason::Eos => "completed",
-                StopReason::TokenLimit => "incomplete",
-            })?,
-            OpenItem::Message => self.close_message(match stop_reason {
-                StopReason::Eos => "completed",
-                StopReason::TokenLimit => "incomplete",
-            })?,
+            OpenItem::Reasoning => self.close_reasoning(open_status(stop_reason, true))?,
+            OpenItem::Message => self.close_message(open_status(stop_reason, false))?,
             OpenItem::None => {}
         }
+        let error_item = incomplete
+            .map(|why| self.emit_error_item(why))
+            .transpose()?;
         let mut output = Vec::new();
         if self.reasoning_opened {
             output.push(self.reasoning_item_json(self.reasoning_status.unwrap_or("completed")));
@@ -668,9 +727,11 @@ impl<'a, W: EventWrite> ResponseStream<'a, W> {
         }
         // Moved, not cloned: the terminal envelope is their last use.
         output.append(&mut self.tool_items);
-        let (status, event_type, incomplete_reason) = match stop_reason {
-            StopReason::Eos => ("completed", "response.completed", None),
-            StopReason::TokenLimit => (
+        output.extend(error_item);
+        let (status, event_type, incomplete_reason) = match (incomplete, stop_reason) {
+            (Some(why), _) => ("incomplete", "response.incomplete", Some(why.reason)),
+            (None, StopReason::Eos) => ("completed", "response.completed", None),
+            (None, StopReason::TokenLimit) => (
                 "incomplete",
                 "response.incomplete",
                 Some("max_output_tokens"),

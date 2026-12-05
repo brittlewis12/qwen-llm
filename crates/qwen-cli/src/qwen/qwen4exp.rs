@@ -143,6 +143,26 @@ pub(crate) fn qwen4exp_prompt_capability_failure(
     prompt_template::qwen4_prompt_capability_failure(family, gguf)
 }
 
+/// The engine refuses packed prefill (and batched decode) for files whose
+/// token embedding is IQ4_NL (`qwen4exp_packed_prefill`); such a file
+/// prefills on the serial path, token by token. The decision reads the header
+/// the same way the refusal does, and never tries packed first.
+pub(crate) fn qwen4exp_packed_prefill_refused(gguf: &GgufFile) -> bool {
+    gguf.tensors
+        .iter()
+        .find(|tensor| tensor.name == "token_embd.weight")
+        .is_some_and(|tensor| tensor.dtype == qwen_llm::tensor::GgmlType::IQ4_NL)
+}
+
+/// Admission for `run`, `serve` and `qwen info` chat: open for the qualified
+/// Qwen4 release only. Lens keeps [`qwen4exp_prompt_capability_failure`].
+pub(crate) fn qwen4exp_chat_admission_failure(
+    family: ModelFamily,
+    gguf: &GgufFile,
+) -> Option<Qwen4ExpPromptCapabilityFailure> {
+    prompt_template::qwen4_chat_admission_failure(family, gguf)
+}
+
 pub(crate) fn classify_qwen4exp_prompt_capability(
     family: ModelFamily,
     facts: &prompt_template::QwenHeaderFacts<'_>,
@@ -584,9 +604,24 @@ pub(crate) fn run_qwen4exp_single_turn(
     let tokenizer_t0 = Instant::now();
     let tokenizer = Tokenizer::from_gguf(gguf).context("load Qwen3.8-Flash-Next tokenizer")?;
     let encode_t0 = Instant::now();
-    let prompt_ids = tokenizer
-        .encode(&prompt, prompt_add_special_tokens(args, prompt_source))
-        .context("tokenize Qwen3.8-Flash-Next prompt")?;
+    let qwen4 = args
+        .prepared_prompt
+        .as_ref()
+        .and_then(|prepared| prepared.qwen4.as_ref());
+    let prompt_ids = match qwen4 {
+        Some(qwen4) => crate::qwen4_run::prompt_ids(qwen4, &tokenizer)?,
+        None => tokenizer
+            .encode(&prompt, prompt_add_special_tokens(args, prompt_source))
+            .context("tokenize Qwen3.8-Flash-Next prompt")?,
+    };
+    if let Some(qwen4) = qwen4 {
+        eprintln!(
+            "{} prompt_tokens={} prompt_sha256={}",
+            crate::qwen4_run::banner(gguf, qwen4.effort),
+            prompt_ids.len(),
+            crate::token_ids_sha256_i32le(&prompt_ids),
+        );
+    }
     let encode_ms = encode_t0.elapsed().as_secs_f64() * 1e3;
     let tokenizer_ms = tokenizer_t0.elapsed().as_secs_f64() * 1e3;
     let preparation_t0 = Instant::now();
@@ -618,7 +653,7 @@ pub(crate) fn run_qwen4exp_single_turn(
         .collect::<Result<Vec<_>>>()?;
     let stop_tokens = qwen4exp_stop_token_ids(gguf)?;
     validate_qwen4exp_stop_tokens(&stop_tokens, vocab_size)?;
-    let decode_options = qwen4exp_decode_options_from_env()?;
+    let decode_options = qwen4exp_decode_options_for(gguf)?;
     let layer_profile_enabled = qwen_llm::env_flag::read_default_off(QWEN4EXP_LAYER_PROFILE_ENV);
     let packed_profile_enabled =
         qwen_llm::env_flag::read_default_off(QWEN4EXP_PACKED_PREFILL_PROFILE_ENV);
@@ -662,8 +697,10 @@ pub(crate) fn run_qwen4exp_single_turn(
             )
         })
         .transpose()?;
-    let packed_prefill_requested =
-        !layer_profile_enabled && (packed_profile_enabled || prompt_tokens.len() > 1);
+    let serial_prefill_only = qwen4exp_packed_prefill_refused(gguf);
+    let packed_prefill_requested = !layer_profile_enabled
+        && !serial_prefill_only
+        && (packed_profile_enabled || prompt_tokens.len() > 1);
     let mut preparation_ms = preparation_t0.elapsed().as_secs_f64() * 1e3;
     let prefill_request = if draft_plan.is_some() {
         "dflash_capture"
@@ -821,7 +858,18 @@ pub(crate) fn run_qwen4exp_single_turn(
 
     let stdout_handle = std::io::stdout();
     let mut stdout = stdout_handle.lock();
+    let mut qwen4_output = qwen4.map(|qwen4| {
+        // The call byte ceiling a request's budget allows: no call can exceed it.
+        let ceiling = args
+            .tokens
+            .saturating_mul(tokenizer.max_decoded_piece_bytes())
+            .saturating_mul(3);
+        crate::qwen4_run::RunOutput::new(&tokenizer, qwen4, ceiling)
+    });
     let mut on_token = |token| {
+        if let Some(output) = qwen4_output.as_mut() {
+            return output.token(token, &mut stdout);
+        }
         let piece = tokenizer
             .try_decode_piece_bytes_exact(token)
             .with_context(|| format!("decode Qwen3.8-Flash-Next token {token}"))?;
@@ -1056,7 +1104,18 @@ pub(crate) fn run_qwen4exp_single_turn(
                 generator_return,
             )
         };
-    if !generation.tokens.is_empty() {
+    if let Some(output) = qwen4_output.as_mut() {
+        // The stop id, when one ended generation, is the last recorded token.
+        let stop = (generation.stop_reason == StopReason::Eos)
+            .then(|| generation.tokens.last().copied())
+            .flatten();
+        let summary = output.finish(stop, &mut stdout)?;
+        if output.printed_content || output.tool_calls > 0 {
+            writeln!(stdout)?;
+        }
+        stdout.flush().context("flush Qwen4 output")?;
+        eprintln!("{}", summary.line());
+    } else if !generation.tokens.is_empty() {
         writeln!(stdout)?;
         stdout
             .flush()
@@ -1155,7 +1214,10 @@ pub(crate) fn run_qwen4exp_single_turn(
             path,
             0,
             ModelFamily::Qwen4Exp.record_label(),
-            request_stats_input(prompt_source, Some("qwen38")),
+            request_stats_input(
+                prompt_source,
+                Some(if qwen4.is_some() { "qwen4" } else { "qwen38" }),
+            ),
             &measured,
             None,
         )?;

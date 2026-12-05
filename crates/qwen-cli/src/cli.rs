@@ -316,7 +316,7 @@ pub(crate) struct RunArgs {
 
     /// Reasoning depth, bound against the detected model's own levels (see
     /// `qwen info -m MODEL --json` capabilities.reasoning). Qwen3.8: none/low/medium/xhigh,
-    /// default xhigh; DeepSeek V4: none/low/high/max, default none (ordinary
+    /// default xhigh; Qwen4: xhigh/high/low/off, default high (`off` is `--no-thinking`); DeepSeek V4: none/low/high/max, default none (ordinary
     /// chat); Muse: low/medium/high/xhigh, default high; verified K2 chat:
     /// high/medium/low, default high (no non-thinking transition); verified
     /// GLM-5.3-Flash chat: low/high/max, default max (no non-thinking mode).

@@ -9,6 +9,8 @@ pub struct ProjectionInput {
     pub model: String,
     pub architecture: Option<String>,
     pub family: Option<&'static str>,
+    /// Release identity label (`qwen4_35b_a3b`, `qwen3.8_flash_next`, ...).
+    pub release: Option<String>,
     pub drafter_run: Value,
     pub drafter_serve: Value,
     pub prompt_lookup: Value,
@@ -25,6 +27,7 @@ pub fn assemble_projection(input: ProjectionInput) -> Value {
         "model": input.model,
         "architecture": input.architecture,
         "family": input.family,
+        "release": input.release,
         "drafter": {
             "run": input.drafter_run,
             "serve": input.drafter_serve,
@@ -48,6 +51,9 @@ pub fn capability_lines(projection: &Value) -> Vec<String> {
         }
     }
     let mut lines = Vec::new();
+    if let Some(release) = projection.get("release").and_then(Value::as_str) {
+        lines.push(format!("release: {release}"));
+    }
     for (label, path) in [
         ("drafter run", "/drafter/run"),
         ("drafter serve", "/drafter/serve"),

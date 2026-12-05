@@ -532,6 +532,97 @@ pub fn qwen4_alias_template_qualified(gguf: &GgufFile) -> Result<(), &'static st
     Ok(())
 }
 
+/// SHA-256 of the `tokenizer.chat_template` the released Qwen4-35B-A3B GGUFs
+/// carry (UD-Q4_K_XL and UD-Q8_K_XL agree). That Jinja program is published
+/// "for compatibility only": it does not reproduce token ids and never renders
+/// anything here. It is identity evidence: a file carrying a different
+/// template, or none, is a different artifact and is not this release.
+pub const QWEN4_CHAT_TEMPLATE_SHA256: [&str; 1] =
+    ["50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"];
+
+const QWEN4_TOKENIZER_PRE: &str = "qwen4";
+
+/// Control tokens the Qwen4 protocol's framing ids stand for.
+const QWEN4_CONTROL_IDS: [(usize, &str); 8] = [
+    (248_044, "<|endoftext|>"),
+    (248_045, "<|im_start|>"),
+    (248_046, "<|im_end|>"),
+    (248_058, "<tool_call>"),
+    (248_059, "</tool_call>"),
+    (248_068, "<think>"),
+    (248_069, "</think>"),
+    (248_056, "<|image_pad|>"),
+];
+
+/// Why a `qwen4exp` file is not the qualified Qwen4-35B-A3B release; `None`
+/// when it is. The evidence is in the file: the canonical architecture, the
+/// `qwen4` pre-tokenizer on the Qwen vocabulary, the control tokens the
+/// framing ids name, the published chat-template digest, and the reference
+/// geometry. A name is not evidence. Files that are `qwen4exp` but fail any
+/// of it keep refusing chat.
+pub fn qwen4_release_mismatch(gguf: &GgufFile) -> Option<&'static str> {
+    use sha2::{Digest, Sha256};
+    if gguf.architecture().as_deref() != Some("qwen4exp") {
+        return Some("general.architecture is not qwen4exp");
+    }
+    if gguf.get_str("tokenizer.ggml.model") != Some(QWEN3_TOKENIZER_MODEL) {
+        return Some("tokenizer.ggml.model is not gpt2");
+    }
+    if gguf.get_str("tokenizer.ggml.pre") != Some(QWEN4_TOKENIZER_PRE) {
+        return Some("tokenizer.ggml.pre is not qwen4");
+    }
+    let Some(template) = gguf.get_str("tokenizer.chat_template") else {
+        return Some("tokenizer.chat_template is missing");
+    };
+    let digest = format!("{:x}", Sha256::digest(template.as_bytes()));
+    if !QWEN4_CHAT_TEMPLATE_SHA256.contains(&digest.as_str()) {
+        return Some("tokenizer.chat_template is not the published Qwen4 template");
+    }
+    let Ok(Some(tokens)) = gguf.get_string_array_full("tokenizer.ggml.tokens") else {
+        return Some("tokenizer.ggml.tokens cannot be read");
+    };
+    if tokens.len() != QWEN3_TOKEN_COUNT {
+        return Some("tokenizer.ggml.tokens is not the Qwen4 vocabulary size");
+    }
+    if QWEN4_CONTROL_IDS
+        .iter()
+        .any(|(id, text)| tokens.get(*id) != Some(text))
+    {
+        return Some("tokenizer control tokens do not match the Qwen4 protocol ids");
+    }
+    match gguf.stop_token_ids() {
+        Ok(stops) if stops.contains(&248_046) => {}
+        _ => return Some("tokenizer does not stop at <|im_end|>"),
+    }
+    match qwen_llm::qwen4exp::Qwen4ExpConfig::from_gguf(gguf) {
+        Ok(config) if config == qwen_llm::qwen4exp::Qwen4ExpConfig::qwen4_35b_a3b_reference() => {
+            None
+        }
+        Ok(_) => Some("model configuration is not Qwen4-35B-A3B"),
+        Err(_) => Some("model configuration cannot be read"),
+    }
+}
+
+/// Whether the file is the qualified Qwen4-35B-A3B release, the only `qwen4exp`
+/// identity that may render the Qwen4 chat protocol.
+pub fn is_qwen4_release(gguf: &GgufFile) -> bool {
+    qwen4_release_mismatch(gguf).is_none()
+}
+
+/// The chat-admission failure for `run`, `serve` and `qwen info`: none for the
+/// qualified Qwen4 release (which owns its renderer), otherwise exactly
+/// [`qwen4_prompt_capability_failure`]. Lens structured input keeps using the
+/// latter, so it still refuses Qwen4.
+pub fn qwen4_chat_admission_failure(
+    family: ModelFamily,
+    gguf: &GgufFile,
+) -> Option<Qwen4PromptCapabilityFailure> {
+    if family == ModelFamily::Qwen4Exp && is_qwen4_release(gguf) {
+        return None;
+    }
+    qwen4_prompt_capability_failure(family, gguf)
+}
+
 fn resolve_qwen_contract(facts: &QwenHeaderFacts<'_>, source: Option<&str>) -> QwenReleaseIdentity {
     let mut identity = identify_qwen_release(facts);
     if matches!(facts.architecture, "qwen35" | "qwen35moe")

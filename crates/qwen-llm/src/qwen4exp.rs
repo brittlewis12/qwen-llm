@@ -26,6 +26,12 @@ pub const FLASH_NEXT_PLE_HEAD_VOCAB_SIZES: [u64; 16] = [
     20_000_081, 20_000_093, 20_000_107, 20_000_147, 20_000_153, 20_000_159, 20_000_161, 20_000_171,
 ];
 
+/// Qwen4-35B-A3B's 16 prime-sized PLE hash heads (about 10.0M rows each).
+pub const QWEN4_PLE_HEAD_VOCAB_SIZES: [u64; 16] = [
+    10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141, 10_000_169, 10_000_189,
+    10_000_223, 10_000_229, 10_000_247, 10_000_253, 10_000_261, 10_000_271, 10_000_303, 10_000_339,
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MixerKind {
     GatedDeltaNet,
@@ -348,6 +354,75 @@ impl Qwen4ExpConfig {
                 multipliers: FLASH_NEXT_PLE_MULTIPLIERS.to_vec(),
                 head_offsets: offsets,
                 head_vocab_sizes: FLASH_NEXT_PLE_HEAD_VOCAB_SIZES.to_vec(),
+            }),
+        }
+    }
+
+    /// The released Qwen4-35B-A3B geometry, as its GGUF headers declare it
+    /// (40 trunk layers plus the in-file MTP block, which `from_gguf` sets
+    /// aside). Release identity compares a header's configuration with this.
+    pub fn qwen4_35b_a3b_reference() -> Self {
+        let mut offsets = Vec::with_capacity(QWEN4_PLE_HEAD_VOCAB_SIZES.len());
+        let mut offset = 0_u64;
+        for size in QWEN4_PLE_HEAD_VOCAB_SIZES {
+            offsets.push(offset);
+            offset += size;
+        }
+        Self {
+            context_length: 1_048_576,
+            layer_count: 40,
+            hidden_size: 2_048,
+            vocab_size: 248_320,
+            rms_norm_eps: 1e-6,
+            full_attention_interval: 4,
+            hyper_connection: HyperConnectionConfig {
+                count: 4,
+                low_rank: 256,
+            },
+            attention: AttentionConfig {
+                query_heads: 16,
+                kv_heads: 2,
+                key_head_dim: 256,
+                value_head_dim: 256,
+                rotary_dim: 64,
+                rope_sections: [11, 11, 10, 0],
+                rope_theta: 10_000_000.0,
+            },
+            gated_delta_net: GatedDeltaNetConfig {
+                key_heads: 16,
+                value_heads: 32,
+                key_head_dim: 128,
+                value_head_dim: 128,
+                conv_kernel: 4,
+                inner_size: 4_096,
+            },
+            moe: MoeConfig {
+                expert_count: 256,
+                experts_per_token: 8,
+                expert_intermediate_size: 512,
+                shared_expert_intermediate_size: 512,
+            },
+            qsa: QsaConfig {
+                query_heads: 4,
+                key_heads: 1,
+                head_dim: 128,
+                token_budget: 2_048,
+            },
+            compress_ratios: (0..40)
+                .map(|layer| if layer % 4 == 3 { 4 } else { 0 })
+                .collect(),
+            ple: Some(PleConfig {
+                token_vocab_size: 248_320,
+                layers: vec![1],
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                embedding_head_dim: 128,
+                conv_kernel: 4,
+                eos_token_id: 248_044,
+                image_token_id: Some(248_056),
+                multipliers: FLASH_NEXT_PLE_MULTIPLIERS.to_vec(),
+                head_offsets: offsets,
+                head_vocab_sizes: QWEN4_PLE_HEAD_VOCAB_SIZES.to_vec(),
             }),
         }
     }

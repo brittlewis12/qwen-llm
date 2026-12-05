@@ -74,6 +74,10 @@ pub(crate) enum ReleaseIdentity {
         shape: QwenShape,
     },
     FlashNext,
+    /// Qwen4-35B-A3B, qualified by evidence in the file
+    /// (`prompt_template::qwen4_release_mismatch`). It renders only through
+    /// its own protocol, never the Qwen3.8 one.
+    Qwen4,
     Qwen4Unknown,
     DeepSeekV4,
     DeepSeekV41,
@@ -103,6 +107,7 @@ impl ReleaseIdentity {
                 },
                 shape: QwenShape::from_header(family, gguf),
             },
+            ModelFamily::Qwen4Exp if crate::prompt_template::is_qwen4_release(gguf) => Self::Qwen4,
             ModelFamily::Qwen4Exp => match identify_qwen_release_for_gguf(gguf).map(|id| id.status)
             {
                 Ok(QwenReleaseStatus::Identified {
@@ -137,6 +142,7 @@ impl ReleaseIdentity {
                 format!("{version}/{shape}")
             }
             Self::FlashNext => "qwen3.8_flash_next".into(),
+            Self::Qwen4 => "qwen4_35b_a3b".into(),
             Self::Qwen4Unknown => "qwen4_unidentified".into(),
             Self::DeepSeekV4 => "deepseek_v4_0731".into(),
             Self::DeepSeekV41 => "deepseek_v41".into(),

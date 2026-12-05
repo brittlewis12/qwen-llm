@@ -59,6 +59,22 @@ pub(crate) trait GenerationSink {
         self.piece(bytes)
     }
     fn tick(&mut self) -> io::Result<()>;
+    /// One generated token's piece with its id. Families that frame output by
+    /// text read only the bytes; Qwen4 frames by id, so a sink that feeds its
+    /// partition overrides this. The default drops the id.
+    fn token(&mut self, _id: i32, bytes: &[u8]) -> io::Result<()> {
+        self.piece(bytes)
+    }
+    /// [`Self::piece_fragment`] for a transport fragment of a token's piece;
+    /// `id` rides on the fragment that starts a piece.
+    fn token_fragment(
+        &mut self,
+        _id: Option<i32>,
+        bytes: &[u8],
+        new_piece_bytes: Option<usize>,
+    ) -> io::Result<()> {
+        self.piece_fragment(bytes, new_piece_bytes)
+    }
     /// Flush owner-side queued pieces without waiting; false yields a burst
     /// to the scheduler so it can park this client and admit other work.
     fn flush_ready(&mut self) -> io::Result<bool> {
@@ -193,6 +209,12 @@ pub(crate) trait GenerationBackend {
         request: &ServeRequest,
     ) -> Result<(String, Option<PromptBoundaries>, Option<Vec<u32>>), ServeError> {
         let render_span = super::lifecycle_timing::Span::current("render", 0, 0);
+        // A family that renders segments (Qwen4) produces exact ids itself.
+        if let Some(rendered) = self.request_profile().render_ids(request) {
+            let (prompt, ids) = rendered?;
+            drop(render_span);
+            return Ok((prompt, None, Some(ids)));
+        }
         let (prompt, boundaries) = self.render_prepared(request)?;
         drop(render_span);
         Ok((prompt, boundaries, None))
@@ -789,6 +811,9 @@ fn shutdown_checkpoint() -> io::Result<()> {
 struct CollectSink<'a> {
     bytes: Vec<u8>,
     ends: Vec<usize>,
+    /// The id of each piece in `ends`, for families that frame by id (a
+    /// piece that arrived without one is `None`).
+    ids: Vec<Option<i32>>,
     fragment_remaining: usize,
     stream: &'a TcpStream,
     headroom: Headroom,
@@ -799,6 +824,7 @@ impl<'a> CollectSink<'a> {
         Self {
             bytes: Vec::new(),
             ends: Vec::new(),
+            ids: Vec::new(),
             fragment_remaining: 0,
             stream,
             headroom,
@@ -868,12 +894,14 @@ impl<'a> CollectSink<'a> {
         Ok(())
     }
 
-    /// The original pieces, in order (every piece must be complete).
-    fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+    /// The original pieces, in order (every piece must be complete), each with
+    /// its token id when it arrived with one.
+    fn pieces(&self) -> impl Iterator<Item = (Option<i32>, &[u8])> {
         let starts = std::iter::once(0).chain(self.ends.iter().copied());
         starts
             .zip(self.ends.iter().copied())
-            .map(|(start, end)| &self.bytes[start..end])
+            .zip(self.ids.iter().copied())
+            .map(|((start, end), id)| (id, &self.bytes[start..end]))
     }
 }
 
@@ -887,11 +915,31 @@ impl GenerationSink for CollectSink<'_> {
         self.reserve_piece(bytes.len())?;
         self.bytes.extend_from_slice(bytes);
         self.ends.push(self.bytes.len());
+        self.ids.push(None);
         Ok(())
     }
     fn tick(&mut self) -> io::Result<()> {
         shutdown_checkpoint()?;
         probe_peer(self.stream)
+    }
+
+    fn token(&mut self, id: i32, bytes: &[u8]) -> io::Result<()> {
+        self.piece(bytes)?;
+        *self.ids.last_mut().expect("piece recorded its id slot") = Some(id);
+        Ok(())
+    }
+
+    fn token_fragment(
+        &mut self,
+        id: Option<i32>,
+        bytes: &[u8],
+        new_piece_bytes: Option<usize>,
+    ) -> io::Result<()> {
+        self.piece_fragment(bytes, new_piece_bytes)?;
+        if new_piece_bytes.is_some() {
+            *self.ids.last_mut().expect("fragment started a piece") = id;
+        }
+        Ok(())
     }
 
     fn piece_fragment(&mut self, bytes: &[u8], new_piece_bytes: Option<usize>) -> io::Result<()> {
@@ -902,6 +950,7 @@ impl GenerationSink for CollectSink<'_> {
             }
             self.reserve_piece(length)?;
             self.ends.push(self.bytes.len() + length);
+            self.ids.push(None);
             self.fragment_remaining = length;
         }
         if self.ends.is_empty() {
@@ -922,7 +971,34 @@ struct StreamingSink<'a, 'b, W: EventWrite> {
     partition: OutputPartition,
 }
 
+impl<W: EventWrite> StreamingSink<'_, '_, W> {
+    fn deliver(&mut self, id: Option<i32>, bytes: &[u8]) -> io::Result<()> {
+        shutdown_checkpoint()?;
+        let mut events = Vec::new();
+        self.partition.push_token(id, bytes, &mut events);
+        for event in &events {
+            self.stream.on_partition(event)?;
+        }
+        // A stored refusal already decides the turn: stop generating.
+        if let Some(failure) = self.partition.failure() {
+            return Err(super::output_memory::refusal_error(failure.clone()));
+        }
+        Ok(())
+    }
+}
+
 impl<W: EventWrite> GenerationSink for StreamingSink<'_, '_, W> {
+    fn token(&mut self, id: i32, bytes: &[u8]) -> io::Result<()> {
+        self.deliver(Some(id), bytes)
+    }
+    fn token_fragment(
+        &mut self,
+        id: Option<i32>,
+        bytes: &[u8],
+        _new_piece_bytes: Option<usize>,
+    ) -> io::Result<()> {
+        self.deliver(id, bytes)
+    }
     fn piece(&mut self, bytes: &[u8]) -> io::Result<()> {
         shutdown_checkpoint()?;
         let mut events = Vec::new();
@@ -1135,27 +1211,39 @@ fn handle_responses(
                     super::events::envelope_echo(request),
                 )?;
                 response.set_allowed_tools(request.allowed_tools.clone());
+                if output_protocol.passes_undeclared() {
+                    response.set_pass_undeclared(declared_tool_names(request));
+                }
                 let mut partition =
                     OutputPartition::with_headroom(output_protocol, backend.output_headroom());
                 let mut events = Vec::new();
-                for piece in sink.pieces() {
-                    partition.push(piece, &mut events);
+                for (id, piece) in sink.pieces() {
+                    partition.push_token(id, piece, &mut events);
                     for event in events.drain(..) {
                         response.on_partition(&event)?;
                     }
+                    if let Some(failure) = partition.failure() {
+                        let error = failure.clone();
+                        note_server_failure(backend, &error);
+                        return write_serve_error(&mut writer, &error);
+                    }
                 }
                 drop(sink);
-                if let Err(error) = partition.finish(outcome.end, &mut events) {
-                    note_server_failure(backend, &error);
-                    return write_serve_error(&mut writer, &error);
-                }
+                let incomplete = match partition.finish_with_status(outcome.end, &mut events) {
+                    Ok(incomplete) => incomplete,
+                    Err(error) => {
+                        note_server_failure(backend, &error);
+                        return write_serve_error(&mut writer, &error);
+                    }
+                };
                 for event in events.drain(..) {
                     response.on_partition(&event)?;
                 }
-                let envelope = response.finish(
+                let envelope = response.finish_with(
                     response_stop_reason(outcome.end),
                     outcome.usage,
                     ServeStats::echo_for(outcome.stats.as_ref(), request).as_ref(),
+                    incomplete.as_ref(),
                 )?;
                 write_json_response(&mut writer, 200, &envelope)
             }
@@ -1189,6 +1277,9 @@ fn handle_responses(
             super::events::envelope_echo(request),
         )?;
         response.set_allowed_tools(request.allowed_tools.clone());
+        if output_protocol.passes_undeclared() {
+            response.set_pass_undeclared(declared_tool_names(request));
+        }
         let mut sink = StreamingSink {
             stream: &mut response,
             partition: OutputPartition::with_headroom(output_protocol, backend.output_headroom()),
@@ -1211,18 +1302,22 @@ fn handle_responses(
                     );
                 }
                 let mut events = Vec::new();
-                if let Err(error) = partition.finish(outcome.end, &mut events) {
-                    note_server_failure(backend, &error);
-                    response.fail(&error)?;
-                    return sse.done();
-                }
+                let incomplete = match partition.finish_with_status(outcome.end, &mut events) {
+                    Ok(incomplete) => incomplete,
+                    Err(error) => {
+                        note_server_failure(backend, &error);
+                        response.fail(&error)?;
+                        return sse.done();
+                    }
+                };
                 for event in &events {
                     response.on_partition(event)?;
                 }
-                response.finish(
+                response.finish_with(
                     response_stop_reason(outcome.end),
                     outcome.usage,
                     ServeStats::echo_for(outcome.stats.as_ref(), request).as_ref(),
+                    incomplete.as_ref(),
                 )?;
                 sse.done()
             }
@@ -1258,6 +1353,16 @@ fn note_server_failure(backend: &mut dyn GenerationBackend, error: &ServeError) 
     if error.status >= 500 {
         backend.request_failed_on_server();
     }
+}
+
+/// The request's declared function names.
+fn declared_tool_names(request: &ServeRequest) -> Vec<String> {
+    request
+        .model_request
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect()
 }
 
 fn response_stop_reason(end: GenerationEnd) -> StopReason {

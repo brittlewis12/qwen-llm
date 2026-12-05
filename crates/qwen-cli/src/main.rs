@@ -58,6 +58,8 @@ mod prefill_plan;
 #[path = "qwen/prompt_lookup.rs"]
 mod prompt_lookup;
 use qwen_cli::{messages, model_request, open_responses, prompt_template};
+#[path = "qwen/qwen4_run.rs"]
+mod qwen4_run;
 #[path = "qwen/qwen4exp.rs"]
 mod qwen4exp;
 #[cfg(test)]
@@ -184,6 +186,9 @@ struct PreparedPrompt {
     completed_checkpoint_eligible: bool,
     /// Rendering protocol label when `source` is `Messages`.
     template: Option<&'static str>,
+    /// Qwen4 chat input: segments render and tokenize per mode (the text
+    /// above is only their concatenation, for display).
+    qwen4: Option<qwen4_run::Prepared>,
 }
 
 #[derive(Clone, Debug)]
@@ -845,6 +850,21 @@ fn prepare_modern_run_prompt(
         family != ModelFamily::DeepSeek4 || args.max_context_tokens.is_none(),
         "--max-context-tokens is not supported for DeepSeek V4 single-turn generation; remove --max-context-tokens"
     );
+    // The qualified Qwen4 release renders through its own protocol, never the
+    // Qwen3.8 one; raw input keeps the shared untemplated path.
+    if family == ModelFamily::Qwen4Exp
+        && prompt_template::is_qwen4_release(gguf)
+        && !matches!(run.input, cli::RunInput::RawPrompt(_))
+    {
+        let prepared = qwen4_run::prepare(run)?;
+        return Ok(PreparedPrompt {
+            text: prepared.text(),
+            source: PromptSource::Messages,
+            completed_checkpoint_eligible: false,
+            template: Some("qwen4"),
+            qwen4: Some(prepared),
+        });
+    }
     if family == ModelFamily::Qwen4Exp
         && (run.no_thinking || run.reasoning_effort.is_some())
         && let Some(failure) = qwen4exp_prompt_capability_failure(family, gguf)
@@ -1029,6 +1049,7 @@ fn prepare_modern_run_prompt(
             ModelFamily::Qwen4Exp => "qwen38",
             _ => qwen_template.label(),
         }),
+        qwen4: None,
     })
 }
 
@@ -1243,7 +1264,7 @@ fn project_info(model: &Path, gguf: &GgufFile) -> Result<serde_json::Value> {
                 None,
                 gguf,
                 |gguf| {
-                    qwen4exp_prompt_capability_failure(ModelFamily::Qwen4Exp, gguf)
+                    qwen4exp_chat_admission_failure(ModelFamily::Qwen4Exp, gguf)
                         .map(|failure| failure.as_str().to_owned())
                 },
                 glm5_next::input_capability,
@@ -1267,6 +1288,8 @@ fn project_info(model: &Path, gguf: &GgufFile) -> Result<serde_json::Value> {
         model: model.display().to_string(),
         architecture: gguf.architecture(),
         family: family.map(ModelFamily::record_label),
+        release: family
+            .map(|family| release_identity::ReleaseIdentity::detect(family, gguf).label()),
         drafter_run: project(Lane::CliSingleTurn),
         drafter_serve: project(Lane::Serve),
         prompt_lookup,
@@ -1318,6 +1341,9 @@ fn print_model_info(model_path: &Path) -> Result<()> {
 
     let family = ModelFamily::detect(&gguf);
     match family {
+        Some(ModelFamily::Qwen4Exp) if prompt_template::is_qwen4_release(&gguf) => {
+            println!("family: Qwen4 ({})", ModelFamily::Qwen4Exp.record_label())
+        }
         Some(family) => println!(
             "family: {} ({})",
             family_profile::profile(family).display,

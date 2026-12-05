@@ -62,6 +62,9 @@ pub fn template_for(
     glm5_next: impl FnOnce(&GgufFile) -> Value,
 ) -> Value {
     match family {
+        Some(ModelFamily::Qwen4Exp) if prompt_template::is_qwen4_release(gguf) => {
+            qwen4_template_projection()
+        }
         Some(ModelFamily::Qwen35 | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Exp) => {
             match prompt_template::resolve_qwen_contract_for_gguf(gguf) {
                 Ok(identity) if family == Some(ModelFamily::Qwen4Exp) => {
@@ -103,6 +106,21 @@ pub fn template_for(
         Some(ModelFamily::Glm5Next) => glm5_next(gguf),
         None => json!({"status":"unresolved", "message":"no recognised architecture"}),
     }
+}
+
+/// `capabilities.template` for the qualified Qwen4-35B-A3B release: its own
+/// renderer, established by file evidence (the Jinja template it carries is
+/// compatibility text and renders nothing).
+pub fn qwen4_template_projection() -> Value {
+    json!({
+        "status": "identified",
+        "version": "qwen4",
+        "source": "general.architecture, tokenizer.ggml.pre, tokenizer.chat_template digest, geometry",
+        "rendered_as": "qwen4_chat_v1",
+        "tool_call_format": "xml_parameters",
+        "reasoning_effort_levels": ["xhigh", "high", "low", "off"],
+        "stops": [248046, 248044],
+    })
 }
 
 pub fn qwen4exp_template_projection(identity: &prompt_template::QwenReleaseIdentity) -> Value {

@@ -48,6 +48,16 @@ pub(super) struct Prepared {
     decode_options: qwen_llm::qwen4exp_runtime::Qwen4ExpDecodeOptions,
     drafter: Option<crate::drafter_policy::PreparedDrafter>,
     batching: concurrent::Config,
+    /// Set for the qualified Qwen4 release: its renderer, tokenizer share and
+    /// output policy. `None` is Flash-Next, untouched.
+    qwen4: Option<Qwen4Serve>,
+}
+
+/// What the Qwen4 release adds to the resident backend.
+#[derive(Clone)]
+pub(super) struct Qwen4Serve {
+    tokenizer: std::sync::Arc<Tokenizer>,
+    policy: super::partition_qwen4::Qwen4Policy,
 }
 
 impl Prepared {
@@ -57,13 +67,20 @@ impl Prepared {
         gguf: &GgufFile,
         invocation: &crate::cli::ServeInvocation,
     ) -> anyhow::Result<Self> {
-        if let Some(failure) = crate::qwen4exp_prompt_capability_failure(
+        if let Some(failure) = crate::qwen4exp::qwen4exp_chat_admission_failure(
             qwen_llm::model_family::ModelFamily::Qwen4Exp,
             gguf,
         ) {
             anyhow::bail!(
                 "Qwen3.8-Flash-Next serve does not support the declared {}",
                 failure.as_str()
+            );
+        }
+        let qwen4 = crate::prompt_template::is_qwen4_release(gguf);
+        if qwen4 {
+            anyhow::ensure!(
+                invocation.drafter.is_none(),
+                "no drafter exists for Qwen4; --drafter is not supported"
             );
         }
         let config =
@@ -94,7 +111,17 @@ impl Prepared {
             .and_then(|ids| (ids.len() == 1).then(|| u32::try_from(ids[0]).ok())?);
         let capacity = Qwen4ExpSessionCapacity::for_forward_limit(&config, context_limit)
             .context("derive Qwen3.8-Flash-Next resident session capacity")?;
-        let decode_options = crate::family_options::qwen4exp_decode_options_from_env()?;
+        let decode_options = crate::family_options::qwen4exp_decode_options_for(gguf)?;
+        let qwen4 = if qwen4 {
+            Some(Qwen4Serve {
+                tokenizer: std::sync::Arc::new(
+                    Tokenizer::from_gguf(gguf).context("load Qwen4 tokenizer")?,
+                ),
+                policy: super::partition_qwen4::Qwen4Policy::from_env()?,
+            })
+        } else {
+            None
+        };
         let drafter = crate::drafter_policy::PreparedDrafter::prepare_for_target(
             invocation.drafter.as_deref(),
             qwen_llm::loader::DFlashTargetShape {
@@ -117,6 +144,7 @@ impl Prepared {
             decode_options,
             drafter,
             batching: concurrent::Config::from_env()?,
+            qwen4,
         })
     }
 }
@@ -197,6 +225,10 @@ pub(crate) struct FlashNextBackend {
     control_cpu_reserve: u64,
     /// Off until [`FlashNextBackend::set_idle_residency`].
     idle_residency: super::idle_residency::IdleResidency,
+    /// The Qwen4 release's renderer and output policy (`None`: Flash-Next).
+    qwen4: Option<Qwen4Serve>,
+    /// The prompt ids a Qwen4 request arrived with, handed to `generate`.
+    qwen4_ids: Option<Vec<u32>>,
 }
 
 #[cfg(test)]
@@ -291,6 +323,16 @@ impl FlashNextBackend {
                 prepared.decode_options,
                 if width > 1 { width } else { 0 },
             )
+        } else if crate::qwen4exp::qwen4exp_packed_prefill_refused(gguf) {
+            // The engine refuses packed prefill for this file's dtypes: the
+            // session carries no packed workspace and prefills serially.
+            Qwen4ExpLoadedModel::load_with_decode_options(
+                &ctx,
+                gguf,
+                prepared.capacity,
+                None,
+                prepared.decode_options,
+            )
         } else {
             Qwen4ExpLoadedModel::load_with_adaptive_prefill(
                 &ctx,
@@ -351,6 +393,8 @@ impl FlashNextBackend {
                 "qwen4exp",
                 std::time::Duration::ZERO,
             ),
+            qwen4: prepared.qwen4,
+            qwen4_ids: None,
         })
     }
 }
@@ -392,11 +436,36 @@ impl GenerationBackend for FlashNextBackend {
     }
 
     fn request_profile(&self) -> super::request_profile::RequestProfile {
+        if let Some(qwen4) = &self.qwen4 {
+            return super::request_profile::RequestProfile::Qwen4 {
+                sampling: self.release_sampling,
+                limits: self.output_limits(),
+                tokenizer: std::sync::Arc::clone(&qwen4.tokenizer),
+                policy: qwen4.policy,
+            };
+        }
         super::request_profile::RequestProfile::FlashNext {
             sampling: self.release_sampling,
             style: self.template_style,
             limits: self.output_limits(),
         }
+    }
+
+    fn generate_prepared(
+        &mut self,
+        prepared: std::sync::Arc<super::http::PreparedResponse>,
+        sink: &mut dyn GenerationSink,
+    ) -> Result<GenerationOutcome, BackendFailure> {
+        if self.qwen4.is_some() {
+            // The exact ids the segment renderer produced; never the text.
+            let Some(ids) = prepared.tokens.clone() else {
+                return Err(ServeError::server_error("Qwen4 request has no prompt ids").into());
+            };
+            self.qwen4_ids = Some(ids);
+        }
+        let outcome = self.generate(prepared.request(), &prepared.prompt, sink);
+        self.qwen4_ids = None;
+        outcome
     }
 
     fn generate(
@@ -415,13 +484,23 @@ impl GenerationBackend for FlashNextBackend {
         ))
         .map_err(|error| ServeError::invalid_request(None, format!("sampling: {error}")))?;
         let tokenize_t0 = Instant::now();
-        let prompt_ids = decode_loop::encode_checked(
-            &self.tokenizer,
-            prompt,
-            false,
-            self.vocab_size,
-            crate::family_profile::profile(qwen_llm::model_family::ModelFamily::Qwen4Exp).display,
-        )?;
+        let prompt_ids = match self.qwen4_ids.take() {
+            Some(ids) => ids,
+            None if self.qwen4.is_some() => {
+                return Err(ServeError::server_error(
+                    "Qwen4 prompts are rendered to token ids, not text; the request arrived without them",
+                )
+                .into());
+            }
+            None => decode_loop::encode_checked(
+                &self.tokenizer,
+                prompt,
+                false,
+                self.vocab_size,
+                crate::family_profile::profile(qwen_llm::model_family::ModelFamily::Qwen4Exp)
+                    .display,
+            )?,
+        };
         let tokenize_ms = tokenize_t0.elapsed().as_secs_f64() * 1e3;
         let required = decode_loop::required_forwards(
             crate::family_profile::profile(qwen_llm::model_family::ModelFamily::Qwen4Exp).display,
@@ -677,7 +756,7 @@ impl GenerationBackend for FlashNextBackend {
                         .tokenizer
                         .try_decode_piece_bytes_exact(token)
                         .with_context(|| format!("decode {FAMILY} token {token}"))?;
-                    sink.piece(&bytes)
+                    sink.token(token, &bytes)
                         .and_then(|()| sink.tick())
                         .map_err(|error| {
                             transport_abort = Some(error);

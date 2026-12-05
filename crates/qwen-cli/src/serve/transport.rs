@@ -94,6 +94,8 @@ struct Piece {
     bytes: Vec<u8>,
     new_piece_bytes: Option<usize>,
     last: bool,
+    /// The token id, on the fragment that starts a token's piece.
+    token: Option<i32>,
 }
 
 impl OwnerSink {
@@ -126,10 +128,27 @@ impl GenerationSink for OwnerSink {
     }
 
     fn piece(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.send_piece(None, bytes)
+    }
+
+    fn token(&mut self, id: i32, bytes: &[u8]) -> io::Result<()> {
+        self.send_piece(Some(id), bytes)
+    }
+
+    fn tick(&mut self) -> io::Result<()> {
+        self.control.checkpoint()
+    }
+}
+
+impl OwnerSink {
+    fn send_piece(&mut self, token: Option<i32>, bytes: &[u8]) -> io::Result<()> {
         self.tick()?;
         let chunks = bytes.chunks(CHUNK_BYTES);
-        let count = chunks.len();
+        // A token whose piece is empty still travels: its id frames output.
+        let count = chunks.len().max(usize::from(token.is_some()));
+        let mut sent = false;
         for (index, chunk) in chunks.enumerate() {
+            sent = true;
             // Receiving a piece or cancelling unparks the owner; the timeout
             // also observes process shutdown signals.
             self.send_chunk(
@@ -137,6 +156,18 @@ impl GenerationSink for OwnerSink {
                     bytes: chunk.to_vec(),
                     new_piece_bytes: (index == 0).then_some(bytes.len()),
                     last: index + 1 == count,
+                    token: if index == 0 { token } else { None },
+                },
+                || std::thread::park_timeout(POLL),
+            )?;
+        }
+        if !sent && token.is_some() {
+            self.send_chunk(
+                Piece {
+                    bytes: Vec::new(),
+                    new_piece_bytes: Some(0),
+                    last: true,
+                    token,
                 },
                 || std::thread::park_timeout(POLL),
             )?;
@@ -157,10 +188,6 @@ impl GenerationSink for OwnerSink {
             }
         }
         Ok(())
-    }
-
-    fn tick(&mut self) -> io::Result<()> {
-        self.control.checkpoint()
     }
 }
 
@@ -198,6 +225,7 @@ impl super::batching::BatchSink for OwnerBatchSink {
                 bytes: chunk.to_vec(),
                 new_piece_bytes: (index == 0).then_some(bytes.len()),
                 last: index + 1 == count,
+                token: None,
             });
         }
     }
@@ -277,6 +305,12 @@ impl GenerationBackend for HttpProxy {
         ServeError,
     > {
         let render_span = super::lifecycle_timing::Span::current("render", 0, 0);
+        // A family that renders segments (Qwen4) produces exact ids itself.
+        if let Some(rendered) = self.profile.render_ids(request) {
+            let (prompt, ids) = rendered?;
+            drop(render_span);
+            return Ok((prompt, None, Some(ids)));
+        }
         let (prompt, boundaries) = self.render_prepared(request)?;
         drop(render_span);
         let tokens = match &self.prompt_tokens {
@@ -349,7 +383,7 @@ impl GenerationBackend for HttpProxy {
             match incoming.recv_timeout(POLL) {
                 Ok(piece) => {
                     self.control.owner.unpark();
-                    sink.piece_fragment(&piece.bytes, piece.new_piece_bytes)
+                    sink.token_fragment(piece.token, &piece.bytes, piece.new_piece_bytes)
                         .map_err(BackendFailure::Aborted)?;
                     if piece.last && !self.batched {
                         acknowledge.try_send(()).map_err(|_| {

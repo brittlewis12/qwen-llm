@@ -91,6 +91,20 @@ impl SamplingConfig {
         }
     }
 
+    /// Qwen4-35B-A3B's released `generation_config.json`: 1.0 / top-k 20 /
+    /// top-p 0.95 / min-p 0, applied at every reasoning effort. The model
+    /// card's non-thinking preset (temperature 0.7, top-p 0.8, presence
+    /// penalty 1.5) is not reproduced: the sampler has no penalties by design.
+    pub fn qwen4_release(seed: u64) -> Self {
+        Self {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed,
+        }
+    }
+
     /// The Qwen3.x release `generation_config.json` shape: top-k 20 and top-p
     /// 0.95 with the release's own temperature (1.0 for most releases, 0.6 for
     /// Qwen3.5-27B and Qwen3.5-122B-A10B). The model cards' penalty-dependent

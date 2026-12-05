@@ -284,6 +284,23 @@ pub struct Finish {
     pub parsed: Parsed,
 }
 
+/// The token-byte source, borrowed for a parse that lives in one scope or
+/// shared (`Arc`) for a parser a stream owns across calls.
+enum Tokens<'a, T: TokenBytes + ?Sized> {
+    Borrowed(&'a T),
+    Shared(std::sync::Arc<T>),
+}
+
+impl<T: TokenBytes + ?Sized> std::ops::Deref for Tokens<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(tokens) => tokens,
+            Self::Shared(tokens) => tokens,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     /// A `Body` parse before its first id.
@@ -295,7 +312,7 @@ enum State {
 }
 
 pub struct ResponseParser<'a, T: TokenBytes + ?Sized> {
-    tokens: &'a T,
+    tokens: Tokens<'a, T>,
     schemas: Schemas,
     limits: ParserLimits,
     state: State,
@@ -315,6 +332,15 @@ pub struct ResponseParser<'a, T: TokenBytes + ?Sized> {
 
 impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
     pub fn new(tokens: &'a T, start: ResponseStart, tools: &Tools, limits: ParserLimits) -> Self {
+        Self::with_tokens(Tokens::Borrowed(tokens), start, tools, limits)
+    }
+
+    fn with_tokens(
+        tokens: Tokens<'a, T>,
+        start: ResponseStart,
+        tools: &Tools,
+        limits: ParserLimits,
+    ) -> Self {
         let (state, reasoning) = match start {
             ResponseStart::Reasoning => (State::Reasoning, Some(String::new())),
             ResponseStart::Content => (State::Content, None),
@@ -337,6 +363,20 @@ impl<'a, T: TokenBytes + ?Sized> ResponseParser<'a, T> {
             after_call: String::new(),
             after_call_total: String::new(),
         }
+    }
+
+    /// A parser that owns a share of its token source, for a stream whose
+    /// parser outlives the call that created it.
+    pub fn shared(
+        tokens: std::sync::Arc<T>,
+        start: ResponseStart,
+        tools: &Tools,
+        limits: ParserLimits,
+    ) -> ResponseParser<'static, T>
+    where
+        T: 'static,
+    {
+        ResponseParser::with_tokens(Tokens::Shared(tokens), start, tools, limits)
     }
 
     /// True once a stop id was seen; later ids are ignored, as the official

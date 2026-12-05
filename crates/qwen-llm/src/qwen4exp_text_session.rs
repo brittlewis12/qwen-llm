@@ -71,6 +71,8 @@ pub(crate) use batch_loop::step_gpu_inputs as step_batch_gpu_inputs;
 pub(crate) use batch_loop::step_gpu_tokens as step_batch_gpu_tokens;
 pub use gpu_decode::Qwen4ExpGpuDecodeStats;
 pub(crate) use gpu_decode::generate as generate_gpu_tokens;
+#[cfg(test)]
+pub(crate) use gpu_decode::with_qwen4exp_gpu_replay_tokens;
 pub(crate) use gpu_inputs::GpuPleBankCache;
 mod row_logits;
 mod snapshot;
@@ -5277,7 +5279,7 @@ mod migrated_text_session_coverage {
     }
 
     #[test]
-    fn iq4_nl_embeddings_are_refused_by_packed_prefill_and_gpu_inputs() {
+    fn iq4_nl_packed_prefill_refuses_before_scalar_decode() {
         let Some(ctx) = context() else { return };
         let mut fixture = SyntheticFixture::new(&ctx);
         let tail = TextSessionTailFixture::new(&ctx);
@@ -5317,16 +5319,7 @@ mod migrated_text_session_coverage {
                 .to_string()
                 .contains("packed prefill does not support IQ4_NL token embeddings")
         );
-        let Err(error) =
-            gpu_inputs::GpuInputs::new(&ctx, fixture.table.table(), &weights, &workspace)
-        else {
-            panic!("GPU inputs admitted an IQ4_NL token embedding");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("GPU inputs do not support IQ4_NL token embeddings")
-        );
+        workspace.causal_executor = false;
         let (_, logits) = run_text_session(&ctx, &fixture, &tail, &geometry, &mut workspace, 1, 0);
         assert!(logits.iter().all(|value| value.is_finite()));
         assert_eq!(workspace.committed_length(), 1);

@@ -438,6 +438,14 @@ mod replay {
     const PLE_HEADS: usize = 16;
     const REPLAY_F32_RECORDS: usize = REPLAY_LAYERS.len() + 5;
 
+    mod gpu_input_qualification;
+
+    #[test]
+    #[ignore = "model witness: qwen4-35b-a3b-ud-q4_k_xl"]
+    fn qwen4exp_gpu_input_dtype_replay() -> Result<(), Box<dyn std::error::Error>> {
+        gpu_input_qualification::gpu_inputs()
+    }
+
     #[test]
     #[ignore = "model witness: qwen4-35b-a3b-ud-q4_k_xl"]
     fn qwen4exp_forced_id_replay() -> Result<(), Box<dyn std::error::Error>> {
@@ -449,12 +457,7 @@ mod replay {
         assert_eq!(config.hidden_size as usize, HIDDEN);
         assert_eq!(config.vocab_size as usize, vocab.len());
         assert_eq!(vocab.len(), 248_320);
-        let ids_path = std::env::var_os(QWEN4_REPLAY_IDS_ENV)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forced-ids-v1.txt")
-            });
-        let ids = parse_ids(&read_to_string(&ids_path)?, vocab.len())?;
+        let ids = read_replay_ids(vocab.len())?;
         let capture_steps = std::env::var_os(QWEN4_REPLAY_STEPS_ENV)
             .map(|steps| parse_capture_steps(&steps.to_string_lossy(), ids.len()))
             .transpose()?;
@@ -629,21 +632,6 @@ mod replay {
                 );
                 runner.configure_causal_executor(false);
                 assert_eq!(runner.next_position(), 1);
-                runner.configure_gpu_token_loop(true);
-                let mut sampler = crate::sampling::Sampler::new(Default::default())?;
-                let error = runner
-                    .generate_gpu_tokens(&mut sampler, 2, &[], |_| {
-                        panic!("GPU feedback ran with scalar-only weights")
-                    })
-                    .unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("GPU inputs do not support IQ4_NL token embeddings"),
-                    "{error}"
-                );
-                runner.configure_gpu_token_loop(false);
-                assert_eq!(runner.next_position(), 1);
             }
         }
         eprintln!("All {} rows matched with capture disabled", ids.len());
@@ -656,6 +644,15 @@ mod replay {
         token: u32,
     ) -> Result<Qwen4ExpCompletedLogits<'run>, Qwen4ExpRuntimeError> {
         with_qwen4exp_serial_replay_encoder(position, || runner.forward_token(token))
+    }
+
+    fn read_replay_ids(vocab: usize) -> io::Result<Vec<u32>> {
+        let ids_path = std::env::var_os(QWEN4_REPLAY_IDS_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forced-ids-v1.txt")
+            });
+        parse_ids(&read_to_string(ids_path)?, vocab)
     }
 
     fn parse_ids(text: &str, vocab: usize) -> io::Result<Vec<u32>> {

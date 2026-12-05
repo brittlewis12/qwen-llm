@@ -7,6 +7,31 @@ use crate::metal::{GpuTokenLoopDriver, GpuTokenSampler, PreparedTokenStep, run_p
 use crate::sampling::Sampler;
 use objc2_metal::MTLCommandQueue;
 
+#[cfg(test)]
+thread_local! {
+    static REPLAY_TOKENS: std::cell::RefCell<Option<MetalTensor>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Replace only the sampled output with a test token. Device feedback,
+/// staging, command ownership and model forwards still use the real loop.
+#[cfg(test)]
+pub(crate) fn with_qwen4exp_gpu_replay_tokens<R>(tape: MetalTensor, work: impl FnOnce() -> R) -> R {
+    struct ResetTape;
+    impl Drop for ResetTape {
+        fn drop(&mut self) {
+            REPLAY_TOKENS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    REPLAY_TOKENS.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(tape);
+    });
+    let _reset = ResetTape;
+    work()
+}
+
 struct Driver<'w, 'ctx, 'weights, 'tensors> {
     workspace: &'w mut Qwen4ExpTextSessionMetalWorkspace,
     ctx: &'ctx MetalContext,
@@ -15,6 +40,8 @@ struct Driver<'w, 'ctx, 'weights, 'tensors> {
     sampling: GpuTokenSampler,
     history: PleHistory,
     start: usize,
+    #[cfg(test)]
+    replay_tokens: Option<MetalTensor>,
 }
 impl Drop for Driver<'_, '_, '_, '_> {
     fn drop(&mut self) {
@@ -78,13 +105,31 @@ impl Driver<'_, '_, '_, '_> {
         if body.causal_mode {
             body.begin_causal_scope();
         }
-        self.sampling
-            .encode(self.ctx, &body, &self.workspace.logits, &token, uniform)?;
+        self.encode_output_token(&body, position, &token, uniform)?;
         if body.causal_mode {
             body.finish_causal_scope(self.ctx, false)?;
         }
         body.end();
         Ok(PreparedTokenStep::new(command, token, position)?)
+    }
+
+    fn encode_output_token(
+        &self,
+        body: &KernelEncoder,
+        position: Option<usize>,
+        token: &MetalTensor,
+        uniform: f32,
+    ) -> Result<(), Qwen4ExpTextSessionError> {
+        #[cfg(test)]
+        if let Some(tape) = &self.replay_tokens {
+            let ordinal = position.map_or(0, |position| position - self.start + 1);
+            crate::metal::encode_copy_offset_i32(self.ctx, body, tape, ordinal, token, 1)?;
+            return Ok(());
+        }
+        let _ = position;
+        self.sampling
+            .encode(self.ctx, body, &self.workspace.logits, token, uniform)?;
+        Ok(())
     }
     fn logits(&self) -> &[f32] {
         // Called only after completion and before the prepared next command is
@@ -213,6 +258,8 @@ pub(crate) fn generate(
         sampling,
         history,
         start,
+        #[cfg(test)]
+        replay_tokens: REPLAY_TOKENS.with(|slot| slot.borrow().clone()),
     };
     let setup_ms = started.elapsed().as_secs_f64() * 1e3;
     let mut stats =

@@ -6,6 +6,28 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-05 - Qwen4 Selected QSA Q16: Value And Logits Experiments Rejected
+
+- Qwen4-35B-A3B UD-Q4_K_XL, base `646fa8cfc`, separate pp4096/8192
+  ABBA processes under both locks. Chronological GQA8 value reuse
+  (`b9904e9c2`): full v3/v4 logits bitwise on both devices, but M4
+  means **855→814 / 790→721** tok/s; M5 **1865→1699 / 1681→1502**.
+  M4 selected chunk GPU 2698→3098ms, L7 mixer 95.6→136.9ms.
+  Code removed (`348efbb9f`).
+- Parallel split8/vector Q16 primitive/reference passes, but actual v3
+  dNLL +0.000660/KL 0.001745, v4 **+0.014440/KL 0.102127 fail**.
+  First 2051 exact rows; reduction-order sensitivity downstream. Candidate
+  removed, no timing claim.
+- Exact Q16 logits reuse (`cd2bc279a`) from the frontier: all v3/v4
+  rows bitwise both devices. M4 selected profile L7 125.4→111.4ms,
+  but whole PP8192 first/reverse repeat +7.7%/-3.7%; M5 loaded
+  +6.4%/+1.2%, last B slower than both A. No durable gain; withdraw
+  (`b375fd022`). Every sample retained, no M5 profile detail claim.
+- **No production route changes.** Preserve Flash-Next's depth gates,
+  Qwen4 incumbent selected values and decode/batch qualification. Next:
+  other prefill levers; a new exact-order value algorithm would require
+  separate evidence. [Every sample, load, quality and stage profile](bench/2026-12-05-qwen4-selected-qsa-q16/README.md).
+
 ## 2026-12-05 - Qwen4 Decode Geometry Gates: Top-K And Split PASS, HC Rejected
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, separate tg128 ABBA processes

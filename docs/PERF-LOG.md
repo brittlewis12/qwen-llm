@@ -6,6 +6,27 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-05 - Qwen4 M4 Singleton Decode Structure: QSA Prepare/Reuse and Direct GDN
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, six independent exact candidates,
+  separate-process ABBA at d0/8K/32K, both locks. Retain parallel pool,
+  Q16 logits reuse, fused QSA prepare, direct GDN output; combined
+  **70.16→72.20 / 65.16→69.40 / 63.17→67.23 tok/s**
+  (1.029x/1.065x/1.064x). Every B beats both A. v3/v4 all 4308/3941
+  full logits bitwise.
+- 8K **1464.5→1402.0 dispatches/token**, 15.111→14.306 ms isolated.
+  QSA prepare/pool 0.795→0.144ms, logits 0.635→0.175ms, copies
+  87→57 (0.214→0.147ms). QSA ~15 mixer launches; GDN ten plus no
+  external output copy. No speculative, HC, batched or M5 change.
+- GDN controls/prep exact, -120 launches but 1.0064/0.9998/1.0057x;
+  projection packets exact, -60 launches but 0.9985/0.9997/1.0006x.
+  Both removed; head-owned GDN step/norm screen inconclusive, removed.
+  Launch count alone did not earn admission.
+- Rollback: `QWEN_FN_QSA_POOL_PAR_M4=0`,
+  `QWEN_FN_QSA_LOGITS_REUSE_Q16_M4=0`, `QWEN_FN_QWEN4_QSA_PREP_M4=0`,
+  `QWEN_FN_QWEN4_GDN_DIRECT_OUTPUT=0`.
+  [All samples, census and exactness](bench/2026-12-05-qwen4-m4-decode-structure.md).
+
 ## 2026-12-05 - Qwen4 M5 Batched Decode Gates: QSA Attention, MoE Top-K And GDN Prep PASS
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M5 Ultra, separate `fn_native_batch_check`

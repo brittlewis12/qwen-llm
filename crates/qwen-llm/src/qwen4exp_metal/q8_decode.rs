@@ -321,6 +321,27 @@ mod tests {
         if !ctx.pipeline("kernel_mat_vec_q8_0_m5_exact_sg1_t64").is_ok() {
             return;
         }
+        let f32_tensor = |values: &[f32]| {
+            MetalTensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(values),
+                vec![values.len() as u64],
+                GgmlType::F32,
+            )
+            .unwrap()
+        };
+        let read_f32 = |t: &MetalTensor, len: usize| unsafe {
+            std::slice::from_raw_parts(
+                t.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(t.offset as usize)
+                    .cast::<f32>(),
+                len,
+            )
+            .to_vec()
+        };
         for &(k, n) in &[
             (512usize, 64usize),
             (512, 37),
@@ -334,7 +355,7 @@ mod tests {
             let w =
                 MetalTensor::from_bytes(&ctx, &w_bytes, vec![n as u64, k as u64], GgmlType::Q8_0)
                     .unwrap();
-            let x = MetalTensor::from_f32(&ctx, &x_vals, vec![k as u64]).unwrap();
+            let x = f32_tensor(&x_vals);
             let ref_y = MetalTensor::zeros_f32(&ctx, vec![n as u64]).unwrap();
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);
@@ -342,7 +363,7 @@ mod tests {
             enc.end();
             cmd.commit();
             cmd.waitUntilCompleted();
-            let expected = ref_y.to_vec_f32();
+            let expected = read_f32(&ref_y, n);
 
             for mode in 1u8..=6u8 {
                 let cand_y = MetalTensor::zeros_f32(&ctx, vec![n as u64]).unwrap();
@@ -355,7 +376,7 @@ mod tests {
                 enc.end();
                 cmd.commit();
                 cmd.waitUntilCompleted();
-                let actual = cand_y.to_vec_f32();
+                let actual = read_f32(&cand_y, n);
                 assert_eq!(actual.len(), expected.len());
                 for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
                     assert_eq!(
@@ -380,7 +401,7 @@ mod tests {
             let uw =
                 MetalTensor::from_bytes(&ctx, &u_bytes, vec![n as u64, k as u64], GgmlType::Q8_0)
                     .unwrap();
-            let x = MetalTensor::from_f32(&ctx, &x_vals, vec![k as u64]).unwrap();
+            let x = f32_tensor(&x_vals);
             let ref_y = MetalTensor::zeros_f32(&ctx, vec![n as u64]).unwrap();
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);
@@ -389,7 +410,7 @@ mod tests {
             enc.end();
             cmd.commit();
             cmd.waitUntilCompleted();
-            let expected = ref_y.to_vec_f32();
+            let expected = read_f32(&ref_y, n);
 
             for (kernel, rows_per_tg, threads) in [
                 (
@@ -431,7 +452,7 @@ mod tests {
                 enc.end();
                 cmd.commit();
                 cmd.waitUntilCompleted();
-                let actual = cand_y.to_vec_f32();
+                let actual = read_f32(&cand_y, n);
                 for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
                     assert_eq!(
                         a.to_bits(),

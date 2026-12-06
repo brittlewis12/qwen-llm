@@ -3,7 +3,7 @@ use super::*;
 
 crate::env_flag!(
     /// Qwen4 singleton parallel pool publication on pre-Apple10 SIMD devices, using the incumbent serial norm and half rounding. Set 0 for scalar publication; QWEN_FN_QSA_POOL_PAR=0 still has priority.
-    default_off pool_flag, "QWEN_FN_QSA_POOL_PAR_M4"
+    default_on pool_flag, "QWEN_FN_QSA_POOL_PAR_M4"
 );
 crate::env_flag!(
     /// Qwen4 singleton Q16/KV2/D256 QSA logits reuse on the M4 tier; same F32 query/F16 key dot and SIMD reduction. Set 0 for incumbent; QWEN_FN_DECODE_QSA_REUSE=0 still has priority.

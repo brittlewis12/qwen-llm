@@ -748,7 +748,7 @@ mod tests {
                 let out_ref = MetalTensor::from_bytes(
                     &ctx,
                     bytemuck::cast_slice(&vec![f32::NAN; top_k * n_out]),
-                    vec![top_k as u64, n_out as u64],
+                    vec![n_out as u64, top_k as u64],
                     GgmlType::F32,
                 )
                 .unwrap();
@@ -768,7 +768,7 @@ mod tests {
                     let out_cand = MetalTensor::from_bytes(
                         &ctx,
                         bytemuck::cast_slice(&vec![f32::NAN; top_k * n_out]),
-                        vec![top_k as u64, n_out as u64],
+                        vec![n_out as u64, top_k as u64],
                         GgmlType::F32,
                     )
                     .unwrap();
@@ -839,7 +839,7 @@ mod tests {
         let x = MetalTensor::from_bytes(
             &ctx,
             bytemuck::cast_slice(&x_v),
-            vec![top_k as u64, n_in as u64],
+            vec![n_in as u64, top_k as u64],
             GgmlType::F32,
         )
         .unwrap();
@@ -873,7 +873,7 @@ mod tests {
             let out_ref = MetalTensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&vec![f32::NAN; top_k * n_out]),
-                vec![top_k as u64, n_out as u64],
+                vec![n_out as u64, top_k as u64],
                 GgmlType::F32,
             )
             .unwrap();
@@ -892,7 +892,7 @@ mod tests {
                 let out_cand = MetalTensor::from_bytes(
                     &ctx,
                     bytemuck::cast_slice(&vec![f32::NAN; top_k * n_out]),
-                    vec![top_k as u64, n_out as u64],
+                    vec![n_out as u64, top_k as u64],
                     GgmlType::F32,
                 )
                 .unwrap();

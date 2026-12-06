@@ -39,6 +39,47 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   Batched decode untouched and unmeasured.
   [All samples, census, witnesses and rejected experiments](bench/2026-12-06-qwen4-exact-experts.md).
 
+## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode Baseline & 8K Census
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M5 Ultra (256 GB, Metal 4 TensorOps, SDK `27.2`),
+  clean release `qwen-bench` at `0a23c9924` (post L20/L24/L25/L27/L28),
+  defaults (`gpu_token_loop=true`, `causal_executor=true`,
+  `forward_token+logits_copy`), separate processes under build lock + Metal
+  lease, thermal/power warnings all `false`, shared-machine load 21.7–50.5.
+  Measurement and audit only; no kernel or default changed.
+- Three-rep separate-process `tg128` baseline:
+  - **d0:** **93.890 tok/s** (sd 4.867, **10.669 ms/tok**; samples `92.086`,
+    `99.402`, `90.183`; load 28.7→21.7, 21.7→21.8, 21.8→38.7).
+  - **d8192:** **90.654 tok/s** (sd 2.366, **11.036 ms/tok**; samples
+    `89.118`, `93.378`, `89.465`).
+  - **d32768:** **88.617 tok/s** (sd 3.382, **11.295 ms/tok**; samples
+    `92.340`, `87.779`, `85.733`).
+- Active payload (`3.1057 GB` raw weights / `3.3040 GB` resident weights + 8K
+  state) vs live LM-head streaming anchor (`mat_vec_q6_K_f32` `417.18 MB /
+  0.4164 ms = 1,001.9 GB/s`): **3.298 ms/tok** floor (**303.2 tok/s**;
+  `2.790 ms` / `358.5 tok/s` at calibrated `1,184.3 GB/s`). Current 8K wall
+  (**11.036 ms/tok**) achieves **299.4 GB/s** (**29.9%** of live anchor,
+  **7.738 ms/tok** gap).
+- 8K per-dispatch census (`QWEN_FN_DECODE_DISPATCHES=1`, 8 timed tokens, 0
+  overflow): **1,174.50 dispatches/tok**, **12.189 ms** isolated GPU sum
+  (causal executor hides ~1.15+ ms net of host encode/logits copy; d0
+  `1,150.75` disp / `11.482 ms`). Top isolated buckets: Q8_0 shared-grid
+  projections **2.237 ms** (120 calls, 498 GB/s; all 170 Q8_0 calls **3.302 ms**,
+  `attn_gate` 319 GB/s), GDN controls+recurrence+gate **2.151 ms** (240 calls,
+  incl. unfused controls+prep **0.909 ms** / 150 calls), HC **2.006 ms** (326
+  calls), QSA **1.956 ms** (142.5 calls, incl. unfused prep+pool **0.611 ms**
+  and 1-head logits **0.210 ms**), routed experts **1.862 ms** (122 calls,
+  359 GB/s) + router/top-k **0.641 ms** (80 calls; combined **2.504 ms** =
+  22.7% of wall, L30 domain).
+- Ranked in-scope M5 decode routes missed by Qwen4: (1) `QWEN_FN_Q8_0_EXACT_TILES`
+  (M4-only gate excludes Apple10), (2) `QWEN_FN_GDN_CONTROLS_FUSED`/`PREP_FUSED`
+  (locked to `2560/48/128` + hard-coded `width=10240`), (3) `QWEN_FN_QWEN4_QSA_PREP_M4`
+  (M4-only gate), (4) `QWEN_FN_DECODE_QSA_REUSE` (24-head / M4-only gate).
+  `QWEN_FN_QSA_POOL_PAR`, `QWEN_FN_QSA_DECODE_SELECT`/`WIDE`, split decode,
+  guarded top-k, and Q8 HC fusions are already active on M5; `QWEN_FN_QWEN4_GDN_DIRECT_OUTPUT`
+  only has 2 bootstrap copies left (`0.007 ms`) after L28's causal fold.
+  [Baseline samples, byte floor, all 40 kernels and gap audit](bench/2026-12-06-qwen4-m5-baseline/README.md).
+
 ## 2026-12-05 - Qwen4 M4 Prefill: Router Ragged-M Tail Qualified
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, `fa112d927`, separate-process ABBA

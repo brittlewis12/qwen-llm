@@ -57,6 +57,7 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   + F32 router (`~4.2 ms`), routed experts (`~4.0 ms`). No shared/singleton kernels
   touched; Flash-Next routes unchanged.
   [Every sample, load, census and rollback](bench/2026-12-05-qwen4-batched-decode.md).
+
 ## 2026-12-05 - Qwen4 M4 Singleton Q8: Exact Row Tiles Qualified
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, on landed decode/prefill gates.
@@ -74,6 +75,7 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 - Default on with `QWEN_FN_Q8_0_EXACT_TILES=0`; global LCPP rollback
   retains priority. No M5, batched, or routed-expert change.
   [All samples, kernel census, screen and correctness](bench/2026-12-05-qwen4-m4-q8-projections.md).
+
 ## 2026-12-05 - Qwen4 M4 GDN/HC Prefill: F32 Controls & Ragged HC MMA Qualified, Dot4 Rejected
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, base `02ebe78a5`, single release binary
@@ -101,7 +103,6 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   2045 L5 HC combine **1.156/1.166→0.743/0.764 ms**. Default on; rollbacks
   `QWEN_FN_M4_GDN_CONTROLS_MMA=0`, `QWEN_FN_M4_HC_INJECT_TAIL=0`.
   [Per-kernel census, all 5 ABBA windows, stage profiles and quality](bench/2026-12-05-qwen4-gdn-hc-prefill.md).
-## 2026-12-05 - Qwen4 Routed Experts On The A3B Kernels: Q6_K Down Default, Two Decode Stages Opt-In, Prefill Neutral
 
 ## 2026-12-05 - Qwen4 Routed Experts On The A3B Kernels: Q6_K Down Default, Q4_K Gate/Up And Q5_K Down Rejected, Prefill Neutral
 
@@ -154,6 +155,7 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   Qwen4 incumbent selected values and decode/batch qualification. Next:
   other prefill levers; a new exact-order value algorithm would require
   separate evidence. [Every sample, load, quality and stage profile](bench/2026-12-05-qwen4-selected-qsa-q16/README.md).
+
 ## 2026-12-05 - Qwen4 M4 Packed Prefill: Four Geometry Gates Qualified
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, independent ABBA and combined

@@ -814,6 +814,18 @@ fn qwen4_prefill_index_mma_quality() {
     });
 }
 
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_prefill_hc_dot_quality() {
+    qwen4_prefill_gate_quality("hc_dot", |candidate, work| {
+        if candidate {
+            work()
+        } else {
+            crate::qwen4exp_prefill_tensor::hc_dot::without_m4_hc_dot(work)
+        }
+    });
+}
+
 fn qwen4_prefill_gate_quality(
     lever: &str,
     scope: impl Fn(bool, &mut dyn FnMut() -> PacketResult<()>) -> PacketResult<()>,

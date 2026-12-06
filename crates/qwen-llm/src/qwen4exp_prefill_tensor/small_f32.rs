@@ -33,12 +33,17 @@ pub(crate) fn try_encode(
         && super::shapes::selected(m);
     if enabled()
         && small_tiles_enabled()
-        && legacy_rows
+        && !ctx.tensor_ops_status().is_available()
         && n == 4
         && k != 10240
-        && !ctx.tensor_ops_status().is_available()
     {
-        return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
+        if super::hc_dot::try_encode(ctx, enc, w, x, y, k, n, m)? {
+            return Ok(true);
+        }
+        if legacy_rows {
+            return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
+        }
+        return Ok(false);
     }
     if !enabled()
         || w.dtype != GgmlType::F32
@@ -204,10 +209,19 @@ mod tests {
         .flat_map(|m| [(m, 10240, 4), (m, 2560, 48), (m, 8192, 4)])
         {
             let legacy_rows = (512..=2048).contains(&m) && m.is_multiple_of(128);
-            if k == 8192 && (!legacy_rows || ctx.tensor_ops_status().is_available()) {
+            let m4_hc_dot = !ctx.tensor_ops_status().is_available()
+                && !ctx
+                    .device
+                    .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+                && small_tiles_enabled()
+                && crate::env_flag::read_default_on("QWEN_FN_PREFILL_HC_DOT")
+                && super::super::hc_dot::m4_is_enabled();
+            if k == 8192 && (ctx.tensor_ops_status().is_available() || (!legacy_rows && !m4_hc_dot))
+            {
                 continue;
             }
             if !legacy_rows
+                && !(k == 8192 && m4_hc_dot)
                 && (!ctx.tensor_ops_status().is_available()
                     || !small_tiles_enabled()
                     || (n == 4 && !crate::env_flag::read_default_on("QWEN_FN_PREFILL_HC_DOT")))
@@ -215,6 +229,7 @@ mod tests {
                 continue;
             }
             if (!ctx.tensor_ops_status().is_available()
+                && !(k == 8192 && m4_hc_dot)
                 && (!small_tiles_enabled()
                     || !crate::env_flag::read_default_on("QWEN_FN_PREFILL_F32_MMA")))
                 || (m == 2048 && !small_tiles_enabled())

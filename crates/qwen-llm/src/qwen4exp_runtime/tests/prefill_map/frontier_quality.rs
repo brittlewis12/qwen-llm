@@ -893,14 +893,106 @@ fn qwen4_small_rows_f32_mma_append_exactness() {
                         .zip(&digests[1])
                         .filter(|(a, b)| a != b)
                         .count();
+                    let overall = digests[1].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, d| {
+                        (h ^ d).wrapping_mul(0x0000_0100_0000_01b3)
+                    });
                     emit(
                         out,
-                        json!({"event":"exactness_summary","rows":digests[0].len(),"differing_rows":differing,"widths_min":widths.iter().min(),"widths_max":widths.iter().max()}),
+                        json!({"event":"exactness_summary","rows":digests[0].len(),"differing_rows":differing,"widths_min":widths.iter().min(),"widths_max":widths.iter().max(),"overall_digest":format!("{overall:016x}")}),
                     );
                     require(
                         digests[0].len() == digests[1].len() && differing == 0,
                         "small-rows MMA changed full-vocabulary logits",
                     )
+                })
+            })
+        },
+    );
+}
+
+// Is the 4-5 token generation header bitwise the same rows whether it is its
+// own command after the body (serve's transcript-boundary split) or the tail of
+// the body's last command? Every row's full-vocabulary logits are compared.
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_header_split_versus_merged_exactness() {
+    let ids =
+        std::fs::read_to_string(std::env::var_os("QWEN_QWEN4_REPLAY_IDS").expect("Qwen4 corpus"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert!(ids.len() > 3100 && ids.iter().all(|&id| (id as usize) < VOCAB));
+    run_packet(
+        "qwen4.header_split_versus_merged",
+        include_bytes!("frontier_quality.rs"),
+        json!({"ids_sha256":sha256_u32_le(b"", &ids),"arms":["split","merged"]}),
+        |out| {
+            with_native_artifact_for_quality(out, |ctx, gguf, out| {
+                require(
+                    gguf.get_str("tokenizer.ggml.pre") == Some("qwen4"),
+                    "expected Qwen4",
+                )?;
+                with_native_runner(ctx, gguf, 3200, 96 << 20, out, |r, out| {
+                    let hash_row = |row: &[f32]| -> u64 {
+                        row.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                            (h ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
+                        })
+                    };
+                    for body in [300usize, 700, 1500, 2100, 3000] {
+                        for header in [4usize, 5] {
+                            let mut digests: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+                            for merged in [false, true] {
+                                let arm = usize::from(merged);
+                                r.reset()?;
+                                zero_persistent_state(r);
+                                r.configure_causal_executor(true);
+                                r.configure_gpu_token_loop(true);
+                                let end = body + header;
+                                let mut ranges = if merged {
+                                    r.prefill_command_ranges(0..end)?
+                                } else {
+                                    let mut ranges = r.prefill_command_ranges(0..body)?;
+                                    ranges.push(body..end);
+                                    ranges
+                                };
+                                let widest = ranges.iter().map(|range| range.len()).max().unwrap();
+                                let mut bank = r.allocate_row_logits_bank(widest)?;
+                                for range in ranges.drain(..) {
+                                    if range.len() == 1 {
+                                        let row = r.forward_token(ids[range.start])?;
+                                        digests[arm].push(hash_row(row.as_slice()));
+                                        continue;
+                                    }
+                                    let sink = bank.sink(range.clone())?;
+                                    execute_qwen4exp_text_packed_with_row_outputs_sync(
+                                        r.ctx,
+                                        &ids[range.clone()],
+                                        r.ple_table,
+                                        &r.weights,
+                                        &mut r.workspace,
+                                        None,
+                                        Some(&sink),
+                                    )?;
+                                    let rows = sink.complete();
+                                    for i in 0..range.len() {
+                                        digests[arm].push(hash_row(rows.row(i).unwrap()));
+                                    }
+                                }
+                            }
+                            let differing = digests[0]
+                                .iter()
+                                .zip(&digests[1])
+                                .filter(|(a, b)| a != b)
+                                .count();
+                            emit(
+                                out,
+                                json!({"event":"header_case","body":body,"header":header,"rows":digests[0].len(),"rows_merged":digests[1].len(),"differing_rows":differing}),
+                            );
+                        }
+                    }
+                    Ok(())
                 })
             })
         },

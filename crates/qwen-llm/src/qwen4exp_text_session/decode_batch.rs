@@ -230,24 +230,59 @@ fn encode_post_zero_one(
             )?;
         }
     }
-    for (i, s) in members.iter_mut().enumerate() {
-        let read = crate::qwen4exp_metal::encode_final_gated_residual_mix_with_policy(
+    if b >= 2 {
+        let eps = weights.geometry.eps();
+        let final_members = members
+            .iter_mut()
+            .map(|s| {
+                let Qwen4ExpTextSessionMetalWorkspace {
+                    hyper_residual,
+                    final_read,
+                    ..
+                } = &mut **s;
+                crate::qwen4exp_metal::decode_batch::FinalMember {
+                    input: hyper_residual,
+                    scratch: final_read,
+                }
+            })
+            .collect();
+        let reads = crate::qwen4exp_metal::decode_batch::encode_final(
             ctx,
             enc,
-            &s.hyper_residual,
-            s.geometry.eps(),
+            eps,
             weights.final_read,
-            &mut s.final_read,
-            true,
+            final_members,
         )?;
-        encode_copy_offset_f32(
-            ctx,
-            enc,
-            read.mixed(),
-            0,
-            &inputs.view_subrange((i * h) as u64, vec![h as u64]),
-            h,
-        )?;
+        for (i, read) in reads.iter().enumerate() {
+            encode_copy_offset_f32(
+                ctx,
+                enc,
+                read.mixed(),
+                0,
+                &inputs.view_subrange((i * h) as u64, vec![h as u64]),
+                h,
+            )?;
+        }
+    } else {
+        for (i, s) in members.iter_mut().enumerate() {
+            let read = crate::qwen4exp_metal::encode_final_gated_residual_mix_with_policy(
+                ctx,
+                enc,
+                &s.hyper_residual,
+                s.geometry.eps(),
+                weights.final_read,
+                &mut s.final_read,
+                true,
+            )?;
+            encode_copy_offset_f32(
+                ctx,
+                enc,
+                read.mixed(),
+                0,
+                &inputs.view_subrange((i * h) as u64, vec![h as u64]),
+                h,
+            )?;
+        }
     }
     if b == 3 && !crate::qwen4exp_metal::decode_projection::mma_enabled() {
         encode_copy_offset_f32(

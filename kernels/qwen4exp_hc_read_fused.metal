@@ -218,3 +218,156 @@ kernel void kernel_qwen4exp_hc_down_silu_inject_q8_k8192(
     fn_hc_down_silu_inject_q8<8192u, 256u, 1>(
         weights, normalized, low, inject, injection, partial, group, tid, sg, lane);
 }
+
+// Weight-shared batched Q8_0 HC down + SiLU across 2..=4 independent members.
+// Each threadgroup reads each Q8_0 weight block once and accumulates each
+// member using the exact singleton LCPP dot, split-K stripe and SIMD sums.
+template <uint HYPER, uint RANK>
+inline void fn_hc_down_silu_q8_shared(
+        uint batch,
+        device const uchar * weights,
+        device const float * n0, device const float * n1,
+        device const float * n2, device const float * n3,
+        device float * l0, device float * l1,
+        device float * l2, device float * l3,
+        threadgroup float * partial,
+        uint row, ushort sg, ushort lane) {
+    if (row >= RANK) return;
+    constexpr ushort NQ = 8;
+    constexpr ushort NSG = 4;
+    constexpr uint NB = HYPER / 32u;
+    constexpr ulong ROW_STRIDE = ulong(NB) * 34ul;
+
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    const uint ib0 = uint(sg) * NQ + ix;
+    device const uchar * row_ptr = weights + ulong(row) * ROW_STRIDE;
+    device const float * norms[4] = {n0, n1, n2, n3};
+    device float * lows[4] = {l0, l1, l2, l3};
+
+    float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ulong x_off = ulong(ib0) * 32ul + ulong(il) * NQ;
+    for (uint ib = ib0; ib < NB; ib += NSG * NQ) {
+        device const uchar * blk = row_ptr + ulong(ib) * 34ul;
+        const float scale = (float)((device const half *)blk)[0];
+        device const int8_t * qs = (device const int8_t *)(blk + 2) + il * NQ;
+        float qf[NQ];
+        for (ushort i = 0; i < NQ; ++i) qf[i] = (float)qs[i];
+        for (uint m = 0; m < batch; ++m) {
+            device const float * xb = norms[m] + x_off;
+            float sumq = 0.0f;
+            for (ushort i = 0; i < NQ; ++i) sumq += qf[i] * xb[i];
+            sumf[m] += sumq * scale;
+        }
+        x_off += ulong(NSG * NQ * 32u);
+    }
+
+    for (uint m = 0; m < batch; ++m) {
+        const float s = simd_sum(sumf[m]);
+        if (lane == 0) partial[m * 4 + sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        for (uint m = 0; m < batch; ++m) {
+            const float total = simd_sum(lane < 4 ? partial[m * 4 + lane] : 0.0f);
+            if (lane == 0) {
+                volatile float raw = total;
+                const float value = raw * 0.25f;
+                lows[m][row] = value / (1.0f + exp(-value));
+            }
+        }
+    }
+}
+
+template <uint HYPER>
+inline void fn_hc_inject_dot_1024_shared(
+        uint batch,
+        device const float * inject,
+        device const float * n0, device const float * n1,
+        device const float * n2, device const float * n3,
+        device float * i0, device float * i1,
+        device float * i2, device float * i3,
+        threadgroup float * partial,
+        uint branch, ushort tid, ushort sg, ushort lane) {
+    device const float * w = inject + ulong(branch) * HYPER;
+    device const float * norms[4] = {n0, n1, n2, n3};
+    device float * injs[4] = {i0, i1, i2, i3};
+    float sums[4][8];
+    for (uint m = 0; m < 4; ++m) {
+#pragma clang loop unroll(full)
+        for (uint v = 0; v < 8; ++v) sums[m][v] = 0.0f;
+    }
+#pragma clang loop unroll(disable)
+    for (uint i = 0; i < HYPER / 1024u; ++i) {
+#pragma clang loop unroll(full)
+        for (uint v = 0; v < 8; ++v) {
+            const uint k = uint(tid) + v * 128 + i * 1024;
+            const float wk = w[k];
+            for (uint m = 0; m < batch; ++m) {
+                sums[m][v] += wk * norms[m][k];
+            }
+        }
+    }
+    for (uint m = 0; m < batch; ++m) {
+#pragma clang loop unroll(full)
+        for (uint v = 0; v < 8; ++v) {
+            const float sum = simd_sum(sums[m][v]);
+            if (lane == 0) partial[v * 4 + sg] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float sum = simd_sum(partial[lane]);
+            if (lane == 0) injs[m][branch] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void kernel_qwen4exp_hc_down_silu_q8_k8192_batch(
+        constant uint & batch [[buffer(0)]],
+        device const uchar * weights [[buffer(1)]],
+        device const float * n0 [[buffer(2)]],
+        device const float * n1 [[buffer(3)]],
+        device const float * n2 [[buffer(4)]],
+        device const float * n3 [[buffer(5)]],
+        device float * l0 [[buffer(6)]],
+        device float * l1 [[buffer(7)]],
+        device float * l2 [[buffer(8)]],
+        device float * l3 [[buffer(9)]],
+        uint row [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[16];
+    fn_hc_down_silu_q8_shared<8192u, 256u>(
+        batch, weights, n0, n1, n2, n3, l0, l1, l2, l3, partial, row, sg, lane);
+}
+
+kernel void kernel_qwen4exp_hc_down_silu_inject_q8_k8192_batch(
+        constant uint & batch [[buffer(0)]],
+        device const uchar * weights [[buffer(1)]],
+        device const float * n0 [[buffer(2)]],
+        device const float * n1 [[buffer(3)]],
+        device const float * n2 [[buffer(4)]],
+        device const float * n3 [[buffer(5)]],
+        device float * l0 [[buffer(6)]],
+        device float * l1 [[buffer(7)]],
+        device float * l2 [[buffer(8)]],
+        device float * l3 [[buffer(9)]],
+        device const float * inject [[buffer(10)]],
+        device float * i0 [[buffer(11)]],
+        device float * i1 [[buffer(12)]],
+        device float * i2 [[buffer(13)]],
+        device float * i3 [[buffer(14)]],
+        uint group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32];
+    if (group < 256u) {
+        fn_hc_down_silu_q8_shared<8192u, 256u>(
+            batch, weights, n0, n1, n2, n3, l0, l1, l2, l3, partial, group, sg, lane);
+        return;
+    }
+    fn_hc_inject_dot_1024_shared<8192u>(
+        batch, inject, n0, n1, n2, n3, i0, i1, i2, i3, partial, group - 256u, tid, sg, lane);
+}

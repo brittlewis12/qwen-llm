@@ -168,3 +168,97 @@ kernel void kernel_qwen4exp_hc_up_mix_q8_exact_k256(
     fn_hc_up_mix_q8_exact_k256<2048u>(
         weight, low, normalized, raw_gate, mixed, group, sg, lane);
 }
+
+// Weight-shared batched exact-order Q8_0 HC up-mix across 2..=4 independent
+// members. Reads each Q8_0 block once per hidden index and preserves each
+// member's exact singleton LCPP reductions and gated-mean epilogue.
+template <uint HIDDEN>
+inline void fn_hc_up_mix_q8_exact_k256_shared(
+        uint batch,
+        device const uchar * weight,
+        device const float * low0, device const float * low1,
+        device const float * low2, device const float * low3,
+        device const float * norm0, device const float * norm1,
+        device const float * norm2, device const float * norm3,
+        device float * raw0, device float * raw1,
+        device float * raw2, device float * raw3,
+        device float * mix0, device float * mix1,
+        device float * mix2, device float * mix3,
+        uint group, ushort sg, ushort lane) {
+    const uint hidden = group * 4u + uint(sg);
+    if (hidden >= HIDDEN) return;
+    constexpr ushort NQ = 8;
+    constexpr uint NB = 8;
+    constexpr ulong ROW_STRIDE = ulong(NB) * 34ul;
+    constexpr ulong BRANCH_STRIDE = ulong(HIDDEN) * ROW_STRIDE;
+
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    const ulong low_off = ulong(ix) * 32ul + ulong(il) * NQ;
+    device const float * lows[4] = {low0, low1, low2, low3};
+    device const float * norms[4] = {norm0, norm1, norm2, norm3};
+    device float * raws[4] = {raw0, raw1, raw2, raw3};
+    device float * mixes[4] = {mix0, mix1, mix2, mix3};
+
+    device const uchar * base = weight + ulong(hidden) * ROW_STRIDE + ulong(ix) * 34ul;
+    float totals[4][4];
+    for (ushort b = 0; b < 4; ++b) {
+        device const uchar * blk = base + ulong(b) * BRANCH_STRIDE;
+        const float scale = (float)((device const half *)blk)[0];
+        device const int8_t * qs = (device const int8_t *)(blk + 2) + il * NQ;
+        float qf[NQ];
+        for (ushort i = 0; i < NQ; ++i) qf[i] = (float)qs[i];
+        for (uint m = 0; m < batch; ++m) {
+            device const float * xb = lows[m] + low_off;
+            float sumq = 0.0f;
+            for (ushort i = 0; i < NQ; ++i) sumq += qf[i] * xb[i];
+            const float sumf = simd_sum(sumq * scale);
+            totals[m][b] = simd_sum(lane == 0 ? sumf : 0.0f);
+        }
+    }
+    if (lane == 0) {
+        for (uint m = 0; m < batch; ++m) {
+            float sum = 0.0f;
+#pragma clang loop unroll(disable)
+            for (uint b = 0; b < 4; ++b) {
+                const ulong index = ulong(b) * HIDDEN + hidden;
+                volatile float raw = totals[m][b];
+                raws[m][index] = raw;
+                const float gate = 1.0f / (1.0f + exp(-raw));
+                sum += gate * norms[m][index];
+            }
+            mixes[m][hidden] = sum / 4.0f;
+        }
+    }
+}
+
+kernel void kernel_qwen4exp_hc_up_mix_q8_exact_k256_batch(
+        constant uint & batch [[buffer(0)]],
+        device const uchar * weight [[buffer(1)]],
+        device const float * low0 [[buffer(2)]],
+        device const float * low1 [[buffer(3)]],
+        device const float * low2 [[buffer(4)]],
+        device const float * low3 [[buffer(5)]],
+        device const float * norm0 [[buffer(6)]],
+        device const float * norm1 [[buffer(7)]],
+        device const float * norm2 [[buffer(8)]],
+        device const float * norm3 [[buffer(9)]],
+        device float * raw0 [[buffer(10)]],
+        device float * raw1 [[buffer(11)]],
+        device float * raw2 [[buffer(12)]],
+        device float * raw3 [[buffer(13)]],
+        device float * mix0 [[buffer(14)]],
+        device float * mix1 [[buffer(15)]],
+        device float * mix2 [[buffer(16)]],
+        device float * mix3 [[buffer(17)]],
+        uint group [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    fn_hc_up_mix_q8_exact_k256_shared<2048u>(
+        batch, weight,
+        low0, low1, low2, low3,
+        norm0, norm1, norm2, norm3,
+        raw0, raw1, raw2, raw3,
+        mix0, mix1, mix2, mix3,
+        group, sg, lane);
+}

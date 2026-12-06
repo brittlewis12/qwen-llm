@@ -570,3 +570,239 @@ fn qwen4_q8_hc_read_and_up_mix_match_incumbent_bits_with_offsets() {
         guard_at(&up, 66);
     }
 }
+
+#[test]
+fn qwen4_q8_native_hc_batch_matches_singleton_bits_and_guards() {
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    if !crate::metal::mat_vec_q8_0_lcpp_enabled() || !hc_combine_wide() {
+        return;
+    }
+    let mut seed = 0x3c6ef372fe94f82bu64;
+    let mut q8_seed = 0xa54ff53a5f1d36f1u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % 20001) as f32 / 10000. - 1.
+    };
+    let f = |v: &[f32], shape| guarded(&ctx, bytemuck::cast_slice(v), shape, GgmlType::F32);
+    let down_bytes = q8_blocks(&mut q8_seed, 8192 * 256 / 32, 0.01);
+    let up_bytes = q8_blocks(&mut q8_seed, 256 * 8192 / 32, 0.02);
+    let down = guarded_q8(&ctx, &down_bytes, vec![8192, 256], 66);
+    let up = guarded_q8(&ctx, &up_bytes, vec![256, 8192], 66);
+    let norm = f(
+        &(0..8192).map(|_| 1.0 + next() * 0.2).collect::<Vec<_>>(),
+        vec![8192],
+    );
+    let inject = f(
+        &(0..8192 * 4).map(|_| next() * 0.05).collect::<Vec<_>>(),
+        vec![8192, 4],
+    );
+    let outputs: Vec<_> = (0..4)
+        .map(|_| f(&(0..2048).map(|_| next()).collect::<Vec<_>>(), vec![2048]))
+        .collect();
+    let values: Vec<Vec<f32>> = (0..4)
+        .map(|s| {
+            (0..8192)
+                .map(|i| match s {
+                    2 => {
+                        if i % 4 == 0 {
+                            -0.0
+                        } else {
+                            next() * 0.25
+                        }
+                    }
+                    3 => {
+                        if i % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                    _ => next() * 3.0,
+                })
+                .collect()
+        })
+        .collect();
+    let weights = GatedResidualMetalReadWeights {
+        norm: &norm,
+        down: &down,
+        up: &up,
+    };
+    let make = |n: usize| {
+        let xs: Vec<_> = values[..n].iter().map(|x| f(x, vec![8192])).collect();
+        let scratches: Vec<_> = (0..n)
+            .map(|_| {
+                let mut s = GatedResidualMetalScratch::new(&ctx, 4, 2048, 256).unwrap();
+                s.bind_hc_up_mix(true);
+                s.normalized = f(&vec![f32::NAN; 8192], vec![8192]);
+                s.low = f(&vec![f32::NAN; 256], vec![256]);
+                s.raw_gate = f(&vec![f32::NAN; 8192], vec![8192]);
+                s.mixed = f(&vec![f32::NAN; 2048], vec![2048]);
+                s.injection = f(&vec![f32::from_bits(0x7fc12345); 4], vec![4]);
+                s
+            })
+            .collect();
+        (xs, scratches)
+    };
+    let (baseline, mut original) = make(4);
+    let (baseline_final_in, mut original_final) = make(4);
+    with_qwen4_override(true, || {
+        hc_up::with_qwen4_override(true, || {
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            for i in 0..4 {
+                encode_gated_residual_mix(
+                    &ctx,
+                    &enc,
+                    &baseline[i],
+                    &outputs[i],
+                    1e-6,
+                    weights,
+                    &inject,
+                    &mut original[i],
+                )
+                .unwrap()
+                .encode_combine()
+                .unwrap();
+                encode_final_gated_residual_mix(
+                    &ctx,
+                    &enc,
+                    &baseline_final_in[i],
+                    1e-6,
+                    weights,
+                    &mut original_final[i],
+                )
+                .unwrap();
+            }
+            enc.end();
+            cmd.commit();
+            for s in &mut original {
+                s.release_after().unwrap();
+            }
+            for s in &mut original_final {
+                s.release_after().unwrap();
+            }
+        })
+    });
+    for width in [2, 3, 4] {
+        let (actual, mut scratch) = make(width);
+        let (actual_final_in, mut scratch_final) = make(width);
+        let (((census, final_census), _), _) = with_qwen4_override(true, || {
+            hc_up::with_qwen4_override(true, || {
+                crate::qwen4exp_metal::decode_batch::with_qwen4_batch_override(true, || {
+                    let cmd = ctx.queue.commandBuffer().unwrap();
+                    let enc = KernelEncoder::begin(&cmd);
+                    let members = actual
+                        .iter()
+                        .zip(&outputs[..width])
+                        .zip(&mut scratch)
+                        .map(|((input, output), scratch)| {
+                            crate::qwen4exp_metal::decode_batch::Member {
+                                input,
+                                output,
+                                scratch,
+                            }
+                        })
+                        .collect();
+                    crate::metal::dispatch_census_begin();
+                    let reads = crate::qwen4exp_metal::decode_batch::encode(
+                        &ctx, &enc, 1e-6, weights, &inject, members,
+                    )
+                    .unwrap();
+                    crate::qwen4exp_metal::decode_batch::combine(reads).unwrap();
+                    let census = crate::metal::dispatch_census_take();
+
+                    let final_members =
+                        actual_final_in
+                            .iter()
+                            .zip(&mut scratch_final)
+                            .map(|(input, scratch)| {
+                                crate::qwen4exp_metal::decode_batch::FinalMember { input, scratch }
+                            })
+                            .collect();
+                    crate::metal::dispatch_census_begin();
+                    let _ = crate::qwen4exp_metal::decode_batch::encode_final(
+                        &ctx,
+                        &enc,
+                        1e-6,
+                        weights,
+                        final_members,
+                    )
+                    .unwrap();
+                    let final_census = crate::metal::dispatch_census_take();
+
+                    enc.end();
+                    cmd.commit();
+                    for s in &mut scratch {
+                        s.release_after().unwrap();
+                    }
+                    for s in &mut scratch_final {
+                        s.release_after().unwrap();
+                    }
+                    (census, final_census)
+                })
+            })
+        });
+        // norm_batch + down_silu_inject_batch + up_mix_batch + fn_batch_hc_inject = 4 dispatches
+        assert_eq!(census.len(), 4);
+        assert_eq!(census[0].grid_height, width as u64);
+        assert_eq!(census[1].grid_width, 260);
+        assert_eq!(census[2].grid_width, 512);
+        assert_eq!(census[3].grid_width, 8);
+        assert_eq!(census[3].grid_depth, width as u64);
+        // final: norm_batch + down_silu_batch + up_mix_batch = 3 dispatches
+        assert_eq!(final_census.len(), 3);
+        assert_eq!(final_census[1].grid_width, 256);
+        assert_eq!(final_census[2].grid_width, 512);
+        for i in 0..width {
+            assert_eq!(bits(&actual[i]), bits(&baseline[i]));
+            guard(&actual[i]);
+            for (a, b) in [
+                &scratch[i].normalized,
+                &scratch[i].low,
+                &scratch[i].raw_gate,
+                &scratch[i].mixed,
+                &scratch[i].injection,
+            ]
+            .into_iter()
+            .zip([
+                &original[i].normalized,
+                &original[i].low,
+                &original[i].raw_gate,
+                &original[i].mixed,
+                &original[i].injection,
+            ]) {
+                assert_eq!(bits(a), bits(b));
+                guard(a);
+            }
+            for (a, b) in [
+                &scratch_final[i].normalized,
+                &scratch_final[i].low,
+                &scratch_final[i].raw_gate,
+                &scratch_final[i].mixed,
+            ]
+            .into_iter()
+            .zip([
+                &original_final[i].normalized,
+                &original_final[i].low,
+                &original_final[i].raw_gate,
+                &original_final[i].mixed,
+            ]) {
+                assert_eq!(bits(a), bits(b));
+                guard(a);
+            }
+            assert_eq!(bits(&scratch_final[i].injection), vec![0x7fc12345; 4]);
+        }
+    }
+    guard_at(&down, 66);
+    guard_at(&up, 66);
+    for t in [&norm, &inject] {
+        guard(t);
+    }
+    for o in &outputs {
+        guard(o);
+    }
+}

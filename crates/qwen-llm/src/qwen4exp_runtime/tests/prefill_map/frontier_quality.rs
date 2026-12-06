@@ -790,6 +790,123 @@ fn qwen4_prefill_f32_mma_quality() {
     });
 }
 
+// Append-shaped exactness of the 2..511-row F32 MMA routes: the same corpus
+// prefix is run in ragged short commands (the widths of generation headers,
+// short tool results and tails) with the routes off and on, and every row's
+// full-vocabulary logits must be bitwise equal. Commands respect the dense QSA
+// frontier exactly as the runtime planner does.
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_small_rows_f32_mma_append_exactness() {
+    let ids =
+        std::fs::read_to_string(std::env::var_os("QWEN_QWEN4_REPLAY_IDS").expect("Qwen4 corpus"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert!(ids.len() > 2200 && ids.iter().all(|&id| (id as usize) < VOCAB));
+    let ids = &ids[..ids.len().min(4200)];
+    run_packet(
+        "qwen4.small_rows_append_exactness",
+        include_bytes!("frontier_quality.rs"),
+        json!({"tokens":ids.len(),"ids_sha256":sha256_u32_le(b"", ids),"arms":["generic_tile","small_rows_mma"]}),
+        |out| {
+            with_native_artifact_for_quality(out, |ctx, gguf, out| {
+                require(
+                    gguf.get_str("tokenizer.ggml.pre") == Some("qwen4"),
+                    "expected Qwen4",
+                )?;
+                with_native_runner(ctx, gguf, ids.len() + 8, 96 << 20, out, |r, out| {
+                    let hash_row = |row: &[f32]| -> u64 {
+                        row.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                            (h ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
+                        })
+                    };
+                    let mut digests: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+                    let mut widths: Vec<usize> = Vec::new();
+                    for candidate in [false, true] {
+                        let arm = usize::from(candidate);
+                        let scope = |work: &mut dyn FnMut() -> PacketResult<()>| {
+                            if candidate {
+                                work()
+                            } else {
+                                crate::qwen4exp_prefill_tensor::small_f32_mma::without_small_rows(
+                                    work,
+                                )
+                            }
+                        };
+                        scope(&mut || {
+                            r.reset()?;
+                            zero_persistent_state(r);
+                            r.configure_causal_executor(true);
+                            r.configure_gpu_token_loop(true);
+                            let dense_end = r.packed_qsa_dense_end()?;
+                            let capacity = r.packed_prefill_capacity().unwrap();
+                            let mut bank = r.allocate_row_logits_bank(capacity.min(511))?;
+                            let pattern =
+                                [5usize, 4, 37, 8, 120, 4, 5, 300, 2, 64, 511, 3, 17, 100];
+                            let (mut cursor, mut turn) = (0usize, 0usize);
+                            widths.clear();
+                            while ids.len() - cursor >= 2 {
+                                let mut width = pattern[turn % pattern.len()]
+                                    .min(ids.len() - cursor)
+                                    .min(capacity);
+                                if cursor < dense_end
+                                    && cursor + width > dense_end
+                                    && dense_end - cursor >= 2
+                                {
+                                    width = dense_end - cursor;
+                                }
+                                turn += 1;
+                                let range = cursor..cursor + width;
+                                let sink = bank.sink(range.clone())?;
+                                execute_qwen4exp_text_packed_with_row_outputs_sync(
+                                    r.ctx,
+                                    &ids[range.clone()],
+                                    r.ple_table,
+                                    &r.weights,
+                                    &mut r.workspace,
+                                    None,
+                                    Some(&sink),
+                                )?;
+                                let rows = sink.complete();
+                                for i in 0..range.len() {
+                                    digests[arm].push(hash_row(rows.row(i).unwrap()));
+                                }
+                                widths.push(width);
+                                cursor += width;
+                            }
+                            if cursor < ids.len() {
+                                let row = r.forward_token(ids[cursor])?;
+                                digests[arm].push(hash_row(row.as_slice()));
+                            }
+                            Ok(())
+                        })?;
+                        emit(
+                            out,
+                            json!({"event":"arm_complete","candidate":candidate,"rows":digests[arm].len(),"commands":widths.len()}),
+                        );
+                    }
+                    let differing = digests[0]
+                        .iter()
+                        .zip(&digests[1])
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    emit(
+                        out,
+                        json!({"event":"exactness_summary","rows":digests[0].len(),"differing_rows":differing,"widths_min":widths.iter().min(),"widths_max":widths.iter().max()}),
+                    );
+                    require(
+                        digests[0].len() == digests[1].len() && differing == 0,
+                        "small-rows MMA changed full-vocabulary logits",
+                    )
+                })
+            })
+        },
+    );
+}
+
 #[test]
 #[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
 fn qwen4_prefill_ple_mma_quality() {

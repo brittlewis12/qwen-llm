@@ -29,8 +29,14 @@ crate::env_flag!(
     default_on hc_inject_tail_enabled,
     "QWEN_FN_M4_HC_INJECT_TAIL"
 );
+crate::env_flag!(
+    /// Family narrow F32 projections on non-tensor, pre-Apple10 devices at 2..511 rows (an append's generation header, short tool results): the same full-F32 SIMD matrix operations and linear K-order as the M512..M2048 routes, for HC injection (N4, K128-aligned, excluding Flash-Next H10240), GDN controls (N8..64) and the router (N256..512, excluding Flash-Next H2560/E512), with a few-row kernel below 8 rows. Replaces the scalar-ordered generic tile, whose K loop costs 0.3-0.6 ms per dispatch regardless of rows. Set 0 to restore the generic tile at these rows. Also respects QWEN_FN_PREFILL_F32_MMA=0, QWEN_FN_SHORT_SMALL_F32=0, QWEN_FN_SMALL_F32_TILES=0 and the per-cohort switches.
+    default_on small_rows_enabled,
+    "QWEN_FN_M4_SMALL_ROWS_MMA"
+);
 #[cfg(test)]
 thread_local! {
+    static SMALL_ROWS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ROUTER_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ROUTER_TAIL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GDN_CONTROLS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -47,6 +53,19 @@ pub(crate) fn without_mma<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(MMA_DISABLED.with(|s| s.replace(true)));
+    f()
+}
+
+/// Keep the strict incumbent differential independent of optional fast routes.
+#[cfg(test)]
+pub(crate) fn without_small_rows<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SMALL_ROWS_DISABLED.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SMALL_ROWS_DISABLED.with(|s| s.replace(true)));
     f()
 }
 
@@ -131,21 +150,38 @@ pub(crate) fn try_encode(
     m: usize,
 ) -> Result<bool, MfError> {
     let router = router_shape_qualified(k, n);
-    let router_tail =
-        router && (k, n) != (2560, 512) && (512..=2048).contains(&m) && !m.is_multiple_of(128);
+    let big_rows = (512..=2048).contains(&m);
+    let router_tail = router && (k, n) != (2560, 512) && big_rows && !m.is_multiple_of(128);
     let gdn_controls = gdn_controls_shape_qualified(k, n);
-    let hc_inject_tail =
-        n == 4 && k != 10240 && (512..=2048).contains(&m) && !m.is_multiple_of(128);
+    let hc_inject_tail = n == 4 && k != 10240 && big_rows && !m.is_multiple_of(128);
+    // 2..511 rows: only the cohorts whose generic tile is the incumbent.
+    let small_rows_cohort = (2..512).contains(&m)
+        && ((router && (k, n) != (2560, 512)) || gdn_controls || (n == 4 && k != 10240));
+    #[cfg(test)]
+    let small_rows_cohort = small_rows_cohort && !SMALL_ROWS_DISABLED.with(|s| s.get());
+    let small_rows = small_rows_cohort && small_rows_enabled();
     #[cfg(test)]
     if MMA_DISABLED.with(|s| s.get())
         || (router && ROUTER_DISABLED.with(|s| s.get()))
         || (router_tail && ROUTER_TAIL_DISABLED.with(|s| s.get()))
         || (gdn_controls && GDN_CONTROLS_DISABLED.with(|s| s.get()))
         || (hc_inject_tail && HC_INJECT_TAIL_DISABLED.with(|s| s.get()))
+        || (small_rows_cohort
+            && !router
+            && !gdn_controls
+            && HC_INJECT_TAIL_DISABLED.with(|s| s.get()))
     {
         return Ok(false);
     }
-    let route_on = if router_tail {
+    let route_on = if small_rows {
+        if router {
+            router_enabled()
+        } else if gdn_controls {
+            enabled() && gdn_controls_enabled()
+        } else {
+            enabled() && hc_inject_tail_enabled()
+        }
+    } else if router_tail {
         router_enabled() && router_tail_enabled()
     } else if router {
         router_enabled()
@@ -156,10 +192,10 @@ pub(crate) fn try_encode(
     } else {
         enabled()
     };
-    let rows_ok = (512..=2048).contains(&m)
-        && (gdn_controls || hc_inject_tail || router_tail || m.is_multiple_of(128));
+    let rows_ok = small_rows
+        || (big_rows && (gdn_controls || hc_inject_tail || router_tail || m.is_multiple_of(128)));
     if !route_on
-        || ((router || gdn_controls || hc_inject_tail)
+        || ((router || gdn_controls || hc_inject_tail || small_rows)
             && ctx
                 .device
                 .supportsFamily(objc2_metal::MTLGPUFamily::Apple10))
@@ -198,14 +234,19 @@ pub(super) fn try_encode_pipeline(
         WeightStorage::F32 if m.is_multiple_of(32) => {
             ("kernel_qwen4exp_small_f32_mma_k128_s4", GgmlType::F32)
         }
+        WeightStorage::F32 if m < 8 => {
+            ("kernel_qwen4exp_small_f32_mma_k128_s4_tiny", GgmlType::F32)
+        }
         WeightStorage::F32 => ("kernel_qwen4exp_small_f32_mma_k128_s4_tail", GgmlType::F32),
         WeightStorage::Bf16 => ("kernel_qwen4exp_qsa_index_bf16_f32_mma", GgmlType::BF16),
     };
+    // The few-row kernel also stages its query rows in threadgroup memory.
+    let panel_bytes = if name.ends_with("_tiny") { 8192 } else { 4096 };
     let p = match ctx.pipeline(name) {
         Ok(p)
             if p.threadExecutionWidth() == 32
                 && p.maxTotalThreadsPerThreadgroup() >= 128
-                && p.staticThreadgroupMemoryLength() + 4096
+                && p.staticThreadgroupMemoryLength() + panel_bytes
                     <= ctx.device.maxThreadgroupMemoryLength() =>
         {
             p
@@ -259,7 +300,7 @@ pub(super) fn try_encode_pipeline(
     enc.set_tensor(1, w);
     enc.set_tensor(2, x);
     enc.set_tensor(3, y);
-    enc.set_threadgroup_memory(0, 4096);
+    enc.set_threadgroup_memory(0, panel_bytes);
     enc.dispatch(
         MTLSize {
             width: m.div_ceil(32),
@@ -369,7 +410,7 @@ mod tests {
                 let bad_ms: &[usize] = if k == 2560 {
                     &[511, 513, 2049]
                 } else {
-                    &[511, 2049]
+                    &[1, 2049]
                 };
                 for &bad_m in bad_ms {
                     assert!(!try_encode(&ctx, &enc, &wt, &xt, &new, k, n, bad_m).unwrap());
@@ -540,7 +581,7 @@ mod tests {
         for (bk, bn, bm) in [
             (2560, 48, 513),
             (2560, 48, 2045),
-            (k, n, 511),
+            (k, n, 1),
             (k, n, 2049),
             (k, 33, m),
             (k, 72, m),
@@ -660,7 +701,7 @@ mod tests {
         let cmd = ctx.queue.commandBuffer().unwrap();
         let enc = KernelEncoder::begin(&cmd);
         crate::metal::dispatch_census_begin();
-        for (bk, bn, bm) in [(10240, 4, 513), (10240, 4, 2045), (k, 4, 511), (k, 4, 2049)] {
+        for (bk, bn, bm) in [(10240, 4, 513), (10240, 4, 2045), (k, 4, 1), (k, 4, 2049)] {
             assert!(!try_encode(&ctx, &enc, &wt, &x, &y, bk, bn, bm).unwrap());
         }
         without_hc_inject_tail(|| {
@@ -777,7 +818,8 @@ mod tests {
         for (bk, bn, bm) in [
             (2560, 512, 527),
             (2560, 512, 2045),
-            (k, n, 511),
+            (2560, 512, 300),
+            (k, n, 1),
             (k, n, 2049),
         ] {
             assert!(!try_encode(&ctx, &enc, &wt, &x, &y, bk, bn, bm).unwrap());
@@ -789,6 +831,118 @@ mod tests {
         without_router_mma(|| {
             assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, m).unwrap());
             assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, 512).unwrap());
+        });
+        assert!(crate::metal::dispatch_census_take().is_empty());
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+    }
+
+    #[test]
+    fn m4_small_rows_mma_is_bitwise_the_scalar_ordered_generic_tile() {
+        use crate::metal::test_support::*;
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        if !enabled()
+            || !small_rows_enabled()
+            || ctx.tensor_ops_status().is_available()
+            || ctx
+                .device
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        {
+            let tiny = MetalTensor::zeros_f32(&ctx, vec![1]).unwrap();
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            crate::metal::dispatch_census_begin();
+            assert!(!try_encode(&ctx, &enc, &tiny, &tiny, &tiny, 8192, 4, 5).unwrap());
+            assert!(crate::metal::dispatch_census_take().is_empty());
+            enc.end();
+            cmd.commit();
+            crate::metal::wait_completed(&cmd).unwrap();
+            return;
+        }
+        let mut state = 0x51a11_70e5_c0ffeeu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 20001) as f32 / 10000.0 - 1.0
+        };
+        let guarded = |vals: &[f32], shape: Vec<u64>| {
+            offset_tensor(
+                &ctx,
+                16,
+                bytemuck::cast_slice(vals),
+                16,
+                shape,
+                GgmlType::F32,
+            )
+        };
+        // HC injection, GDN controls and the router of the M4 Qwen4 geometry.
+        for (k, n) in [(8192usize, 4usize), (2048, 32), (2048, 256)] {
+            let w: Vec<f32> = (0..k * n).map(|_| next() * 0.02).collect();
+            let wt = guarded(&w, vec![k as u64, n as u64]);
+            for m in [
+                2usize, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 40, 63, 64, 65, 97, 127,
+                128, 129, 255, 256, 257, 300, 384, 500, 511,
+            ] {
+                let x: Vec<f32> = (0..k * m).map(|_| next() * 4.0).collect();
+                let xt = guarded(&x, vec![k as u64, m as u64]);
+                let old = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
+                let new = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                crate::metal::encode_mat_mat_f32(&ctx, &enc, &wt, &xt, &old, k, n, m).unwrap();
+                crate::metal::dispatch_census_begin();
+                assert!(try_encode(&ctx, &enc, &wt, &xt, &new, k, n, m).unwrap());
+                let census = crate::metal::dispatch_census_take();
+                assert_eq!(census.len(), 1);
+                assert_eq!(
+                    census[0].kernel,
+                    if m.is_multiple_of(32) {
+                        "kernel_qwen4exp_small_f32_mma_k128_s4"
+                    } else if m < 8 {
+                        "kernel_qwen4exp_small_f32_mma_k128_s4_tiny"
+                    } else {
+                        "kernel_qwen4exp_small_f32_mma_k128_s4_tail"
+                    },
+                    "K{k} N{n} M{m}"
+                );
+                enc.end();
+                cmd.commit();
+                crate::metal::wait_completed(&cmd).unwrap();
+                let a = tensor_f32_at_offset(&old);
+                let b = tensor_f32_at_offset(&new);
+                assert_eq!(a.len(), n * m);
+                assert!(a.iter().chain(&b).all(|v| v.is_finite()));
+                let mismatches = a
+                    .iter()
+                    .zip(&b)
+                    .filter(|(l, r)| l.to_bits() != r.to_bits())
+                    .count();
+                assert_eq!(
+                    mismatches, 0,
+                    "K{k} N{n} M{m}: {mismatches} differing outputs"
+                );
+                for t in [&wt, &xt, &old, &new] {
+                    assert_offset_guards(t, 16, 16);
+                }
+            }
+        }
+        // Refused: one row, the excluded Flash-Next shapes, and the rollback.
+        let (k, n) = (8192usize, 4usize);
+        let w = MetalTensor::zeros_f32(&ctx, vec![k as u64, n as u64]).unwrap();
+        let x = MetalTensor::zeros_f32(&ctx, vec![k as u64, 64]).unwrap();
+        let y = MetalTensor::zeros_f32(&ctx, vec![n as u64, 64]).unwrap();
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        crate::metal::dispatch_census_begin();
+        for (bk, bn, bm) in [(k, n, 1), (10240, 4, 64), (2560, 512, 64), (2560, 48, 64)] {
+            assert!(!try_encode(&ctx, &enc, &w, &x, &y, bk, bn, bm).unwrap());
+        }
+        without_small_rows(|| {
+            assert!(!try_encode(&ctx, &enc, &w, &x, &y, k, n, 64).unwrap());
         });
         assert!(crate::metal::dispatch_census_take().is_empty());
         enc.end();

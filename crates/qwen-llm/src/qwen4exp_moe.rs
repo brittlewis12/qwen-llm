@@ -50,7 +50,7 @@ use objc2_metal::{
 #[path = "metal/qwen4exp_expert_compat.rs"]
 mod qwen4exp_expert_compat;
 
-mod a3b_experts;
+pub(crate) mod a3b_experts;
 mod expert_mapped;
 mod expert_wide;
 mod router_tensor;

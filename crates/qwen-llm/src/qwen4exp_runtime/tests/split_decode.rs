@@ -4,6 +4,9 @@ use crate::qwen4exp_qsa::split_decode_probe::with_probe;
 const PREFIX: usize = 2179;
 const STEPS: usize = 32;
 
+#[path = "a3b_experts.rs"]
+mod a3b_experts;
+
 #[path = "hc_up.rs"]
 mod hc_up;
 

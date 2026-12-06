@@ -14,6 +14,7 @@ use super::*;
 use crate::metal_forward::{
     RoutedDownRecipe, encode_routed_down_decode, moe_routed_down_decode_selector,
 };
+use objc2_metal::MTLSize;
 
 crate::env_flag!(
     /// Singleton decode routed down for Q6_K banks through the ordinary Qwen MoE fused weighted-sum kernel; set to 0 to keep `expert_native`.

@@ -493,6 +493,128 @@ inline float expert_q5_K_split_row(device const uchar * row,
     return simd_sum(sum);
 }
 
+// Down projection of the Q5_K split for rows of at most two blocks (K <= 512,
+// Qwen4's expert width). The one-row split kernel gives lanes with
+// `lane % 4 >= 2` no block (the loop is `i = lane % 4; i < nb; i += 4`), so
+// half of every simdgroup idles. Here each simdgroup owns two adjacent
+// channels: lanes with `lane % 4 < 2` take the first row's blocks exactly as
+// before, lanes with `lane % 4 >= 2` take the second row's blocks with the
+// block index `lane % 4 - 2` and otherwise the same fragment mapping. The
+// second row's partials are moved to the lane position the one-row kernel
+// would have used (`simd_shuffle_xor(.., 2)`), and each row then gets its own
+// `simd_sum` over a vector that is lane for lane the one-row kernel's (its
+// partials in lanes `% 4 < 2`, +0.0 elsewhere), so every output is bitwise the
+// one-row dispatch's. Same bindings and route guards as
+// kernel_expert_native_q5_K_f32_split; projection 2 (down) only.
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_expert_native_q5_K_f32_split_rows2(
+        constant expert_native_args & args [[buffer(0)]],
+        device const uchar * bank [[buffer(1)]],
+        device const float * input [[buffer(2)]],
+        device const int * ids [[buffer(3)]],
+        device const int * status [[buffer(4)]],
+        device float * output [[buffer(5)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]]) {
+    const uint channel0 = (group.x * 4u + uint(simd)) * 2u;
+    const uint slot = group.y;
+    const uint token = group.z;
+    if (channel0 >= args.n_out || slot >= args.top_k) return;
+    const ulong selected = ulong(token) * args.top_k + slot;
+    const ulong out_index = selected * args.n_out + channel0;
+    const bool has_second = channel0 + 1u < args.n_out;
+    if (status[token] != 1) {
+        if (lane == 0) {
+            output[out_index] = 0.0f;
+            if (has_second) output[out_index + 1u] = 0.0f;
+        }
+        return;
+    }
+    const int expert = ids[selected];
+    if (expert < 0 || uint(expert) >= args.experts) {
+        if (lane == 0) {
+            output[out_index] = 0.0f;
+            if (has_second) output[out_index + 1u] = 0.0f;
+        }
+        return;
+    }
+    const ushort ixl = lane % 4;
+    const bool second = ixl >= 2;
+    const ushort ix = second ? ixl - 2 : ixl;
+    float part = 0.0f;
+    if (!second || has_second) {
+        device const uchar * row = bank
+            + (ulong(expert) * args.n_out + channel0 + (second ? 1u : 0u)) * args.row_bytes;
+        device const float * x = input + selected * args.n_in;
+        const uint nb = args.n_in / 256u;
+        constexpr ushort kmask1 = 0x3f3f;
+        constexpr ushort kmask2 = 0x0f0f;
+        constexpr ushort kmask3 = 0xc0c0;
+        const ushort tid = lane / 4;
+        const ushort iq = tid / 4;
+        const ushort ir = tid % 4;
+        const ushort l0 = 8 * ir;
+        const ushort q_offset = 32 * iq + l0;
+        const ushort y_offset = 64 * iq + l0;
+        const uchar hm1 = 1u << (2 * iq);
+        const uchar hm2 = hm1 << 1;
+        const uchar hm3 = hm1 << 4;
+        const uchar hm4 = hm2 << 4;
+        float yl[16], yh[16];
+        ushort sc16[4];
+        thread const uchar * sc8 = (thread const uchar *)sc16;
+        device const float * y1 = x + uint(ix) * 256u + y_offset;
+        for (uint i = ix; i < nb; i += 4) {
+            device const uchar * block = row + ulong(i) * QT_Q5_K_BYTES;
+            device const uchar * q1 = block + 48 + q_offset;
+            device const uchar * q2 = q1 + 64;
+            device const uchar * qh = block + 16 + l0;
+            device const half * dh = (device const half *)block;
+            device const ushort * a = (device const ushort *)(block + 4) + iq;
+            device const float * y2 = y1 + 128;
+            float4 sumy = 0.0f;
+            QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
+                yl[l + 0] = y1[l + 0]; sumy[0] += yl[l + 0];
+                yl[l + 8] = y1[l + 32]; sumy[1] += yl[l + 8];
+                yh[l + 0] = y2[l + 0]; sumy[2] += yh[l + 0];
+                yh[l + 8] = y2[l + 32]; sumy[3] += yh[l + 8];
+            }
+            sc16[0] = a[0] & kmask1;
+            sc16[1] = a[2] & kmask1;
+            sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
+            sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
+            float4 acc1 = 0.0f;
+            float4 acc2 = 0.0f;
+            QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
+                const uchar h = qh[l];
+                acc1[0] += yl[l + 0] * float(q1[l] & 0x0F);
+                acc1[1] += yl[l + 8] * float(q1[l] & 0xF0);
+                acc1[2] += yh[l + 0] * float(q2[l] & 0x0F);
+                acc1[3] += yh[l + 8] * float(q2[l] & 0xF0);
+                acc2[0] += h & hm1 ? yl[l + 0] : 0.0f;
+                acc2[1] += h & hm2 ? yl[l + 8] : 0.0f;
+                acc2[2] += h & hm3 ? yh[l + 0] : 0.0f;
+                acc2[3] += h & hm4 ? yh[l + 8] : 0.0f;
+            }
+            part += float(dh[0]) * (float(sc8[0]) * (acc1[0] + 16.0f * acc2[0]) +
+                                    float(sc8[1]) * (acc1[1] / 16.0f + 16.0f * acc2[1]) +
+                                    float(sc8[4]) * (acc1[2] + 16.0f * acc2[2]) +
+                                    float(sc8[5]) * (acc1[3] / 16.0f + 16.0f * acc2[3])) -
+                    float(dh[1]) * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +
+                                    sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
+            y1 += 4 * 256;
+        }
+    }
+    const float moved = simd_shuffle_xor(part, 2);
+    const float first = simd_sum(second ? 0.0f : part);
+    const float other = simd_sum(second ? 0.0f : moved);
+    if (lane == 0) {
+        output[out_index] = first;
+        if (has_second) output[out_index + 1u] = other;
+    }
+}
+
 // Fused gate/up + SwiGLU for the Q5_K split: the structure of
 // kernel_expert_native_gate_up_f32 (simdgroups 0-1 gate, 2-3 up, two adjacent
 // channels per threadgroup, epilogue on 0-1) around the split dot above. Each

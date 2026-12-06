@@ -1329,6 +1329,69 @@ pub fn encode_all_slots_down_native(
     )
 }
 
+/// Q5_K down rows with at most two blocks (K <= 512) pair two channels per
+/// simdgroup: `kernel_expert_native_q5_K_f32_split_rows2`.
+const Q5_K_DOWN_ROWS2: &str = "kernel_expert_native_q5_K_f32_split_rows2";
+
+fn q5_k_down_rows2_applies(bank: &MetalTensor, n_in: usize) -> bool {
+    bank.dtype == GgmlType::Q5_K && q5_k_split() && n_in != 0 && n_in % 256 == 0 && n_in <= 512
+}
+
+/// `encode_all_slots_down_native` for the Qwen4 routed experts: Q5_K banks
+/// whose rows have one or two blocks run two channels per simdgroup, each
+/// output bitwise the one-row split kernel's (the second channel's partials
+/// are moved to the lane the one-row kernel uses before its own SIMD sum).
+/// Every other bank behaves exactly as the generic entry point.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_all_slots_down_native_qwen4exp(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    bank: &MetalTensor,
+    input: &MetalTensor,
+    ids: &MetalTensor,
+    status: &MetalTensor,
+    output: &MetalTensor,
+    n_in: usize,
+    n_out: usize,
+    experts: usize,
+    top_k: usize,
+) -> Result<(), MetalError> {
+    if !q5_k_down_rows2_applies(bank, n_in) {
+        return encode_all_slots_down_native(
+            ctx, enc, bank, input, ids, status, output, n_in, n_out, experts, top_k,
+        );
+    }
+    const K: &str = "all_slots_down_native";
+    require_serial(K, enc)?;
+    let mut args = dimensions(K, n_in, n_out, experts, top_k)?;
+    check_views(K, input, ids, status, output, &args, true, None)?;
+    check_device(ctx, enc, K, &[bank, input, ids, status, output])?;
+    let (_, row_bytes) = bank_pipeline(ctx, K, bank, &args, "down bank")?;
+    check_disjoint(K, output, &[(bank, "down bank")])?;
+    let pso = ctx.pipeline(Q5_K_DOWN_ROWS2)?;
+    if pso.threadExecutionWidth() != 32 || pso.maxTotalThreadsPerThreadgroup() < 128 {
+        return Err(bad_shape(
+            K,
+            "paired Q5_K expert kernel needs SIMD width 32 and 128 threads",
+        ));
+    }
+    args.mode = NativeOperands::F32.mode(2);
+    args.row_bytes = row_bytes;
+    dispatch_threads(
+        ctx,
+        enc,
+        &(pso, 8),
+        &args,
+        bank,
+        input,
+        ids,
+        status,
+        output,
+        1,
+        128,
+    )
+}
+
 /// Token/slot-batched down with the baseline native reduction. Input is
 /// `[K, top_k * rows]`; other shapes match the row-batched gate/up entrypoint.
 #[allow(clippy::too_many_arguments)]

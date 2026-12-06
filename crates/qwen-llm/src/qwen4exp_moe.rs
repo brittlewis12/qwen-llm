@@ -81,6 +81,11 @@ crate::env_flag!(
     default_on expert_fused_gate_up_q5k,
     "QWEN4EXP_EXPERT_FUSED_GATE_UP_Q5K"
 );
+crate::env_flag!(
+    /// Singleton decode routed Q5_K down with two channels per simdgroup when a row has at most two blocks (the one-row split kernel idles half of each simdgroup there); every output is bitwise the one-row kernel's. Set to 0 for the one-row dispatch.
+    default_on expert_q5k_down_rows2,
+    "QWEN4EXP_EXPERT_Q5K_DOWN_ROWS2"
+);
 const K_QUANT_GATE_UP_DTYPES: &[GgmlType] = &[GgmlType::Q4_K, GgmlType::Q5_K];
 const K_QUANT_DOWN_DTYPES: &[GgmlType] = &[GgmlType::Q5_K, GgmlType::Q6_K];
 
@@ -2031,7 +2036,12 @@ fn encode_singleton_down(
             if let Some(recipe) = a3b_experts::decode_down_recipe(g, dtype) {
                 return a3b_experts::encode_decode_down(ctx, enc, recipe, weights, buffers);
             }
-            crate::metal::encode_all_slots_down_native(
+            let encode = if expert_q5k_down_rows2() {
+                crate::metal::encode_all_slots_down_native_qwen4exp
+            } else {
+                crate::metal::encode_all_slots_down_native
+            };
+            encode(
                 ctx,
                 enc,
                 weights.routed_down,

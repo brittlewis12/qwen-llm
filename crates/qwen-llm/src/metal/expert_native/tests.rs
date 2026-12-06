@@ -1018,3 +1018,65 @@ fn native_q5_k_fused_gate_up_is_qwen4_only_and_bitwise() {
         }
     }
 }
+
+/// The Qwen4 down entry pairs two channels per simdgroup for one- and
+/// two-block Q5_K rows and equals the one-row split dispatch bitwise (ready
+/// and rejected routes, invalid IDs, odd channel counts, duplicate experts).
+/// Longer rows and other storage keep the generic dispatch.
+#[test]
+fn native_q5_k_down_rows2_equals_one_row_bitwise() {
+    let _lease = test_lease();
+    let Some(ctx) = metal_test_context() else {
+        return;
+    };
+    let dtype = GgmlType::Q5_K;
+    for (k, m, paired) in [
+        (256usize, 7usize, true),
+        (512, 8, true),
+        (512, 513, true),
+        (512, 2048, true),
+        (768, 7, false),
+    ] {
+        let bank = bank(&ctx, &bank_bytes(dtype, k, m, 5), dtype, k, m);
+        let slots = IDS.len();
+        let input = f32_view(&ctx, &values(k * slots, 9), &[k, slots], 0);
+        let ids = i32_view(&ctx, &IDS);
+        for status_value in [ROUTE_STATUS_READY, ROUTE_STATUS_PENDING] {
+            let status = i32_view(&ctx, &[status_value]);
+            let mut outputs = Vec::new();
+            for rows2 in [false, true] {
+                let out = f32_view(&ctx, &vec![f32::NAN; m * slots], &[m, slots], 0);
+                dispatch_census_begin();
+                one_shot(&ctx, |enc| {
+                    if rows2 {
+                        encode_all_slots_down_native_qwen4exp(
+                            &ctx, enc, &bank, &input, &ids, &status, &out, k, m, EXPERTS, slots,
+                        )
+                    } else {
+                        encode_all_slots_down_native(
+                            &ctx, enc, &bank, &input, &ids, &status, &out, k, m, EXPERTS, slots,
+                        )
+                    }
+                })
+                .unwrap();
+                let census = dispatch_census_take();
+                let kernels: Vec<_> = census.iter().map(|r| r.kernel.as_str()).collect();
+                if rows2 && paired {
+                    assert_eq!(kernels, [Q5_K_DOWN_ROWS2], "k={k}");
+                } else {
+                    assert_eq!(kernels, ["kernel_expert_native_q5_K_f32_split"], "k={k}");
+                }
+                outputs.push(
+                    tensor_f32_at_offset(&out)
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if status_value == ROUTE_STATUS_READY {
+                assert!(outputs[0].iter().any(|&b| f32::from_bits(b) != 0.0));
+            }
+            assert_eq!(outputs[0], outputs[1], "k={k} m={m} status={status_value}");
+        }
+    }
+}

@@ -50,6 +50,7 @@ use objc2_metal::{
 #[path = "metal/qwen4exp_expert_compat.rs"]
 mod qwen4exp_expert_compat;
 
+mod a3b_experts;
 mod expert_mapped;
 mod expert_wide;
 mod router_tensor;
@@ -1935,6 +1936,13 @@ fn encode_singleton_gate_up(
             g.experts_per_token,
         )?,
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
+            if let Some(recipe) =
+                a3b_experts::decode_gate_up_recipe(g, dtype, weights.routed_up.dtype)
+            {
+                return a3b_experts::encode_decode_gate_up(
+                    ctx, enc, recipe, input, weights, buffers,
+                );
+            }
             crate::metal::encode_all_slots_gate_up_swiglu_native(
                 ctx,
                 enc,
@@ -2008,6 +2016,9 @@ fn encode_singleton_down(
             g.experts_per_token,
         )?,
         dtype if K_QUANT_DOWN_DTYPES.contains(&dtype) => {
+            if let Some(recipe) = a3b_experts::decode_down_recipe(g, dtype) {
+                return a3b_experts::encode_decode_down(ctx, enc, recipe, weights, buffers);
+            }
             crate::metal::encode_all_slots_down_native(
                 ctx,
                 enc,
@@ -2336,6 +2347,51 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
                 )?;
             }
             dtype
+                if a3b_experts::prefill_gate_up_selected(
+                    g,
+                    dtype,
+                    self.weights.routed_up.dtype,
+                ) =>
+            {
+                if dtype == GgmlType::Q5_K {
+                    // The ordinary path auto-selects this kernel only at
+                    // another geometry; the stage's own switch selects it here.
+                    crate::metal::encode_moe_swiglu_q5_K_f32_grouped_slots_n16(
+                        ctx,
+                        enc,
+                        self.weights.routed_gate,
+                        self.weights.routed_up,
+                        self.input,
+                        &self.views.route_counts,
+                        &self.views.route_slots,
+                        &self.views.routed_inner,
+                        g.hidden_size,
+                        g.routed_intermediate_size,
+                        g.expert_count,
+                        g.experts_per_token,
+                        self.tokens,
+                    )?
+                } else {
+                    crate::metal_dflash::encode_prefill_moe_grouped_swiglu_banks(
+                        ctx,
+                        enc,
+                        self.weights.routed_gate,
+                        self.weights.routed_up,
+                        self.input,
+                        &self.views.route_counts,
+                        &self.views.route_slots,
+                        &self.views.routed_inner,
+                        g.hidden_size,
+                        g.routed_intermediate_size,
+                        g.expert_count,
+                        g.experts_per_token,
+                        self.tokens,
+                        crate::metal_dflash::prefill_moe_hot_expert_min_slots(),
+                        false,
+                    )?
+                }
+            }
+            dtype
                 if matches!(dtype, GgmlType::IQ2_S | GgmlType::IQ3_S)
                     || K_QUANT_GATE_UP_DTYPES.contains(&dtype) =>
             {
@@ -2536,6 +2592,21 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
                     g.expert_count,
                     self.tokens,
                 )?;
+            }
+            dtype if a3b_experts::prefill_down_selected(g, dtype) => {
+                crate::metal_dflash::encode_prefill_moe_grouped_down_kernel(
+                    ctx,
+                    enc,
+                    self.weights.routed_down,
+                    &self.views.routed_inner,
+                    &self.views.route_counts,
+                    &self.views.route_slots,
+                    &self.views.routed_expert_output,
+                    g.routed_intermediate_size,
+                    g.hidden_size,
+                    g.expert_count,
+                    self.tokens,
+                )?
             }
             dtype if dtype == GgmlType::Q2_0 || K_QUANT_DOWN_DTYPES.contains(&dtype) => {
                 encode_moe_down_f32_grouped_slots_generic(
@@ -4105,6 +4176,9 @@ fn checked_product(factors: &[usize], name: &str) -> Result<usize, Qwen4ExpMoeEr
 fn invalid<T>(detail: impl Into<String>) -> Result<T, Qwen4ExpMoeError> {
     Err(Qwen4ExpMoeError::Invalid(detail.into()))
 }
+
+#[cfg(test)]
+mod a3b_tests;
 
 #[cfg(test)]
 mod tests;

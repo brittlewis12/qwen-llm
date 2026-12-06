@@ -6711,5 +6711,12 @@
     "class": "cpu",
     "ignored": false,
     "reason": "Scripted in-memory batch sink checks that the owner scheduler's publisher forwards token ids with their pieces; no Metal context, model or network."
+  },
+  {
+    "target": "lib",
+    "name": "metal::causal::tests::m5_hc_inject_epilogue_fusions_match_unfused_bits",
+    "class": "gpu",
+    "ignored": false,
+    "reason": "Metal M5 fused Q8_0 out + HC inject and Q6_K down + axpy + HC inject epilogues against the unfused chain, bitwise; returns early where the M5 pipelines are absent."
   }
 ]

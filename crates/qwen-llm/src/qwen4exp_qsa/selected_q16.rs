@@ -11,13 +11,13 @@ const STATS_TGM: usize = 4 * ATTENTION_SCRATCH_FLOATS * size_of::<f32>();
 
 crate::env_flag!(
     /// Exact-order head_dim-split GQA8 selected-prefill value accumulation for Qwen4 (16Q/2KV/D256) on pre-Apple10 SIMD devices: 1 SIMDgroup per 64 dims (half2 = 128B cache line), simd_broadcast tile loads, 4-way value prefetch, and exact chronological F32 accumulation order. Reuses existing selected denominator scratch; bitwise identical to incumbent GQA4. Set 0 for incumbent; QWEN4EXP_QSA_GQA4_VALUE=0 retains priority.
-    default_off value_flag,
+    default_on value_flag,
     "QWEN_FN_QSA_PREFILL_Q16_VALUE"
 );
 
 crate::env_flag!(
     /// Exact-order batched-4 shared-key GQA8 selected-prefill logits for Qwen4 (16Q/2KV/D256) on pre-Apple10 SIMD devices: loads 4 F16 key rows once per KV head into 4 KB threadgroup memory while reusing register-cached F32 queries across 16 keys/SIMDgroup. Bitwise identical F32 dot and simd_sum order; no new buffers. Set 0 for incumbent; QWEN4EXP_QSA_GQA4_LOGITS=0 retains priority.
-    default_off logits_flag,
+    default_on logits_flag,
     "QWEN_FN_QSA_PREFILL_Q16_LOGITS"
 );
 

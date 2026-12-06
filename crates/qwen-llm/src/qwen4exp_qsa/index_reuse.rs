@@ -9,7 +9,7 @@ const INDEX_QUERY_TILE_ENV: &str = "QWEN_FN_QSA_INDEX_QUERY_TILE";
 
 crate::env_flag!(
     /// Extend exact SIMD index-score query reuse (index_reuse8_f32, unchanged F32 reduction order) on non-tensor Apple7+ devices to Qwen4 selected bands starting at >=512 visible blocks (2K+ depth). Flash-Next retains its 8192-block (32K) threshold. Set 0 for incumbent below 32K; QWEN_FN_QSA_INDEX_QUERY_TILE=0 and QWEN_FN_SIMD_PREFILL_QSA=0 retain priority.
-    default_off shallow_m4_flag,
+    default_on shallow_m4_flag,
     "QWEN_FN_QSA_INDEX_REUSE_SHALLOW"
 );
 

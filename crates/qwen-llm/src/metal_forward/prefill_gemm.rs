@@ -76,6 +76,22 @@ fn expert_enabled() -> bool {
     *ENABLED.get_or_init(|| crate::env_flag::read_default_on(A3B_EXPERT_PREFILL_TENSOR_ENV))
 }
 
+fn expert_geometry_eligible(
+    kind: ArchKind,
+    hidden_size: usize,
+    expert_feed_forward_length: usize,
+    expert_count: usize,
+    expert_used_count: usize,
+) -> bool {
+    kind == ArchKind::Moe
+        && (
+            hidden_size,
+            expert_feed_forward_length,
+            expert_count,
+            expert_used_count,
+        ) == (2048, 512, 256, 8)
+}
+
 fn expert_eligible(
     on: bool,
     available: bool,
@@ -86,11 +102,26 @@ fn expert_eligible(
     m: usize,
 ) -> bool {
     on && available
-        && *arch == A3B_ARCH
+        && expert_geometry_eligible(
+            arch.kind,
+            arch.hidden_size as usize,
+            arch.expert_feed_forward_length as usize,
+            arch.expert_count as usize,
+            arch.expert_used_count as usize,
+        )
         && (m == 2048 || (short_append_tensor_enabled() && (512..=2048).contains(&m)))
         && gate == GgmlType::Q4_K
         && up == GgmlType::Q4_K
         && matches!(down, GgmlType::Q5_K | GgmlType::Q6_K)
+}
+
+fn expert_roles_for_m(eligible: bool, m: usize) -> [bool; 2] {
+    let roles = if m == 2048 {
+        [true, true]
+    } else {
+        short_expert_roles()
+    };
+    [eligible && roles[0], eligible && roles[1]]
 }
 
 /// Selection proof for the independently controlled grouped-expert route.
@@ -134,12 +165,38 @@ pub fn qwen_a3b_expert_prefill_tensor_roles(
     m: usize,
 ) -> [bool; 2] {
     let eligible = qwen_a3b_expert_prefill_tensor_selected(ctx, arch, gate, up, down, m);
-    let roles = if m == 2048 {
-        [true, true]
-    } else {
-        short_expert_roles()
-    };
-    [eligible && roles[0], eligible && roles[1]]
+    expert_roles_for_m(eligible, m)
+}
+
+/// Geometry-only selection for the A3B-shaped grouped-expert tensor tile
+/// (`H2048 / F512 / E256 / top-8`), shared with `qwen4exp` without requiring
+/// an `Arch` struct.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen_a3b_expert_prefill_tensor_roles_for_geometry(
+    ctx: &MetalContext,
+    hidden_size: usize,
+    expert_feed_forward_length: usize,
+    expert_count: usize,
+    expert_used_count: usize,
+    gate: GgmlType,
+    up: GgmlType,
+    down: GgmlType,
+    m: usize,
+) -> [bool; 2] {
+    let eligible = expert_enabled()
+        && ctx.tensor_ops_status().is_available()
+        && expert_geometry_eligible(
+            ArchKind::Moe,
+            hidden_size,
+            expert_feed_forward_length,
+            expert_count,
+            expert_used_count,
+        )
+        && (m == 2048 || (short_append_tensor_enabled() && (512..=2048).contains(&m)))
+        && gate == GgmlType::Q4_K
+        && up == GgmlType::Q4_K
+        && matches!(down, GgmlType::Q5_K | GgmlType::Q6_K);
+    expert_roles_for_m(eligible, m)
 }
 
 fn eligible(
@@ -728,17 +785,36 @@ mod tests {
             GgmlType::Q8_0,
             2048
         ));
-        let mut other = A3B_ARCH;
-        other.n_layer = 38;
-        assert!(!expert_eligible(
+        let mut other_layer = A3B_ARCH;
+        other_layer.n_layer = 38;
+        assert!(expert_eligible(
             true,
             true,
-            &other,
+            &other_layer,
             GgmlType::Q4_K,
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             2048
         ));
+        for mutate in [
+            |a: &mut Arch| a.kind = ArchKind::Dense,
+            |a: &mut Arch| a.hidden_size = 2560,
+            |a: &mut Arch| a.expert_feed_forward_length = 640,
+            |a: &mut Arch| a.expert_count = 512,
+            |a: &mut Arch| a.expert_used_count = 10,
+        ] {
+            let mut other = A3B_ARCH;
+            mutate(&mut other);
+            assert!(!expert_eligible(
+                true,
+                true,
+                &other,
+                GgmlType::Q4_K,
+                GgmlType::Q4_K,
+                GgmlType::Q5_K,
+                2048
+            ));
+        }
     }
 
     #[test]

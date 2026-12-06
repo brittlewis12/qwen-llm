@@ -870,6 +870,18 @@ fn qwen4_prefill_selected_q16_quality() {
     });
 }
 
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_prefill_a3b_expert_tensor_quality() {
+    qwen4_prefill_gate_quality("a3b_expert_tensor", |candidate, work| {
+        if candidate {
+            work()
+        } else {
+            crate::qwen4exp_moe::a3b_experts::without_prefill_tensor(work)
+        }
+    });
+}
+
 fn qwen4_prefill_gate_quality(
     lever: &str,
     scope: impl Fn(bool, &mut dyn FnMut() -> PacketResult<()>) -> PacketResult<()>,

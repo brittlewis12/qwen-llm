@@ -377,7 +377,10 @@ fn a3b_decode_q6k_down_matches_expert_native_and_f64_reference() {
 
 #[test]
 fn a3b_stage_is_inert_outside_the_released_geometry_and_other_dtypes() {
-    use super::a3b_experts::decode_down_recipe;
+    use super::a3b_experts::{decode_down_recipe, prefill_tensor_roles};
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
     let other = Qwen4ExpMoeMetalGeometry::new(2560, 512, 10, 512, 512).unwrap();
     with_stages(&Stage::ALL, || {
         assert!(decode_down_recipe(other, GgmlType::Q6_K).is_none());
@@ -388,6 +391,136 @@ fn a3b_stage_is_inert_outside_the_released_geometry_and_other_dtypes() {
     with_stages(&[], || {
         assert!(decode_down_recipe(geometry(), GgmlType::Q6_K).is_none());
     });
+
+    let q4 = Bank::new(&ctx, GgmlType::Q4_K, H, F, 11);
+    let q5_g = Bank::new(&ctx, GgmlType::Q5_K, H, F, 12);
+    let q6_d = Bank::new(&ctx, GgmlType::Q6_K, F, H, 13);
+    let q8_d = Bank::new(&ctx, GgmlType::Q8_0, F, H, 14);
+    let shared = [
+        weight_f32(&ctx, &vec![0.0; H * F], vec![H as u64, F as u64]),
+        weight_f32(&ctx, &vec![0.0; H * F], vec![H as u64, F as u64]),
+        weight_f32(&ctx, &vec![0.0; F * H], vec![F as u64, H as u64]),
+    ];
+    let router_ok = weight_f32(&ctx, &vec![0.0; H * E], vec![H as u64, E as u64]);
+    let router_other = weight_f32(&ctx, &vec![0.0; 2560 * 512], vec![2560, 512]);
+    let shared_router_ok = weight_f32(&ctx, &vec![0.0; H], vec![H as u64]);
+    let shared_router_other = weight_f32(&ctx, &vec![0.0; 2560], vec![2560]);
+    let w_ok = Qwen4ExpMoeMetalWeights {
+        geometry: geometry(),
+        router: &router_ok,
+        shared_router: &shared_router_ok,
+        routed_gate: &q4.tensor,
+        routed_up: &q4.tensor,
+        routed_down: &q6_d.tensor,
+        shared_gate: &shared[0],
+        shared_up: &shared[1],
+        shared_down: &shared[2],
+    };
+    let w_other_geom = Qwen4ExpMoeMetalWeights {
+        geometry: other,
+        router: &router_other,
+        shared_router: &shared_router_other,
+        ..w_ok
+    };
+    let w_q5_gate = Qwen4ExpMoeMetalWeights {
+        routed_gate: &q5_g.tensor,
+        ..w_ok
+    };
+    let w_q8_down = Qwen4ExpMoeMetalWeights {
+        routed_down: &q8_d.tensor,
+        ..w_ok
+    };
+    let tensor_expected = ctx.tensor_ops_status().is_available()
+        && crate::metal::moe_grouped_tensor_selected(&ctx)
+        && crate::env_flag::read_default_on("QWEN_A3B_EXPERT_PREFILL_TENSOR");
+    with_stages(&Stage::ALL, || {
+        assert_eq!(
+            prefill_tensor_roles(&ctx, w_ok, 2048),
+            [tensor_expected, tensor_expected]
+        );
+        assert_eq!(
+            prefill_tensor_roles(&ctx, w_other_geom, 2048),
+            [false, false]
+        );
+        assert_eq!(prefill_tensor_roles(&ctx, w_q5_gate, 2048), [false, false]);
+        assert_eq!(prefill_tensor_roles(&ctx, w_q8_down, 2048), [false, false]);
+        assert_eq!(prefill_tensor_roles(&ctx, w_ok, 511), [false, false]);
+        assert_eq!(prefill_tensor_roles(&ctx, w_ok, 2049), [false, false]);
+    });
+    with_stages(&[Stage::DecodeDownQ6k], || {
+        assert_eq!(prefill_tensor_roles(&ctx, w_ok, 2048), [false, false]);
+    });
+}
+
+#[test]
+fn a3b_prefill_tensor_matches_generic_at_released_geometry() {
+    use GgmlType::{Q4_K, Q5_K, Q6_K};
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    if !ctx.tensor_ops_status().is_available()
+        || !crate::metal::moe_grouped_tensor_selected(&ctx)
+        || !crate::env_flag::read_default_on("QWEN_A3B_EXPERT_PREFILL_TENSOR")
+    {
+        return;
+    }
+    const TOKENS: usize = 512;
+    let router: Vec<f32> = (0..H * E).map(|i| unit(199, i as u64) * 0.05).collect();
+    let fixture = Fixture::new(ctx, &router);
+    let ctx = &fixture.ctx;
+    let q4 = (
+        Bank::new(ctx, Q4_K, H, F, 201),
+        Bank::new(ctx, Q4_K, H, F, 202),
+    );
+    let down5 = Bank::new(ctx, Q5_K, F, H, 203);
+    let down6 = Bank::new(ctx, Q6_K, F, H, 204);
+    let x: Vec<f32> = (0..TOKENS * H).map(|i| unit(299, i as u64) * 0.5).collect();
+    let x_gpu = MetalTensor::from_bytes(
+        ctx,
+        bytemuck::cast_slice(&x),
+        vec![H as u64, TOKENS as u64],
+        GgmlType::F32,
+    )
+    .unwrap();
+    let scratch = Qwen4ExpMoePackedMotorScratch::new(ctx, geometry(), TOKENS).unwrap();
+    let run_packed = |weights,
+                      stages: &[Stage]|
+     -> (std::collections::BTreeSet<String>, Vec<f32>) {
+        with_stages(stages, || {
+            let command = ctx.queue.commandBuffer().unwrap();
+            let encoder = KernelEncoder::begin(&command);
+            crate::metal::dispatch_census_begin();
+            let output = unsafe {
+                encode_qwen4exp_moe_packed_motor(ctx, &encoder, &x_gpu, weights, &scratch, TOKENS)
+                    .unwrap()
+            };
+            let census = crate::metal::dispatch_census_take();
+            encoder.end();
+            command.commit();
+            crate::metal::wait_completed(&command).unwrap();
+            let kernels = census.into_iter().map(|r| r.kernel).collect();
+            (kernels, read_f32(&output))
+        })
+    };
+    for (label, down) in [
+        ("Q4_K gate/up + Q5_K down", &down5),
+        ("Q4_K gate/up + Q6_K down", &down6),
+    ] {
+        let weights = fixture.weights(&q4.0, &q4.1, down);
+        let (generic_kernels, generic_out) = run_packed(weights, &[]);
+        let (tensor_kernels, tensor_out) = run_packed(weights, &[Stage::PrefillTensor]);
+        assert_ne!(
+            tensor_kernels, generic_kernels,
+            "{label}: tensor tile must change dispatched prefill kernels"
+        );
+        let diff = rel_l2_f32(label, &tensor_out, &generic_out);
+        let max_abs = crate::compare::report_max_abs_diff_f32(&tensor_out, &generic_out);
+        assert!(max_abs.is_finite());
+        assert!(
+            diff <= 5e-3,
+            "{label}: tensor vs generic rel_l2 {diff:.3e} > 5e-3 (max_abs {max_abs:.3e})"
+        );
+    }
 }
 
 #[test]

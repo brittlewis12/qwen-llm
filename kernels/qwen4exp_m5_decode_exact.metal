@@ -8,19 +8,6 @@ struct q8_m5_args {
     uint n_out;
 };
 
-struct q8_m5_x2_args {
-    uint n_in;
-    uint n0;
-    uint n1;
-};
-
-struct q8_m5_x3_args {
-    uint n_in;
-    uint n0;
-    uint n1;
-    uint n2;
-};
-
 inline float q8_m5_dot8_exact(
         device const uchar * blk,
         ushort il,
@@ -44,67 +31,12 @@ inline float q8_m5_dot8_exact(
     return sumq * float(dh[0]);
 }
 
-inline void q8_m5_row_exact(
-        device const uchar * rw,
-        device const float * x,
-        device float * y_out,
-        uint nb,
-        ushort lane) {
-    const ushort ix = lane / 4;
-    const ushort il = lane % 4;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    if (nb == 16u) {
-        const uint ib0 = ix;
-        const uint ib1 = 8u + ix;
-        const float4 x0a = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul);
-        const float4 x0b = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul + 4ul);
-        const float4 x1a = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul);
-        const float4 x1b = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul + 4ul);
-        s0 += q8_m5_dot8_exact(rw + ulong(ib0) * 34ul, il, x0a, x0b);
-        s1 += q8_m5_dot8_exact(rw + ulong(ib1) * 34ul, il, x1a, x1b);
-    } else {
-        for (uint base = 0; base < nb; base += 32u) {
-            const uint ib0 = base + ix;
-            const uint ib1 = base + 8u + ix;
-            const uint ib2 = base + 16u + ix;
-            const uint ib3 = base + 24u + ix;
-            if (ib0 < nb) {
-                const float4 xa = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul);
-                const float4 xb = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul + 4ul);
-                s0 += q8_m5_dot8_exact(rw + ulong(ib0) * 34ul, il, xa, xb);
-            }
-            if (ib1 < nb) {
-                const float4 xa = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul);
-                const float4 xb = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul + 4ul);
-                s1 += q8_m5_dot8_exact(rw + ulong(ib1) * 34ul, il, xa, xb);
-            }
-            if (ib2 < nb) {
-                const float4 xa = *(device const float4 *)(x + ulong(ib2) * 32ul + ulong(il) * 8ul);
-                const float4 xb = *(device const float4 *)(x + ulong(ib2) * 32ul + ulong(il) * 8ul + 4ul);
-                s2 += q8_m5_dot8_exact(rw + ulong(ib2) * 34ul, il, xa, xb);
-            }
-            if (ib3 < nb) {
-                const float4 xa = *(device const float4 *)(x + ulong(ib3) * 32ul + ulong(il) * 8ul);
-                const float4 xb = *(device const float4 *)(x + ulong(ib3) * 32ul + ulong(il) * 8ul + 4ul);
-                s3 += q8_m5_dot8_exact(rw + ulong(ib3) * 34ul, il, xa, xb);
-            }
-        }
-    }
-    const float p0 = simd_sum(s0);
-    const float p1 = simd_sum(s1);
-    const float p2 = (nb > 16u) ? simd_sum(s2) : 0.0f;
-    const float p3 = (nb > 24u) ? simd_sum(s3) : 0.0f;
-    const float v = (lane == 0) ? p0 : ((lane == 1) ? p1 : ((lane == 2) ? p2 : ((lane == 3) ? p3 : 0.0f)));
-    const float total = simd_sum(v);
-    if (lane == 0) {
-        *y_out = total;
-    }
-}
-
-// Zero-barrier exact 4-stripe Q8_0 mat-vec: 1 SIMDgroup per row, 4 SIMDgroups
-// (128 threads) per threadgroup, vectorized packed_ushort4/float4 loads.
+// Concurrency-preserving exact Q8_0 mat-vec for M5: keeps incumbent NR=2,
+// NSG=4, grid=ceil(N/2) so causal waves retain full overlap and 80-core grid
+// occupancy, while replacing 8 scalar byte loads and 2 barriers with
+// packed_ushort4/float4 loads and a single barrier.
 [[max_total_threads_per_threadgroup(128)]]
-kernel void kernel_mat_vec_q8_0_m5_sg1_r1_t128(
+kernel void kernel_mat_vec_q8_0_m5_nsg4_r2_1bar(
         constant q8_m5_args & args [[buffer(0)]],
         device const uchar * weight [[buffer(1)]],
         device const float * x [[buffer(2)]],
@@ -112,61 +44,83 @@ kernel void kernel_mat_vec_q8_0_m5_sg1_r1_t128(
         uint tg [[threadgroup_position_in_grid]],
         ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * 4u + uint(sg);
+    threadgroup float shmem[8];
+    const uint nb = args.n_in / 32u;
+    const uint first_row = tg * 2u;
+    if (first_row >= args.n_out) return;
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    const uint ib0 = uint(sg) * 8u + ix;
+    const ulong row_stride = ulong(nb) * 34ul;
+    device const uchar * row0 = weight + ulong(first_row) * row_stride;
+    device const float * xb = x + ulong(ib0) * 32ul + ulong(il) * 8ul;
+    const bool has_row1 = (first_row + 1u) < args.n_out;
+
+    float sumf0 = 0.0f;
+    float sumf1 = 0.0f;
+    for (uint ib = ib0; ib < nb; ib += 32u) {
+        const float4 x0 = *(device const float4 *)(xb);
+        const float4 x1 = *(device const float4 *)(xb + 4);
+        sumf0 += q8_m5_dot8_exact(row0 + ulong(ib) * 34ul, il, x0, x1);
+        if (has_row1) {
+            sumf1 += q8_m5_dot8_exact(row0 + row_stride + ulong(ib) * 34ul, il, x0, x1);
+        }
+        xb += 32ul * 32ul;
+    }
+
+    const float s0 = simd_sum(sumf0);
+    const float s1 = simd_sum(sumf1);
+    if (lane == 0) {
+        shmem[sg] = s0;
+        shmem[4 + sg] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float t0 = simd_sum(lane < 4 ? shmem[lane] : 0.0f);
+        const float t1 = simd_sum(lane < 4 ? shmem[4 + lane] : 0.0f);
+        if (lane == 0) {
+            y[first_row] = t0;
+            if (has_row1) y[first_row + 1u] = t1;
+        }
+    }
+}
+
+// Zero-barrier exact Q8_0 mat-vec for K=512 (nb=16, 2 active stripes):
+// keeps incumbent grid=ceil(N/2) with 2 SIMDgroups/TG (64 threads) so zero
+// threads are idle while preserving exact 2-stripe LCPP reduction order.
+[[max_total_threads_per_threadgroup(64)]]
+kernel void kernel_mat_vec_q8_0_m5_k512_sg1_t64(
+        constant q8_m5_args & args [[buffer(0)]],
+        device const uchar * weight [[buffer(1)]],
+        device const float * x [[buffer(2)]],
+        device float * y [[buffer(3)]],
+        uint tg [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 2u + uint(sg);
     if (row >= args.n_out) return;
-    const uint nb = args.n_in / 32u;
-    q8_m5_row_exact(weight + ulong(row) * ulong(nb) * 34ul, x, y + row, nb, lane);
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    const ulong row_stride = 16ul * 34ul;
+    device const uchar * rw = weight + ulong(row) * row_stride;
+    const uint ib0 = ix;
+    const uint ib1 = 8u + ix;
+    const float4 x0a = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul);
+    const float4 x0b = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul + 4ul);
+    const float4 x1a = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul);
+    const float4 x1b = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul + 4ul);
+    const float p0 = simd_sum(q8_m5_dot8_exact(rw + ulong(ib0) * 34ul, il, x0a, x0b));
+    const float p1 = simd_sum(q8_m5_dot8_exact(rw + ulong(ib1) * 34ul, il, x1a, x1b));
+    const float total = simd_sum((lane == 0) ? p0 : ((lane == 1) ? p1 : 0.0f));
+    if (lane == 0) {
+        y[row] = total;
+    }
 }
 
-// Fused two-output Q8_0 mat-vec sharing x (GDN qkv + gate) in one dispatch.
+// Concurrency-preserving exact shared SwiGLU Q8_0 for M5: keeps incumbent
+// NR=2, NSG=4, grid=ceil(N/2)=256, 1 barrier, packed_ushort4/float4 loads.
 [[max_total_threads_per_threadgroup(128)]]
-kernel void kernel_mat_vec_q8_0_m5_sg1_x2_t128(
-        constant q8_m5_x2_args & args [[buffer(0)]],
-        device const uchar * w0 [[buffer(1)]],
-        device const uchar * w1 [[buffer(2)]],
-        device const float * x [[buffer(3)]],
-        device float * y0 [[buffer(4)]],
-        device float * y1 [[buffer(5)]],
-        uint tg [[threadgroup_position_in_grid]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    const uint grow = tg * 4u + uint(sg);
-    if (grow >= args.n0 + args.n1) return;
-    const bool m1 = grow >= args.n0;
-    const uint row = m1 ? (grow - args.n0) : grow;
-    device const uchar * w = m1 ? w1 : w0;
-    device float * y = m1 ? y1 : y0;
-    const uint nb = args.n_in / 32u;
-    q8_m5_row_exact(w + ulong(row) * ulong(nb) * 34ul, x, y + row, nb, lane);
-}
-
-// Fused three-output Q8_0 mat-vec sharing x (QSA q + k + v) in one dispatch.
-[[max_total_threads_per_threadgroup(128)]]
-kernel void kernel_mat_vec_q8_0_m5_sg1_x3_t128(
-        constant q8_m5_x3_args & args [[buffer(0)]],
-        device const uchar * w0 [[buffer(1)]],
-        device const uchar * w1 [[buffer(2)]],
-        device const uchar * w2 [[buffer(3)]],
-        device const float * x [[buffer(4)]],
-        device float * y0 [[buffer(5)]],
-        device float * y1 [[buffer(6)]],
-        device float * y2 [[buffer(7)]],
-        uint tg [[threadgroup_position_in_grid]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    const uint grow = tg * 4u + uint(sg);
-    if (grow >= args.n0 + args.n1 + args.n2) return;
-    const uint m = grow < args.n0 ? 0u : (grow < args.n0 + args.n1 ? 1u : 2u);
-    const uint row = grow - (m == 0u ? 0u : (m == 1u ? args.n0 : args.n0 + args.n1));
-    device const uchar * w = m == 0u ? w0 : (m == 1u ? w1 : w2);
-    device float * y = m == 0u ? y0 : (m == 1u ? y1 : y2);
-    const uint nb = args.n_in / 32u;
-    q8_m5_row_exact(w + ulong(row) * ulong(nb) * 34ul, x, y + row, nb, lane);
-}
-
-// Zero-barrier exact 4-stripe shared SwiGLU Q8_0 (1 SIMDgroup/row, 4 SGs/TG).
-[[max_total_threads_per_threadgroup(128)]]
-kernel void kernel_shared_swiglu_q8_0_m5_sg1_t128(
+kernel void kernel_shared_swiglu_q8_0_m5_nsg4_r2_1bar(
         constant q8_m5_args & args [[buffer(0)]],
         device const uchar * gate_weight [[buffer(1)]],
         device const uchar * up_weight [[buffer(2)]],
@@ -175,56 +129,54 @@ kernel void kernel_shared_swiglu_q8_0_m5_sg1_t128(
         uint tg [[threadgroup_position_in_grid]],
         ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * 4u + uint(sg);
-    if (row >= args.n_out) return;
+    threadgroup float shmem[16];
     const uint nb = args.n_in / 32u;
+    const uint first_row = tg * 2u;
+    if (first_row >= args.n_out) return;
     const ushort ix = lane / 4;
     const ushort il = lane % 4;
+    const uint ib0 = uint(sg) * 8u + ix;
     const ulong row_stride = ulong(nb) * 34ul;
-    device const uchar * gr = gate_weight + ulong(row) * row_stride;
-    device const uchar * ur = up_weight + ulong(row) * row_stride;
-    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-    for (uint base = 0; base < nb; base += 32u) {
-        const uint ib0 = base + ix;
-        const uint ib1 = base + 8u + ix;
-        const uint ib2 = base + 16u + ix;
-        const uint ib3 = base + 24u + ix;
-        if (ib0 < nb) {
-            const float4 xa = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul);
-            const float4 xb = *(device const float4 *)(x + ulong(ib0) * 32ul + ulong(il) * 8ul + 4ul);
-            g0 += q8_m5_dot8_exact(gr + ulong(ib0) * 34ul, il, xa, xb);
-            u0 += q8_m5_dot8_exact(ur + ulong(ib0) * 34ul, il, xa, xb);
+    device const uchar * gr0 = gate_weight + ulong(first_row) * row_stride;
+    device const uchar * ur0 = up_weight + ulong(first_row) * row_stride;
+    device const float * xb = x + ulong(ib0) * 32ul + ulong(il) * 8ul;
+    const bool has_row1 = (first_row + 1u) < args.n_out;
+
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (uint ib = ib0; ib < nb; ib += 32u) {
+        const float4 x0 = *(device const float4 *)(xb);
+        const float4 x1 = *(device const float4 *)(xb + 4);
+        g0 += q8_m5_dot8_exact(gr0 + ulong(ib) * 34ul, il, x0, x1);
+        u0 += q8_m5_dot8_exact(ur0 + ulong(ib) * 34ul, il, x0, x1);
+        if (has_row1) {
+            g1 += q8_m5_dot8_exact(gr0 + row_stride + ulong(ib) * 34ul, il, x0, x1);
+            u1 += q8_m5_dot8_exact(ur0 + row_stride + ulong(ib) * 34ul, il, x0, x1);
         }
-        if (ib1 < nb) {
-            const float4 xa = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul);
-            const float4 xb = *(device const float4 *)(x + ulong(ib1) * 32ul + ulong(il) * 8ul + 4ul);
-            g1 += q8_m5_dot8_exact(gr + ulong(ib1) * 34ul, il, xa, xb);
-            u1 += q8_m5_dot8_exact(ur + ulong(ib1) * 34ul, il, xa, xb);
-        }
-        if (ib2 < nb) {
-            const float4 xa = *(device const float4 *)(x + ulong(ib2) * 32ul + ulong(il) * 8ul);
-            const float4 xb = *(device const float4 *)(x + ulong(ib2) * 32ul + ulong(il) * 8ul + 4ul);
-            g2 += q8_m5_dot8_exact(gr + ulong(ib2) * 34ul, il, xa, xb);
-            u2 += q8_m5_dot8_exact(ur + ulong(ib2) * 34ul, il, xa, xb);
-        }
-        if (ib3 < nb) {
-            const float4 xa = *(device const float4 *)(x + ulong(ib3) * 32ul + ulong(il) * 8ul);
-            const float4 xb = *(device const float4 *)(x + ulong(ib3) * 32ul + ulong(il) * 8ul + 4ul);
-            g3 += q8_m5_dot8_exact(gr + ulong(ib3) * 34ul, il, xa, xb);
-            u3 += q8_m5_dot8_exact(ur + ulong(ib3) * 34ul, il, xa, xb);
-        }
+        xb += 32ul * 32ul;
     }
-    const float gp0 = simd_sum(g0), gp1 = simd_sum(g1);
-    const float gp2 = (nb > 16u) ? simd_sum(g2) : 0.0f;
-    const float gp3 = (nb > 24u) ? simd_sum(g3) : 0.0f;
-    const float up0 = simd_sum(u0), up1 = simd_sum(u1);
-    const float up2 = (nb > 16u) ? simd_sum(u2) : 0.0f;
-    const float up3 = (nb > 24u) ? simd_sum(u3) : 0.0f;
-    const float gtot = simd_sum((lane == 0) ? gp0 : ((lane == 1) ? gp1 : ((lane == 2) ? gp2 : ((lane == 3) ? gp3 : 0.0f))));
-    const float utot = simd_sum((lane == 0) ? up0 : ((lane == 1) ? up1 : ((lane == 2) ? up2 : ((lane == 3) ? up3 : 0.0f))));
+
+    const float gs0 = simd_sum(g0);
+    const float gs1 = simd_sum(g1);
+    const float us0 = simd_sum(u0);
+    const float us1 = simd_sum(u1);
     if (lane == 0) {
-        y[row] = gtot / (1.0f + exp(-gtot)) * utot;
+        shmem[sg] = gs0;
+        shmem[4 + sg] = gs1;
+        shmem[8 + sg] = us0;
+        shmem[12 + sg] = us1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float gt0 = simd_sum(lane < 4 ? shmem[lane] : 0.0f);
+        const float gt1 = simd_sum(lane < 4 ? shmem[4 + lane] : 0.0f);
+        const float ut0 = simd_sum(lane < 4 ? shmem[8 + lane] : 0.0f);
+        const float ut1 = simd_sum(lane < 4 ? shmem[12 + lane] : 0.0f);
+        if (lane == 0) {
+            y[first_row] = gt0 / (1.0f + exp(-gt0)) * ut0;
+            if (has_row1) {
+                y[first_row + 1u] = gt1 / (1.0f + exp(-gt1)) * ut1;
+            }
+        }
     }
 }
 

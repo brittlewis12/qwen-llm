@@ -656,17 +656,14 @@ fn encode_gated_delta_net_inner(
 
     let geometry = workspace.geometry;
     let qwen4_geometry = geometry.hidden_size == 2048 && geometry.value_heads == 32;
-    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_x2(
+    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
         ctx,
         enc,
         weights.qkv,
-        weights.gate,
         input,
         &workspace.qkv,
-        &workspace.gate,
         geometry.hidden_size,
         geometry.conv_width(),
-        geometry.value_width(),
         qwen4_geometry,
     )? {
         crate::qwen4exp_metal::q8_decode::project(
@@ -679,6 +676,17 @@ fn encode_gated_delta_net_inner(
             geometry.conv_width(),
             qwen4_geometry,
         )?;
+    }
+    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
+        ctx,
+        enc,
+        weights.gate,
+        input,
+        &workspace.gate,
+        geometry.hidden_size,
+        geometry.value_width(),
+        qwen4_geometry,
+    )? {
         crate::qwen4exp_metal::q8_decode::project(
             ctx,
             enc,

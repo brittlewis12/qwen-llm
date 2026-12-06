@@ -539,6 +539,13 @@ pub(crate) struct SuiteArgs {
     /// Generation-only decode shapes. Accepts repeated flags or comma lists.
     #[arg(long = "tg", value_delimiter = ',')]
     pub(crate) tg: Vec<usize>,
+    /// How Qwen4 / Flash-Next (`qwen4exp`) `tg` rows decode: `gpu-loop` (default)
+    /// is the production GPU token loop `qwen run` and `qwen serve` use;
+    /// `sync` is the synchronous `forward_token` plus host logits copy the lane
+    /// measured before. Every record names its mode in `decode_mode`. Other
+    /// families time their production decode and refuse this flag.
+    #[arg(long, value_enum)]
+    pub(crate) decode_mode: Option<crate::family_bench::Qwen4ExpDecodeMode>,
     /// Context depths (llama-bench `-d`): each pp/tg row runs at every depth
     /// after an untimed fill of that many tokens. Accepts comma lists.
     #[arg(

@@ -372,6 +372,7 @@ pub(crate) fn run_suite_with_measurement(
         v41_ced_pair_schedule,
         pp,
         tg,
+        decode_mode,
         depth: depths,
         runs,
         no_warmup,
@@ -445,6 +446,12 @@ pub(crate) fn run_suite_with_measurement(
             prefill_chunk,
         )?;
     }
+    ensure!(
+        decode_mode.is_none() || family == ModelFamily::Qwen4Exp,
+        "--decode-mode applies to the qwen4exp family (Qwen4 and Flash-Next); {} times its production decode",
+        family.record_label()
+    );
+    let qwen4exp_decode = decode_mode.unwrap_or_default();
     let v41_prefill_execution = if family == ModelFamily::DeepSeekV41 && !v41_ced_pair {
         crate::family_options::v41_prefill_execution_from_env()?
     } else {
@@ -454,7 +461,7 @@ pub(crate) fn run_suite_with_measurement(
     let power = capture_power_snapshot();
     crate::text_log!(
         json_mode,
-        "[suite] family={} model={} pp={:?} tg={:?} depth={:?} runs={} warmup={} seed={}",
+        "[suite] family={} model={} pp={:?} tg={:?} depth={:?} runs={} warmup={} seed={}{}",
         family.record_label(),
         model.display(),
         pp,
@@ -463,6 +470,11 @@ pub(crate) fn run_suite_with_measurement(
         runs,
         if no_warmup { "skip" } else { "on" },
         seed,
+        if family == ModelFamily::Qwen4Exp {
+            format!(" decode_mode={}", qwen4exp_decode.label())
+        } else {
+            String::new()
+        },
     );
     crate::text_log!(
         json_mode,
@@ -589,6 +601,7 @@ pub(crate) fn run_suite_with_measurement(
                     extent,
                     v41_prefill_execution,
                     selected_plan,
+                    qwen4exp_decode,
                     &mut |bench| {
                         if let Some(preweight) = &paired_preweight {
                             let rows = crate::v41_ced_pair::run(

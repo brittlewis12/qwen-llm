@@ -33,6 +33,28 @@ use qwen_llm::qwen4exp_runtime::{
 /// encoders. Stage or dispatch profiling takes priority. Read per step.
 const V41_DECODE_TIMING_ENV: &str = "QWEN_V41_DECODE_TIMING";
 
+/// How `tg` rows of the Qwen4 / Flash-Next family (`qwen4exp`) decode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Qwen4ExpDecodeMode {
+    /// The production GPU token loop `qwen run` and `qwen serve` use: GPU-side
+    /// sampling and PLE inputs, token N+1 encoded while token N runs.
+    #[default]
+    GpuLoop,
+    /// One synchronous `forward_token` per step with a host logits copy
+    /// (CPU encode, wait and copy on the critical path): the series measured
+    /// before the GPU loop became the default, kept for comparison.
+    Sync,
+}
+
+impl Qwen4ExpDecodeMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::GpuLoop => "gpu_token_loop+gpu_sampling",
+            Self::Sync => "forward_token+logits_copy",
+        }
+    }
+}
+
 /// What one family's timed calls executed, recorded on every row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FamilySemantics {
@@ -54,6 +76,21 @@ pub(crate) trait FamilyBench {
     /// One step through the production generated-token path, including its
     /// logits copy.
     fn decode(&mut self, id: u32) -> Result<()>;
+    /// Untimed setup before a timed run of decode steps whose first synthetic
+    /// token is `first`. Default: none.
+    fn prepare_decode(&mut self, _first: u32) -> Result<()> {
+        Ok(())
+    }
+    /// The timed run of `ids.len()` decode steps. Default: `decode` per id.
+    /// A family whose production path generates a whole run at once (the
+    /// qwen4exp GPU token loop) overrides this; its tokens are the model's own
+    /// greedy continuation, so `ids` only sets the step count.
+    fn decode_run(&mut self, ids: &[u32]) -> Result<()> {
+        for &id in ids {
+            self.decode(id)?;
+        }
+        Ok(())
+    }
     /// Labels for the most recent prefill and decode calls.
     fn semantics(&self) -> FamilySemantics;
     fn prefill_report(&self) -> Option<qwen_llm::deepseek_v41::forward::PrefillReport> {
@@ -130,7 +167,16 @@ pub(crate) fn with_family_bench<R>(
     v41_prefill_execution: PrefillExecution,
     body: &mut dyn FnMut(&mut dyn FamilyBench) -> Result<R>,
 ) -> Result<R> {
-    with_family_bench_planned(family, ctx, gguf, extent, v41_prefill_execution, None, body)
+    with_family_bench_planned(
+        family,
+        ctx,
+        gguf,
+        extent,
+        v41_prefill_execution,
+        None,
+        Qwen4ExpDecodeMode::default(),
+        body,
+    )
 }
 
 pub(crate) fn with_family_bench_planned<R>(
@@ -140,6 +186,7 @@ pub(crate) fn with_family_bench_planned<R>(
     extent: FamilyBenchExtent,
     v41_prefill_execution: PrefillExecution,
     cold: Option<&qwen_llm::deepseek_v41::forward::ColdPrefillPlan>,
+    qwen4exp_decode: Qwen4ExpDecodeMode,
     body: &mut dyn FnMut(&mut dyn FamilyBench) -> Result<R>,
 ) -> Result<R> {
     match family {
@@ -403,11 +450,24 @@ pub(crate) fn with_family_bench_planned<R>(
             let runner = loaded
                 .create_runner(ctx)
                 .context("bind Flash-Next execution graph")?;
+            if qwen4exp_decode == Qwen4ExpDecodeMode::GpuLoop {
+                ensure!(
+                    runner.gpu_token_loop_enabled(),
+                    "the GPU token loop is disabled (QWEN4EXP_GPU_TOKEN_LOOP=0); \
+                     pass --decode-mode sync to time the synchronous path"
+                );
+                ensure!(
+                    std::env::var_os("QWEN_FN_DECODE_DISPATCHES").is_none(),
+                    "QWEN_FN_DECODE_DISPATCHES profiles single synchronous tokens; \
+                     pass --decode-mode sync"
+                );
+            }
             let mut bench = Qwen4ExpBench {
                 ctx,
                 runner,
                 vocab: config.vocab_size as usize,
                 last_prefill_mode: "none",
+                decode_mode: qwen4exp_decode,
             };
             body(&mut bench)
         }
@@ -796,6 +856,20 @@ struct Qwen4ExpBench<'ctx, 'model, 'gguf> {
     runner: Qwen4ExpTextRunner<'ctx, 'model, 'gguf>,
     vocab: usize,
     last_prefill_mode: &'static str,
+    decode_mode: Qwen4ExpDecodeMode,
+}
+
+/// The sampler `qwen run -t 0` builds, as `fn_solo_bounds` uses for the loop.
+fn qwen4exp_greedy_sampler() -> Result<qwen_llm::sampling::Sampler> {
+    Ok(qwen_llm::sampling::Sampler::new(
+        qwen_llm::sampling::SamplingConfig {
+            temperature: 0.,
+            top_k: 1,
+            top_p: 1.0,
+            min_p: 0.,
+            seed: 1,
+        },
+    )?)
 }
 
 impl FamilyBench for Qwen4ExpBench<'_, '_, '_> {
@@ -881,10 +955,42 @@ impl FamilyBench for Qwen4ExpBench<'_, '_, '_> {
         std::hint::black_box(logits);
         Ok(())
     }
+    /// GPU-loop rows continue from the logits the previous step left. At
+    /// depth 0 there are none, so one untimed token starts the context (the
+    /// synchronous mode feeds its first synthetic token inside the timed run).
+    fn prepare_decode(&mut self, first: u32) -> Result<()> {
+        if self.decode_mode == Qwen4ExpDecodeMode::GpuLoop && self.runner.next_position() == 0 {
+            std::hint::black_box(self.runner.forward_token(first)?.to_vec());
+        }
+        Ok(())
+    }
+    fn decode_run(&mut self, ids: &[u32]) -> Result<()> {
+        if self.decode_mode == Qwen4ExpDecodeMode::Sync {
+            for &id in ids {
+                self.decode(id)?;
+            }
+            return Ok(());
+        }
+        // `n` forwarded tokens take `n + 1` sampled ones: the first comes from
+        // the logits already in place, the last is never forwarded. No stop
+        // tokens, so a run always completes.
+        let mut sampler = qwen4exp_greedy_sampler()?;
+        let stats = self
+            .runner
+            .generate_gpu_tokens(&mut sampler, ids.len() + 1, &[], |_| true)?;
+        ensure!(
+            stats.forwarded_tokens == ids.len() && !stats.stopped_on_eos,
+            "GPU token loop forwarded {} of {} tokens (eos={})",
+            stats.forwarded_tokens,
+            ids.len(),
+            stats.stopped_on_eos
+        );
+        Ok(())
+    }
     fn semantics(&self) -> FamilySemantics {
         FamilySemantics {
             prefill_mode: self.last_prefill_mode,
-            decode_mode: "forward_token+logits_copy",
+            decode_mode: self.decode_mode.label(),
             prefill_chunk: None,
         }
     }
@@ -1201,10 +1307,9 @@ pub(crate) fn run_family_tg_row(
                 eprintln!("[bench-depth-prefill] {}", serde_json::to_string(&report)?);
             }
         }
+        bench.prepare_decode(ids[0])?;
         let t0 = Instant::now();
-        for &id in &ids {
-            bench.decode(id)?;
-        }
+        bench.decode_run(&ids)?;
         Ok(t0.elapsed().as_secs_f64() * 1e3)
     };
     if !no_warmup {
@@ -1871,5 +1976,104 @@ mod tests {
         };
         assert_eq!(parse(&[]), vec![0]);
         assert_eq!(parse(&["-d", "0,8192,32768"]), vec![0, 8192, 32768]);
+    }
+
+    /// Records the order of the tg harness's calls.
+    struct HookBench {
+        calls: Vec<String>,
+        run_override: bool,
+    }
+
+    impl FamilyBench for HookBench {
+        fn vocab_size(&self) -> usize {
+            100
+        }
+        fn begin_rep(&mut self) -> Result<()> {
+            self.calls.push("begin".into());
+            Ok(())
+        }
+        fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+            self.calls.push(format!("prefill {}", ids.len()));
+            Ok(())
+        }
+        fn decode(&mut self, _id: u32) -> Result<()> {
+            self.calls.push("decode".into());
+            Ok(())
+        }
+        fn prepare_decode(&mut self, _first: u32) -> Result<()> {
+            self.calls.push("prepare".into());
+            Ok(())
+        }
+        fn decode_run(&mut self, ids: &[u32]) -> Result<()> {
+            if self.run_override {
+                self.calls.push(format!("run {}", ids.len()));
+                return Ok(());
+            }
+            for &id in ids {
+                self.decode(id)?;
+            }
+            Ok(())
+        }
+        fn semantics(&self) -> FamilySemantics {
+            FamilySemantics {
+                prefill_mode: "none",
+                decode_mode: Qwen4ExpDecodeMode::GpuLoop.label(),
+                prefill_chunk: None,
+            }
+        }
+    }
+
+    #[test]
+    fn tg_rows_prepare_once_then_time_one_decode_run_and_record_its_mode() {
+        let mut bench = HookBench {
+            calls: Vec::new(),
+            run_override: true,
+        };
+        let row = run_family_tg_row(&mut bench, &v41_row_context(), 5, 3, 1, true, 7).unwrap();
+        assert_eq!(
+            bench.calls,
+            ["begin", "prefill 3", "prepare", "run 5"],
+            "one untimed prepare, then one timed run of every step"
+        );
+        assert_eq!(row.decode_mode, Some("gpu_token_loop+gpu_sampling"));
+        // Families without a whole-run path keep the per-token loop.
+        let mut bench = HookBench {
+            calls: Vec::new(),
+            run_override: false,
+        };
+        run_family_tg_row(&mut bench, &v41_row_context(), 3, 0, 1, true, 7).unwrap();
+        assert_eq!(
+            bench.calls,
+            ["begin", "prepare", "decode", "decode", "decode"]
+        );
+    }
+
+    #[test]
+    fn qwen4exp_decode_mode_defaults_to_the_gpu_loop_and_names_both_modes() {
+        assert_eq!(Qwen4ExpDecodeMode::default(), Qwen4ExpDecodeMode::GpuLoop);
+        assert_eq!(
+            Qwen4ExpDecodeMode::GpuLoop.label(),
+            "gpu_token_loop+gpu_sampling"
+        );
+        assert_eq!(
+            Qwen4ExpDecodeMode::Sync.label(),
+            "forward_token+logits_copy"
+        );
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["suite", "-m", "model.gguf", "--tg", "128"];
+            argv.extend_from_slice(extra);
+            crate::args::SuiteArgs::try_parse_from(argv)
+        };
+        assert_eq!(parse(&[]).unwrap().decode_mode, None);
+        assert_eq!(
+            parse(&["--decode-mode", "sync"]).unwrap().decode_mode,
+            Some(Qwen4ExpDecodeMode::Sync)
+        );
+        assert_eq!(
+            parse(&["--decode-mode", "gpu-loop"]).unwrap().decode_mode,
+            Some(Qwen4ExpDecodeMode::GpuLoop)
+        );
+        assert!(parse(&["--decode-mode", "pipelined"]).is_err());
     }
 }

@@ -6,6 +6,23 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M5 Routed Expert Tensor Tile (Negative Result — Removed)
+
+- Qwen4-35B-A3B UD-Q4_K_XL, Apple M5 Ultra, tested geometry-predicate routing
+  (`H2048 / F512 / E256 / top-8`) for the Metal 4 A3B expert tensor tile on
+  `qwen4exp` packed prefill (rebased onto `main` `ef96c2106`), then **removed**
+  after failing the `v4` quality bar.
+- Unit tests on M5 passed (`qwen4exp_moe` 39/39, `metal_forward::prefill_gemm`
+  12/12). On 2,048-row `QWEN4EXP_PACKED_PREFILL_PROFILE=1` (`observer_accepted=true`),
+  `command_gpu_ms` dropped `903.80 -> 845.58 ms` (**`-58.22 ms` / `-6.44%`**,
+  `2258.33 -> 2413.28 tok/s`, load `5.19`).
+- **Quality (rejected):** `qwen4_prefill_a3b_expert_tensor_quality` passed `v3`
+  (`4,308` tokens: `dNLL = -0.000457`, `mean_kl = 0.009524`, `0` exact rows)
+  but **failed `v4`** (`3,941` tokens: `mean_nll` `4.848097 -> 4.899556`,
+  **`dNLL = +0.051460`**, **`mean_kl = 0.183249`**, `0` exact rows; bar
+  `|dNLL| <= 0.005`, `mean_kl <= 0.01`). Separate-process A-B-B-A was skipped.
+  [Quality and profile packet](bench/2026-12-06-qwen4-m5-expert-tile.md).
+
 ## 2026-12-06 - Qwen4 M4 Long-Prompt Prefill: Exact-Order Q16 Selected QSA (Value, Logits, Shallow Index Reuse), Bitwise, +17.6% to +23.1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 16Q/2KV/D256), M4 Max (128 GB, macOS 15,

@@ -419,3 +419,124 @@ fn qsa_selector_widths_preserve_cpu_ids_ties_errors_and_guards() {
         guards(&vt);
     }
 }
+
+#[test]
+fn qwen4_shallow_index_reuse_matches_incumbent_bits_and_keeps_flash_next_gate() {
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    if ctx.tensor_ops_status().is_available() {
+        return;
+    }
+    const Q: usize = 32;
+    for start in [2051usize, 6144] {
+        let capacity = (start + Q) / 4 + 5;
+        let mut seed = 0x55aa_1234_9988_7766u64 ^ start as u64;
+        let q: Vec<f32> = (0..512 * Q).map(|_| next(&mut seed)).collect();
+        let k: Vec<half::f16> = (0..128 * capacity)
+            .map(|_| half::f16::from_f32(next(&mut seed) * 0.5))
+            .collect();
+        let qt = guarded(
+            &ctx,
+            bytemuck::cast_slice(&q),
+            GgmlType::F32,
+            vec![128, 4, Q as u64],
+        );
+        let kt = guarded(
+            &ctx,
+            bytemuck::cast_slice(&k),
+            GgmlType::F16,
+            vec![128, capacity as u64],
+        );
+        let ref_s = guarded(
+            &ctx,
+            bytemuck::cast_slice(&vec![0x7fc00001u32; capacity * Q]),
+            GgmlType::F32,
+            vec![capacity as u64, Q as u64],
+        );
+        let ref_v = guarded(
+            &ctx,
+            bytemuck::cast_slice(&[-999i32; Q]),
+            GgmlType::I32,
+            vec![Q as u64],
+        );
+        let cand_s = guarded(
+            &ctx,
+            bytemuck::cast_slice(&vec![0x7fc00001u32; capacity * Q]),
+            GgmlType::F32,
+            vec![capacity as u64, Q as u64],
+        );
+        let cand_v = guarded(
+            &ctx,
+            bytemuck::cast_slice(&[-999i32; Q]),
+            GgmlType::I32,
+            vec![Q as u64],
+        );
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        // Flash-Next (qwen4_geometry=false) stays refused below 32K even when shallow flag is on.
+        with_shallow_m4_override(true, || {
+            assert!(
+                !try_encode_for_geometry(
+                    &ctx, &enc, &qt, &kt, &cand_s, &cand_v, start, Q, 4, capacity, false
+                )
+                .unwrap()
+            );
+        });
+        // Qwen4 refused when flag is off.
+        with_shallow_m4_override(false, || {
+            assert!(
+                !try_encode_for_geometry(
+                    &ctx, &enc, &qt, &kt, &cand_s, &cand_v, start, Q, 4, capacity, true
+                )
+                .unwrap()
+            );
+        });
+        // Reference incumbent kernel
+        let p_inc = ctx
+            .pipeline("kernel_qwen4exp_qsa_index_scores_packed_4x128_f16")
+            .unwrap();
+        enc.set_pipeline(&p_inc);
+        enc.set_bytes(
+            0,
+            &PackedScoreArgs {
+                start_position: start as u32,
+                query_count: Q as u32,
+                ratio: 4,
+                block_capacity: capacity as u32,
+            },
+        );
+        enc.set_tensor(1, &qt);
+        enc.set_tensor(2, &kt);
+        enc.set_tensor(3, &ref_s);
+        enc.set_tensor(4, &ref_v);
+        enc.dispatch(
+            MTLSize {
+                width: ((start + Q) / 4).div_ceil(8),
+                height: Q,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        // Candidate Qwen4 shallow reuse
+        with_shallow_m4_override(true, || {
+            assert!(
+                try_encode_for_geometry(
+                    &ctx, &enc, &qt, &kt, &cand_s, &cand_v, start, Q, 4, capacity, true
+                )
+                .unwrap()
+            );
+        });
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+        assert_eq!(bits(&ref_s), bits(&cand_s), "scores start={start}");
+        assert_eq!(bits(&ref_v), bits(&cand_v), "visible start={start}");
+        guards(&cand_s);
+        guards(&cand_v);
+    }
+}

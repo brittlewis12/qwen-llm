@@ -7,6 +7,36 @@ mod tests;
 /// Query reuse for Flash-Next selected QSA index scoring at >=8192 visible blocks and full 32-query bands. Default 32 on the tensor tier selects strict F32 tensor matmul with exact F16-to-F32 key staging and a different reduction order; 0 restores the incumbent. With QWEN_FN_SIMD_PREFILL_QSA on, non-tensor Apple devices default to 8; explicit 32 there keeps the incumbent. Values 4/8 select SIMD query reuse with the incumbent reduction order. No query narrowing or added GPU buffers. Other geometries/devices and unavailable PSOs retain the incumbent.
 const INDEX_QUERY_TILE_ENV: &str = "QWEN_FN_QSA_INDEX_QUERY_TILE";
 
+crate::env_flag!(
+    /// Extend exact SIMD index-score query reuse (index_reuse8_f32, unchanged F32 reduction order) on non-tensor Apple7+ devices to Qwen4 selected bands starting at >=512 visible blocks (2K+ depth). Flash-Next retains its 8192-block (32K) threshold. Set 0 for incumbent below 32K; QWEN_FN_QSA_INDEX_QUERY_TILE=0 and QWEN_FN_SIMD_PREFILL_QSA=0 retain priority.
+    default_off shallow_m4_flag,
+    "QWEN_FN_QSA_INDEX_REUSE_SHALLOW"
+);
+
+#[cfg(test)]
+thread_local! {
+    static SHALLOW_M4_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shallow_m4_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHALLOW_M4_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SHALLOW_M4_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn shallow_m4_enabled() -> bool {
+    let flag = shallow_m4_flag();
+    #[cfg(test)]
+    let flag = SHALLOW_M4_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
 fn configured_tile(ctx: &MetalContext) -> usize {
     static TILE: OnceLock<Option<usize>> = OnceLock::new();
     TILE.get_or_init(
@@ -45,6 +75,7 @@ pub(super) fn selector_threads(ctx: &MetalContext, capacity: usize, count: usize
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode(
     ctx: &MetalContext,
     enc: &KernelEncoder,
@@ -57,16 +88,41 @@ pub(super) fn try_encode(
     ratio: usize,
     capacity: usize,
 ) -> Result<bool, MetalError> {
+    try_encode_for_geometry(
+        ctx, enc, queries, keys, scores, visible, start, count, ratio, capacity, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_encode_for_geometry(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    queries: &MetalTensor,
+    keys: &MetalTensor,
+    scores: &MetalTensor,
+    visible: &MetalTensor,
+    start: usize,
+    count: usize,
+    ratio: usize,
+    capacity: usize,
+    qwen4_geometry: bool,
+) -> Result<bool, MetalError> {
     let tile = configured_tile(ctx);
     let Some(end) = start.checked_add(count) else {
         return Ok(false);
     };
+    let min_blocks =
+        if qwen4_geometry && !ctx.tensor_ops_status().is_available() && shallow_m4_enabled() {
+            512
+        } else {
+            8192
+        };
     if tile == 0
         || !super::prefill_reuse::simd_available(ctx)
         || (tile == 32 && !ctx.tensor_ops_status().is_available())
         || count != 32
         || ratio != 4
-        || end / ratio < 8192
+        || end / ratio < min_blocks
         || end / ratio > capacity
     {
         return Ok(false);

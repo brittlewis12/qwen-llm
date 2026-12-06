@@ -55,6 +55,21 @@ mod decode_prepare;
 mod decode_reuse;
 mod index_reuse;
 mod prefill_reuse;
+mod selected_q16;
+
+#[cfg(test)]
+pub(crate) fn with_selected_q16_overrides<R>(
+    value: bool,
+    logits: bool,
+    shallow_index: bool,
+    work: impl FnOnce() -> R,
+) -> R {
+    selected_q16::with_value_override(value, || {
+        selected_q16::with_logits_override(logits, || {
+            index_reuse::with_shallow_m4_override(shallow_index, work)
+        })
+    })
+}
 
 #[cfg(feature = "perf-ablations")]
 thread_local! { static DECODE_PRICE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
@@ -3407,6 +3422,7 @@ fn encode_selected_index_primitives(
         query_count,
         g.ratio,
         g.block_capacity(),
+        g.hidden_size == 2048 && g.query_heads == 16,
     )?;
     encode_select_blocks_tensors(
         ctx,
@@ -3492,26 +3508,51 @@ fn encode_selected_attention_packet(
         start_position,
         query_count,
     )?;
-    encode_attention_softmax_value_packed(
-        ctx,
-        enc,
-        query_gate_projection,
-        value_cache,
-        &views.token_ids,
-        &views.selected_count,
-        &views.selector_status,
-        &views.attention_logits,
-        attention,
-        scratch.geometry,
-        start_position,
-        query_count,
-        scratch.selected.as_ref().and_then(|selected| {
-            selected
-                .value_pipelines
-                .as_ref()
-                .map(|pipelines| (pipelines, &selected.attention_denominators))
-        }),
-    )?;
+    let q16_value_done = configured_qwen4exp_qsa_gqa4_value_enabled()
+        && scratch
+            .selected
+            .as_ref()
+            .map(|selected| {
+                selected_q16::try_encode_value(
+                    ctx,
+                    enc,
+                    query_gate_projection,
+                    value_cache,
+                    &views.token_ids,
+                    &views.selected_count,
+                    &views.selector_status,
+                    &views.attention_logits,
+                    attention,
+                    &selected.attention_denominators,
+                    scratch.geometry,
+                    start_position,
+                    query_count,
+                )
+            })
+            .transpose()?
+            .unwrap_or(false);
+    if !q16_value_done {
+        encode_attention_softmax_value_packed(
+            ctx,
+            enc,
+            query_gate_projection,
+            value_cache,
+            &views.token_ids,
+            &views.selected_count,
+            &views.selector_status,
+            &views.attention_logits,
+            attention,
+            scratch.geometry,
+            start_position,
+            query_count,
+            scratch.selected.as_ref().and_then(|selected| {
+                selected
+                    .value_pipelines
+                    .as_ref()
+                    .map(|pipelines| (pipelines, &selected.attention_denominators))
+            }),
+        )?;
+    }
     Ok(views)
 }
 
@@ -5365,6 +5406,7 @@ struct PackedScoreArgs {
     block_capacity: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_index_scores_packed(
     ctx: &MetalContext,
     enc: &KernelEncoder,
@@ -5376,8 +5418,9 @@ fn encode_index_scores_packed(
     query_count: usize,
     ratio: usize,
     block_capacity: usize,
+    qwen4_geometry: bool,
 ) -> Result<(), MetalError> {
-    if index_reuse::try_encode(
+    if index_reuse::try_encode_for_geometry(
         ctx,
         enc,
         queries,
@@ -5388,6 +5431,7 @@ fn encode_index_scores_packed(
         query_count,
         ratio,
         block_capacity,
+        qwen4_geometry,
     )? {
         return Ok(());
     }
@@ -6027,6 +6071,21 @@ fn encode_attention_logits_packed_gqa4(
     start_position: usize,
     query_count: usize,
 ) -> Result<(), MetalError> {
+    if selected_q16::try_encode_logits(
+        ctx,
+        enc,
+        query,
+        key_cache,
+        token_ids,
+        selected_count,
+        selector_status,
+        logits,
+        geometry,
+        start_position,
+        query_count,
+    )? {
+        return Ok(());
+    }
     const SLOTS_PER_THREADGROUP: usize = 32;
     let g = geometry;
     let heads_per_kv = g.query_heads / g.kv_heads;

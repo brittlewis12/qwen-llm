@@ -850,6 +850,14 @@ fn qwen4_prefill_router_tail_quality() {
     });
 }
 
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_prefill_selected_q16_quality() {
+    qwen4_prefill_gate_quality("selected_q16_exact", |candidate, work| {
+        crate::qwen4exp_qsa::with_selected_q16_overrides(candidate, candidate, candidate, work)
+    });
+}
+
 fn qwen4_prefill_gate_quality(
     lever: &str,
     scope: impl Fn(bool, &mut dyn FnMut() -> PacketResult<()>) -> PacketResult<()>,

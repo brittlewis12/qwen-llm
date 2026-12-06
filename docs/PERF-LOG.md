@@ -171,6 +171,30 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   `comparison_tripwire` 10/10, `docs/ENV.md` 872 knobs (no conflicts).
   [All 28 samples, load logs, cold-cache screen, 8K censuses, and rejected Q8_0 detail](bench/2026-12-06-qwen4-m5-decode-round2.md).
 
+## 2026-12-06 - Qwen4 Long Context: 64K And 128K Qualified (Needles 20/20, Prefill 1,096 / 1,034 tok/s), 256K And 512K Measured
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max 128 GB, main `116892cef`, release `qwen`, shared host (load 1.0
+  to 3.5, thermal 0 to 2). No engine change. Needles (v2 registry fixture, fact early/middle/late,
+  two records) at 32K, 64K, 128K x 6 each, plus one at 256K and one at 512K: **all 20 correct**.
+- **Prefill** (every sample in the packet): 32K **28.7 s (1,141 tok/s)**, 64K **59.8 s (1,096)**,
+  128K **126.8 s (1,034)**, 256K **284.0 s (923)**, 512K **713.4 s (735)**. No cliff, encode CPU
+  under 0.3%; t = 0.8434 N + 0.000967 N^2 s (N in K tokens) fits all five sizes within 1.3%.
+- **Decode** at depth (700-token serve turn): **84.4 tok/s at 40K, 81.6 at 73K, 75.2 at 139K, 63.2 at
+  270K** (+0.017 ms/token per 1K of context). Serve appends at depth reuse the live session exactly;
+  589 tokens cost 684 / 720 / 791 / 952 ms and 3,752 tokens 3,451 / 3,651 / 4,098 / 5,066 ms at
+  33K / 65K / 131K / 262K.
+- **Memory and admission:** session 21.2 KiB per token (1.26 / 1.90 / 3.19 / 5.77 / 10.93 / 21.24 GiB
+  at 32K to 1M); every capacity to the declared 1,048,576 admits, 2M and a missing
+  `--max-context-tokens` refuse cleanly. Peak footprint 3.35 (64K), 4.64 (128K), 7.22 (256K), 12.40
+  GiB (512K) over file-backed weights. Snapshots are the growing cost (1.4 / 2.8 / 5.6 GB per
+  checkpoint at 64K / 129K / 262K against an 8 GiB ladder budget); on this swap-starved host each 128K
+  and 256K capture evicts its predecessor (L35 relief), no denial, reuse unaffected.
+- **256K / 1M:** memory fits (1M: 54.5 GiB before scratch of 128 GB); time is the limit: the fit
+  extrapolates a **1M prefill to about 31 min** and decode to about 34 tok/s (extrapolated beyond 512K and
+  270K); snapshots need `QWEN_SERVE_CHECKPOINT_LADDER_MIB` above 8 GiB past about 400K tokens.
+  Not measured: M5, teacher-forced NLL at depth, multi-needle or reasoning recall.
+  [All samples, serve sessions, capacity table and limits](bench/2026-12-06-qwen4-long-context.md).
+
 ## 2026-12-06 - Qwen4 M4 Append Floor: Exact-Order F32 MMA For 2..511-Row HC Inject/GDN Controls/Router, Bitwise, -112 ms Per Short Append
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, base `90b16e4c6`, release binaries,

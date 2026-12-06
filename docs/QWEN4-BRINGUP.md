@@ -240,7 +240,8 @@ within ln 1.01 of serial on teacher-forced NLL (v3 -0.0036, v4 -0.0030
 nats on the M4; pooled -0.0074 on the M5), after keeping F32 activations in
 the two wide BF16 PLE projections (BF16 activation rounding there cost 0.07
 nats on v4; llama.cpp's own batched prefill moves v4 by 0.024). Needles at
-16K and 32K are recovered. Native batched decode matches each member's own
+16K and 32K are recovered, and at 64K and 128K (early, middle and late, two fixtures, 12 of 12 on M4) and once
+each at 256K and 512K ([long-context packet](bench/2026-12-06-qwen4-long-context.md)). Native batched decode matches each member's own
 singleton decode up to reduction order, and concurrent serve output equals
 solo output at temperature 0.
 
@@ -260,11 +261,16 @@ Next:
   Measured reference (M): Qwen3.6-35B-A3B UD-Q4_K_M tg128 112.6 tok/s on
   M4 Max and 169.9 on M5 Ultra (PERF-LOG).
 - Extensions, each decided separately:
-  - Long context (H): F16 K/V is 20 KiB per token and compressed index keys
+  - Long context (M): F16 K/V is 20 KiB per token and compressed index keys
     0.625 KiB, 20.6 GiB at 1M tokens, plus 63 MiB of GDN and PLE state. With
     shard 1 (23.0 GiB) and GPU PLE banks (10.7 GiB), a 1M session needs about
-    54 GiB before scratch: a 128 GB machine, not a 64 GB one. Qualify 32K,
-    then 128K, then larger.
+    54 GiB before scratch: a 128 GB machine, not a 64 GB one (measured: session
+    21.2 GiB, admitted at 1M on the M4 Max). 64K and 128K are qualified on the M4:
+    needles 12 of 12, prefill 1,096 and 1,034 tok/s, decode 81.6 and 75.2 tok/s
+    at 73K and 139K; 256K and 512K needles pass once each (prefill 923 and 735
+    tok/s). A 1M prefill extrapolates to about 31 minutes; snapshots need a
+    larger ladder budget past about 400K tokens. M5 and quality beyond needles
+    (teacher-forced NLL, multi-needle) remain open.
   - MTP: the head is in-file. The economics in
     [the Flash-Next MTP audit](bench/2026-11-09-fn-mtp/README.md) need redoing
     for this smaller, more dispatch-bound model.

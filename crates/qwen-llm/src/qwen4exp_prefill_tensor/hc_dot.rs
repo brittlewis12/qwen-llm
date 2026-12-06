@@ -28,46 +28,6 @@ pub(super) fn try_encode(
     {
         return Ok(false);
     }
-    encode_checked(ctx, enc, w, x, y, k, n, m)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_encode_qwen4_m5(
-    ctx: &MetalContext,
-    enc: &KernelEncoder,
-    w: &MetalTensor,
-    x: &MetalTensor,
-    y: &MetalTensor,
-    k: usize,
-    n: usize,
-    m: usize,
-) -> Result<bool, MfError> {
-    if !enabled()
-        || !(ctx.tensor_ops_status().is_available()
-            || ctx
-                .device
-                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10))
-        || w.dtype != GgmlType::F32
-        || !(512..=2048).contains(&m)
-        || (k, n) != (8192, 4)
-        || [w, x, y].iter().any(|t| !t.offset.is_multiple_of(16))
-    {
-        return Ok(false);
-    }
-    encode_checked(ctx, enc, w, x, y, k, n, m)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_checked(
-    ctx: &MetalContext,
-    enc: &KernelEncoder,
-    w: &MetalTensor,
-    x: &MetalTensor,
-    y: &MetalTensor,
-    k: usize,
-    n: usize,
-    m: usize,
-) -> Result<bool, MfError> {
     let name = if m.is_multiple_of(4) {
         "kernel_qwen4exp_hc_inject_dot4_f32"
     } else {

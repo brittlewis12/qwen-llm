@@ -10,8 +10,8 @@ crate::env_flag!(
     "QWEN_FN_M4_QSA_INDEX_MMA"
 );
 crate::env_flag!(
-    /// Qwen4 QSA BF16 index projections (K=2048, N=128 or 512) on Apple10 / tensor-capable GPUs: full-F32 SIMD matrix operations at M512..2048, including partial tiles. BF16 weights widen exactly to F32; F32 activations and accumulation retain the selector-state precision contract. Flash-Next (K=2560) and M4 untouched. Default off; set 1 to enable. QWEN_FN_M4_QSA_INDEX_MMA=0 retains priority.
-    default_off m5_flag,
+    /// Default-on Qwen4 QSA BF16 index projections (K=2048, N=128 or 512) on Apple10 / tensor-capable GPUs: full-F32 SIMD matrix operations at M512..2048, including partial tiles. BF16 weights widen exactly to F32; F32 activations and accumulation retain the selector-state precision contract (bitwise identical on v3/v4). Flash-Next (K=2560) and M4 untouched. Set 0 for incumbent BF16/F32 matmul on M5; QWEN_FN_M4_QSA_INDEX_MMA=0 retains priority.
+    default_on m5_flag,
     "QWEN_FN_M5_QSA_INDEX_MMA"
 );
 #[cfg(test)]

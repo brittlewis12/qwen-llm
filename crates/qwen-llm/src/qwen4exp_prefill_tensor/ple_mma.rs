@@ -13,8 +13,8 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
-    /// Qwen4 packed PLE BF16 projections (K=2048) on Apple10 / tensor-capable GPUs: full-F32 SIMD matrix operations for 512..2048 input rows, including partial tiles. BF16 weights widen exactly; activations and accumulations remain F32. Flash-Next and M4 untouched. Default off; set 1 to enable. QWEN_FN_M4_PLE_F32_MMA=0 retains priority.
-    default_off m5_flag,
+    /// Default-on Qwen4 packed PLE BF16 projections (K=2048) on Apple10 / tensor-capable GPUs: full-F32 SIMD matrix operations for 512..2048 input rows, including partial tiles. BF16 weights widen exactly; activations and accumulations remain F32 (bitwise identical on v3/v4). Flash-Next and M4 untouched. Set 0 for incumbent BF16/F32 matmul on M5; QWEN_FN_M4_PLE_F32_MMA=0 retains priority.
+    default_on m5_flag,
     "QWEN_FN_M5_PLE_MMA"
 );
 

@@ -22,8 +22,8 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
-    /// Exact-order Qwen4 Q16/KV2/D256 selected-prefill value (`d64_sg1_p4`) and logits (`gqa8_s16_b4`) on Apple10 / tensor-capable GPUs: enables the exact-order Q16 kernels (bitwise identical to GQA4) while retaining M5's TensorOps QSA index scoring. No new buffers; Flash-Next (24 heads) and M4 untouched. Default off; set 1 to enable. Existing `QWEN_FN_QSA_PREFILL_Q16_VALUE=0`, `QWEN_FN_QSA_PREFILL_Q16_LOGITS=0`, and `QWEN4EXP_QSA_GQA4_*=0` rollbacks retain priority.
-    default_off m5_flag,
+    /// Default-on exact-order Qwen4 Q16/KV2/D256 selected-prefill value (`d64_sg1_p4`) and logits (`gqa8_s16_b4`) on Apple10 / tensor-capable GPUs: enables the exact-order Q16 kernels (bitwise identical to GQA4) while retaining M5's TensorOps QSA index scoring. No new buffers; Flash-Next (24 heads) and M4 untouched. Set 0 to restore incumbent GQA4 on M5; existing `QWEN_FN_QSA_PREFILL_Q16_VALUE=0`, `QWEN_FN_QSA_PREFILL_Q16_LOGITS=0`, and `QWEN4EXP_QSA_GQA4_*=0` rollbacks retain priority.
+    default_on m5_flag,
     "QWEN_FN_QSA_PREFILL_Q16_M5"
 );
 

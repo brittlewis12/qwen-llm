@@ -401,8 +401,8 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
-    /// Extend Flash-Next's stable parallel expert bucketing to Qwen4 (H2048/E256/top8) on Apple10 / tensor-capable GPUs for qualified 512..2048-row prefill widths. Same counts, ascending route-slot order, buffers and dispatch count (integer bitwise identical). Flash-Next (H2560/E512/top10) and M4 untouched. Default off; set 1 to enable. QWEN_FN_PREFILL_PARALLEL_BUCKET=0 retains priority.
-    default_off m5_parallel_bucket_flag,
+    /// Default-on stable parallel expert bucketing for Qwen4 (H2048/E256/top8) on Apple10 / tensor-capable GPUs for qualified 512..2048-row prefill widths. Same counts, ascending route-slot order, buffers and dispatch count (integer bitwise identical). Flash-Next (H2560/E512/top10) and M4 untouched. Set 0 for serial bucketing on M5; QWEN_FN_PREFILL_PARALLEL_BUCKET=0 retains priority.
+    default_on m5_parallel_bucket_flag,
     "QWEN_FN_M5_PARALLEL_BUCKET"
 );
 

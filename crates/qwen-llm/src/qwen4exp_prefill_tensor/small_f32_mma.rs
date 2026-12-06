@@ -34,8 +34,11 @@ crate::env_flag!(
     default_on small_rows_enabled,
     "QWEN_FN_M4_SMALL_ROWS_MMA"
 );
-/// Full-F32 small prefill projections (router (2048,256), HC inject (8192,4), GDN controls (2048,32)) on Apple10 / tensor-capable GPUs for Qwen4: 0 = off (default), 1 = full-F32 SIMD MMA for router, HC inject, and GDN controls, 2 = coalesced F32 hc_dot for HC inject (8192,4) plus full-F32 SIMD MMA for router and GDN controls. No operand narrowing or new buffers; Flash-Next shapes and M4 untouched.
-const M5_SMALL_F32_PREFILL_ENV: &str = "QWEN_FN_M5_SMALL_F32_PREFILL";
+crate::env_flag!(
+    /// Default-on full-F32 small prefill projections (router (2048,256), HC inject (8192,4), GDN controls (2048,32)) on Apple10 / tensor-capable GPUs for Qwen4 using linear K-order full-F32 SIMD MMA (`small_f32_mma`). Bitwise identical to scalar F32 mat-mat across v3/v4 corpora with no operand narrowing or new buffers; Flash-Next shapes and M4 untouched. Set 0 to restore scalar F32 mat-mat on M5; per-cohort M4 rollback flags retain priority.
+    default_on m5_flag,
+    "QWEN_FN_M5_SMALL_F32_PREFILL"
+);
 
 #[cfg(test)]
 thread_local! {
@@ -45,29 +48,26 @@ thread_local! {
     static GDN_CONTROLS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HC_INJECT_TAIL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MMA_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static M5_MODE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-pub(crate) fn with_m5_mode_override<R>(mode: u8, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<u8>);
+pub(crate) fn with_m5_override<R>(value: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            M5_MODE_OVERRIDE.with(|s| s.set(self.0));
+            M5_OVERRIDE.with(|s| s.set(self.0));
         }
     }
-    let _restore = Restore(M5_MODE_OVERRIDE.with(|s| s.replace(Some(mode))));
+    let _restore = Restore(M5_OVERRIDE.with(|s| s.replace(Some(value))));
     f()
 }
 
-pub(super) fn m5_mode() -> u8 {
-    let env = std::env::var(M5_SMALL_F32_PREFILL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u8>().ok())
-        .unwrap_or(0);
+pub(super) fn m5_enabled() -> bool {
+    let flag = m5_flag();
     #[cfg(test)]
-    let env = M5_MODE_OVERRIDE.with(|s| s.get().unwrap_or(env));
-    env
+    let flag = M5_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
 }
 
 #[cfg(test)]
@@ -224,7 +224,7 @@ pub(crate) fn try_encode(
         .device
         .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
     let tensor = ctx.tensor_ops_status().is_available();
-    let qwen4_m5_shape = matches!((k, n), (2048, 256) | (8192, 4) | (2048, 32)) && m5_mode() > 0;
+    let qwen4_m5_shape = matches!((k, n), (2048, 256) | (8192, 4) | (2048, 32)) && m5_enabled();
     let device_blocked = if apple10 || tensor {
         !qwen4_m5_shape
     } else {

@@ -20,21 +20,15 @@ crate::env_flag!(
     default_on decode_down_q6k_env,
     "QWEN4EXP_A3B_DECODE_DOWN_Q6K"
 );
-crate::env_flag!(
-    /// Metal 4 grouped-expert prefill tensor tiles for the A3B-shaped Qwen4 geometry (H2048/F512/E256/top-8, Q4_K gate/up and Q5_K/Q6_K down, 512..=2048 rows); set to 0 to keep the generic grouped kernels. Also respects QWEN_A3B_EXPERT_PREFILL_TENSOR=0, QWEN_SHORT_APPEND_TENSOR=0, and QWEN_EXPERT_TENSOR_TILE=0.
-    default_on prefill_tensor_env,
-    "QWEN4EXP_A3B_PREFILL_TENSOR"
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     DecodeDownQ6k,
-    PrefillTensor,
 }
 
 impl Stage {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 2] = [Self::DecodeDownQ6k, Self::PrefillTensor];
+    pub(crate) const ALL: [Self; 1] = [Self::DecodeDownQ6k];
 
     #[cfg(test)]
     const fn bit(self) -> u8 {
@@ -44,7 +38,6 @@ impl Stage {
     fn configured(self) -> bool {
         match self {
             Self::DecodeDownQ6k => decode_down_q6k_env(),
-            Self::PrefillTensor => prefill_tensor_env(),
         }
     }
 }
@@ -66,24 +59,6 @@ pub(crate) fn with_stages<R>(stages: &[Stage], f: impl FnOnce() -> R) -> R {
     }
     let mask = stages.iter().fold(0, |mask, stage| mask | stage.bit());
     let previous = OVERRIDE.with(|slot| slot.replace(Some(mask)));
-    let _restore = Restore(previous);
-    f()
-}
-
-/// Disable only `Stage::PrefillTensor` on this thread, leaving decode and
-/// other routes at their configured values.
-#[cfg(test)]
-pub(crate) fn without_prefill_tensor<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<u8>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            OVERRIDE.with(|slot| slot.set(self.0));
-        }
-    }
-    let current = OVERRIDE
-        .with(|slot| slot.get())
-        .unwrap_or_else(|| u8::from(decode_down_q6k_env()) | (u8::from(prefill_tensor_env()) << 1));
-    let previous = OVERRIDE.with(|slot| slot.replace(Some(current & !Stage::PrefillTensor.bit())));
     let _restore = Restore(previous);
     f()
 }
@@ -115,28 +90,6 @@ pub(super) fn decode_down_recipe(
     }
     let recipe = moe_routed_down_decode_selector(down)?;
     (recipe == RoutedDownRecipe::Q6K && enabled(Stage::DecodeDownQ6k)).then_some(recipe)
-}
-
-pub(super) fn prefill_tensor_roles(
-    ctx: &MetalContext,
-    weights: Qwen4ExpMoeMetalWeights<'_>,
-    tokens: usize,
-) -> [bool; 2] {
-    if !enabled(Stage::PrefillTensor) || !crate::metal::moe_grouped_tensor_selected(ctx) {
-        return [false, false];
-    }
-    let g = weights.geometry;
-    crate::metal_forward::qwen_a3b_expert_prefill_tensor_roles_for_geometry(
-        ctx,
-        g.hidden_size,
-        g.routed_intermediate_size,
-        g.expert_count,
-        g.experts_per_token,
-        weights.routed_gate.dtype,
-        weights.routed_up.dtype,
-        weights.routed_down.dtype,
-        tokens,
-    )
 }
 
 /// Singleton down through the shared decode recipe, finishing the weighted

@@ -2356,33 +2356,6 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
             end_optional(&mut profile, enc, marker)?;
             return Ok(());
         }
-        if a3b_experts::prefill_tensor_roles(ctx, self.weights, self.tokens)[0] {
-            crate::half_telemetry::record(
-                ctx,
-                enc,
-                crate::half_telemetry::SITE_QWEN4EXP_TENSOR_INPUT,
-                layer,
-                self.input,
-            );
-            crate::metal::encode_moe_swiglu_f32_grouped_slots_tensor(
-                ctx,
-                enc,
-                self.weights.routed_gate,
-                self.weights.routed_up,
-                self.input,
-                &self.views.route_counts,
-                &self.views.route_slots,
-                &self.views.routed_inner,
-                g.hidden_size,
-                g.routed_intermediate_size,
-                g.expert_count,
-                g.experts_per_token,
-                self.tokens,
-                None,
-            )?;
-            end_optional(&mut profile, enc, marker)?;
-            return Ok(());
-        }
         match self.weights.routed_gate.dtype {
             dtype
                 if dtype == self.weights.routed_up.dtype
@@ -2615,10 +2588,7 @@ impl Qwen4ExpMoePackedExecution<'_, '_> {
             &self.views.routed_inner,
         );
         match self.weights.routed_down.dtype {
-            dtype
-                if packed_tensor_selected(ctx, g, self.tokens, dtype, false)
-                    || a3b_experts::prefill_tensor_roles(ctx, self.weights, self.tokens)[1] =>
-            {
+            dtype if packed_tensor_selected(ctx, g, self.tokens, dtype, false) => {
                 crate::metal::encode_moe_down_f32_grouped_slots_tensor(
                     ctx,
                     enc,

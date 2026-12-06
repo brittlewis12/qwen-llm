@@ -2127,8 +2127,9 @@ fn encode_singleton_shared_gate_up(
     buffers: Qwen4ExpMoeSingletonBuffers<'_>,
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
+    let qwen4_geometry = g.hidden_size == 2048 && g.expert_count == 256 && g.experts_per_token == 8;
     if weights.shared_gate.dtype == GgmlType::Q8_0 && weights.shared_up.dtype == GgmlType::Q8_0 {
-        encode_shared_swiglu_q8_0_f32(
+        if !crate::qwen4exp_metal::q8_decode_m5::try_encode_shared_swiglu(
             ctx,
             enc,
             weights.shared_gate,
@@ -2137,7 +2138,19 @@ fn encode_singleton_shared_gate_up(
             buffers.shared_inner,
             g.hidden_size,
             g.shared_intermediate_size,
-        )?;
+            qwen4_geometry,
+        )? {
+            encode_shared_swiglu_q8_0_f32(
+                ctx,
+                enc,
+                weights.shared_gate,
+                weights.shared_up,
+                input,
+                buffers.shared_inner,
+                g.hidden_size,
+                g.shared_intermediate_size,
+            )?;
+        }
     } else {
         // A causal FFN epilogue keeps routed outputs live until injection.
         // Its shared output is dead until shared down, and can hold both
@@ -2182,7 +2195,8 @@ fn encode_singleton_shared_down(
     buffers: Qwen4ExpMoeSingletonBuffers<'_>,
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
-    crate::qwen4exp_metal::q8_decode::project(
+    let qwen4_geometry = g.hidden_size == 2048 && g.expert_count == 256 && g.experts_per_token == 8;
+    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
         ctx,
         enc,
         weights.shared_down,
@@ -2190,8 +2204,19 @@ fn encode_singleton_shared_down(
         buffers.shared_output,
         g.shared_intermediate_size,
         g.hidden_size,
-        g.hidden_size == 2048 && g.expert_count == 256 && g.experts_per_token == 8,
-    )?;
+        qwen4_geometry,
+    )? {
+        crate::qwen4exp_metal::q8_decode::project(
+            ctx,
+            enc,
+            weights.shared_down,
+            buffers.shared_inner,
+            buffers.shared_output,
+            g.shared_intermediate_size,
+            g.hidden_size,
+            qwen4_geometry,
+        )?;
+    }
     Ok(())
 }
 

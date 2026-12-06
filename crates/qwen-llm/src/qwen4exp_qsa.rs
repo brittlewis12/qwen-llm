@@ -4609,35 +4609,53 @@ fn encode_step_parts(
 
     #[cfg(test)]
     let child_qkv = crate::qwen4exp_child_profile::span(enc, "qkv_norm_publish");
+    let qwen4_geometry = g.hidden_size == 2048 && g.query_heads == 16;
     if !projected {
-        crate::qwen4exp_metal::q8_decode::project(
+        if !crate::qwen4exp_metal::q8_decode_m5::try_encode_x3(
             ctx,
             enc,
             weights.query,
-            input,
-            &workspace.query_gate_projection,
-            g.hidden_size,
-            g.query_projection_width(),
-            g.hidden_size == 2048 && g.query_heads == 16,
-        )?;
-        encode_mat_vec_dispatch(
-            ctx,
-            enc,
             weights.key,
-            input,
-            &workspace.key_raw,
-            g.hidden_size,
-            g.kv_width(),
-        )?;
-        encode_mat_vec_dispatch(
-            ctx,
-            enc,
             weights.value,
             input,
+            &workspace.query_gate_projection,
+            &workspace.key_raw,
             &workspace.value,
             g.hidden_size,
+            g.query_projection_width(),
             g.kv_width(),
-        )?;
+            g.kv_width(),
+            qwen4_geometry,
+        )? {
+            crate::qwen4exp_metal::q8_decode::project(
+                ctx,
+                enc,
+                weights.query,
+                input,
+                &workspace.query_gate_projection,
+                g.hidden_size,
+                g.query_projection_width(),
+                qwen4_geometry,
+            )?;
+            encode_mat_vec_dispatch(
+                ctx,
+                enc,
+                weights.key,
+                input,
+                &workspace.key_raw,
+                g.hidden_size,
+                g.kv_width(),
+            )?;
+            encode_mat_vec_dispatch(
+                ctx,
+                enc,
+                weights.value,
+                input,
+                &workspace.value,
+                g.hidden_size,
+                g.kv_width(),
+            )?;
+        }
     }
     let main_prepared = !projected
         && !normalized
@@ -4676,7 +4694,18 @@ fn encode_step_parts(
     }
     #[cfg(test)]
     let _child_output = crate::qwen4exp_child_profile::span(enc, "qsa_output_projection");
-    if !projected {
+    if !projected
+        && !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
+            ctx,
+            enc,
+            weights.output,
+            &workspace.attention,
+            &workspace.output,
+            g.query_width(),
+            g.hidden_size,
+            qwen4_geometry,
+        )?
+    {
         encode_mat_vec_dispatch(
             ctx,
             enc,

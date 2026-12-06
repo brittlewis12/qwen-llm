@@ -19,6 +19,7 @@ mod hc_device;
 #[path = "qwen4exp_hc_read.rs"]
 pub(crate) mod hc_read;
 pub(crate) mod q8_decode;
+pub(crate) mod q8_decode_m5;
 
 #[cfg(test)]
 #[path = "qwen4exp_metal/projection_tests.rs"]

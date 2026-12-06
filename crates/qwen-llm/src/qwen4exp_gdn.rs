@@ -655,36 +655,63 @@ fn encode_gated_delta_net_inner(
     reserve_command(workspace, enc)?;
 
     let geometry = workspace.geometry;
-    crate::qwen4exp_metal::q8_decode::project(
+    let qwen4_geometry = geometry.hidden_size == 2048 && geometry.value_heads == 32;
+    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_x2(
         ctx,
         enc,
         weights.qkv,
-        input,
-        &workspace.qkv,
-        geometry.hidden_size,
-        geometry.conv_width(),
-        geometry.hidden_size == 2048 && geometry.value_heads == 32,
-    )?;
-    crate::qwen4exp_metal::q8_decode::project(
-        ctx,
-        enc,
         weights.gate,
         input,
+        &workspace.qkv,
         &workspace.gate,
         geometry.hidden_size,
+        geometry.conv_width(),
         geometry.value_width(),
-        geometry.hidden_size == 2048 && geometry.value_heads == 32,
-    )?;
+        qwen4_geometry,
+    )? {
+        crate::qwen4exp_metal::q8_decode::project(
+            ctx,
+            enc,
+            weights.qkv,
+            input,
+            &workspace.qkv,
+            geometry.hidden_size,
+            geometry.conv_width(),
+            qwen4_geometry,
+        )?;
+        crate::qwen4exp_metal::q8_decode::project(
+            ctx,
+            enc,
+            weights.gate,
+            input,
+            &workspace.gate,
+            geometry.hidden_size,
+            geometry.value_width(),
+            qwen4_geometry,
+        )?;
+    }
     encode_recurrence(ctx, enc, input, weights, workspace)?;
-    encode_mat_vec_dispatch(
+    let out_dst = destination.unwrap_or(&workspace.output);
+    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
         ctx,
         enc,
         weights.output,
         &workspace.normalized,
-        destination.unwrap_or(&workspace.output),
+        out_dst,
         geometry.value_width(),
         geometry.hidden_size,
-    )?;
+        qwen4_geometry,
+    )? {
+        encode_mat_vec_dispatch(
+            ctx,
+            enc,
+            weights.output,
+            &workspace.normalized,
+            out_dst,
+            geometry.value_width(),
+            geometry.hidden_size,
+        )?;
+    }
 
     Ok(())
 }

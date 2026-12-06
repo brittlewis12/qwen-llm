@@ -6,6 +6,52 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode: GDN Fusion, QSA Prepare Packets, and QSA Logits Reuse, Bitwise, +3.5% to +5.1%
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV),
+  M5 Ultra (256 GB, 80 cores, Metal 4 TensorOps, SDK `27.2`), rebased onto
+  `ef96c2106`, clean release `qwen-bench` at `f06bb6d80` (`096c8f5a7` default-on,
+  `3a4f5f87b` negative removal), separate-process A-B-B-A `tg128` at
+  `d0/8192/32768` + 8K `QWEN_FN_DECODE_DISPATCHES=1` census under Metal lease,
+  thermal/power warnings `false`, shared-machine 1m load `4.7–9.9`. Strictly
+  Qwen4 singleton on M5 tensor-capable tier; Flash-Next and M4 untouched; zero
+  new GPU buffers.
+- Three bitwise-exact winners promoted default-on:
+  1. **`QWEN_FN_GDN_QWEN4_M5`** (`=0` rollback): generalizes M5
+     `qwen4exp_gdn_controls_prep_f32` fusion to aligned HD128/K4 geometries
+     (Qwen4 2048/16/32/128). 8K census: **-120 dispatches/tok** (`1134.5 ->
+     1014.5`), GDN controls+prep `0.815 -> 0.301 ms` (**-0.514 ms/tok, 2.71×**).
+     A-B-B-A: W1 `+0.81% / +1.24% / +3.58%`; W3 `-1.48% / +0.38% / +0.81%`
+     (load shift on `w3_A1`).
+  2. **`QWEN_FN_QWEN4_QSA_PREP_M5`** (`=0` rollback): enables Qwen4 QSA
+     preparation packets (`index_prepare_qwen4` + `main_prepare_qwen4`) on M5.
+     8K census: **-32.5 dispatches/tok** (`1134.5 -> 1102.0`), QSA prepare
+     `0.565 -> 0.153 ms` (**-0.412 ms/tok, 3.69×**). Steady-load W2 A-B-B-A
+     (load `4.8–5.2`): **+2.85% / +1.81% / +1.84%** (`121.48 -> 124.94`,
+     `114.32 -> 116.39`, `113.04 -> 115.12 tok/s`).
+  3. **`QWEN_FN_QSA_LOGITS_REUSE_Q16_M5`** (`=0` rollback): enables existing
+     bitwise `qsa_decode_logits_reuse_f32` for Qwen4 Q16/KV2/D256 on M5. 8K
+     census: QSA logits `0.202 -> 0.156 ms` (**-0.046 ms/tok, -22.8%**; on top
+     of GP `0.205 -> 0.160 ms`). A-B-B-A: W2 alone `+0.96% / +1.40% / +0.99%`;
+     W3 on top of GP `+1.42% / +2.57% / +0.22%`.
+- **Combined `GDN+PREP+REUSE` (`GPR`) vs `0/0/0/0` (Window 3 A-B-B-A, load
+  `4.7–6.6`):** **`d0` +4.80%** (`118.200 -> 123.874 tok/s`, `-0.392 ms/t`),
+  **`d8192` +5.07%** (`111.145 -> 116.785 tok/s`, peak `118.024 tok/s`,
+  `-0.439 ms/t`), **`d32768` +3.50%** (`109.855 -> 113.695 tok/s`,
+  `-0.313 ms/t`). 8K census: **-152.5 dispatches/tok** (`1134.5 -> 982.0`,
+  -13.4%), `kernel_ms 10.694 -> 10.162`, `span_ms 11.098 -> 9.200`.
+- **Rejected & removed (`3a4f5f87b`):** `QWEN_FN_Q8_0_EXACT_TILES_M5` (M4
+  `R4/G2` & `R4/G4` Q8_0 row tiling on M5) regressed **-2.36% / -2.67% / -1.55%**
+  in W1 A-B-B-A; 8K census showed `110` Q8 projections `+0.483 ms/tok` slower
+  (`2.059 -> 2.542 ms`, `kernel_ms 10.694 -> 11.324 ms`) because 4× grid
+  reduction under-occupies M5 Ultra's 80 cores. Code and knob removed.
+- **Bitwise & contracts (on M5):** Real-model `qwen4_decode_m5_routes_corpus`
+  **4,308 / 4,308** (v3) and **3,941 / 3,941** (v4) full-vocab rows identical
+  (`dNLL = 0`, `mean_KL = 0`, `max_abs = 0`). Promoted `096c8f5a7` on M5:
+  `qwen4exp_gdn::` 16/16, `qwen4exp_qsa::` 52/52, `qwen4exp_metal::` 26/26,
+  `comparison_tripwire` 10/10, `docs/ENV.md` 870 knobs (no conflicts).
+  [All 23 samples, load logs, 8K census, and rejected Q8 detail](bench/2026-12-06-qwen4-m5-decode-routes.md).
+
 ## 2026-12-06 - Qwen4 M4 Long-Prompt Prefill: Exact-Order Q16 Selected QSA (Value, Logits, Shallow Index Reuse), Bitwise, +17.6% to +23.1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 16Q/2KV/D256), M4 Max (128 GB, macOS 15,

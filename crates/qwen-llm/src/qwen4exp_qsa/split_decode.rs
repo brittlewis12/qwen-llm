@@ -298,12 +298,10 @@ mod tests {
         let args = Args {
             ids: 2048,
             capacity: 8192,
-            head_dim: 256,
-            heads_per_kv: 8,
             splits: splits as u32,
             keys_per_split: 32,
-            scale: 1.0 / 16.0,
-            pad: 0,
+            row_stride: 2048,
+            heads_per_kv: 8,
         };
         let cmd = ctx.queue.commandBuffer().unwrap();
         let enc = KernelEncoder::begin(&cmd);

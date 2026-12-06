@@ -39,12 +39,14 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 3] = [
         Self::DecodeGateUpQ4k,
         Self::DecodeDownQ5k,
         Self::DecodeDownQ6k,
     ];
 
+    #[cfg(test)]
     const fn bit(self) -> u8 {
         1 << self as u8
     }

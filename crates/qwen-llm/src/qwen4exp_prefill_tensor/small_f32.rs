@@ -45,6 +45,13 @@ pub(crate) fn try_encode(
         }
         return Ok(false);
     }
+    if enabled()
+        && small_tiles_enabled()
+        && !ctx.tensor_ops_status().is_available()
+        && super::small_f32_mma::gdn_controls_shape_qualified(k, n)
+    {
+        return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
+    }
     if !enabled()
         || w.dtype != GgmlType::F32
         || !(legacy_rows || extra_rows)

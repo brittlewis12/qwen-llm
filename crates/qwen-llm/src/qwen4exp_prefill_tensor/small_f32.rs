@@ -33,10 +33,9 @@ pub(crate) fn try_encode(
         && super::shapes::selected(m);
     if enabled()
         && small_tiles_enabled()
-        && legacy_rows
+        && !ctx.tensor_ops_status().is_available()
         && n == 4
         && k != 10240
-        && !ctx.tensor_ops_status().is_available()
     {
         return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
     }
@@ -211,10 +210,23 @@ mod tests {
         .flat_map(|m| [(m, 10240, 4), (m, 2560, 48), (m, 8192, 4)])
         {
             let legacy_rows = (512..=2048).contains(&m) && m.is_multiple_of(128);
-            if k == 8192 && (!legacy_rows || ctx.tensor_ops_status().is_available()) {
+            let m4_hc_tail = k == 8192
+                && (512..=2048).contains(&m)
+                && !legacy_rows
+                && !ctx.tensor_ops_status().is_available()
+                && !ctx
+                    .device
+                    .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+                && small_tiles_enabled()
+                && crate::env_flag::read_default_on("QWEN_FN_PREFILL_F32_MMA")
+                && super::super::small_f32_mma::hc_inject_tail_is_enabled();
+            if k == 8192
+                && (ctx.tensor_ops_status().is_available() || (!legacy_rows && !m4_hc_tail))
+            {
                 continue;
             }
             if !legacy_rows
+                && !m4_hc_tail
                 && (!ctx.tensor_ops_status().is_available()
                     || !small_tiles_enabled()
                     || (n == 4 && !crate::env_flag::read_default_on("QWEN_FN_PREFILL_HC_DOT")))
@@ -255,7 +267,9 @@ mod tests {
             {
                 4
             } else if census[0].kernel.contains("_m32")
-                || census[0].kernel == "kernel_qwen4exp_small_f32_mma_k128_s4"
+                || census[0]
+                    .kernel
+                    .starts_with("kernel_qwen4exp_small_f32_mma_k128_s4")
             {
                 32
             } else {

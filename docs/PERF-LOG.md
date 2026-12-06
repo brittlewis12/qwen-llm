@@ -87,6 +87,44 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   `comparison_tripwire` 10/10, `docs/ENV.md` 872 knobs (no conflicts).
   [All 28 samples, load logs, cold-cache screen, 8K censuses, and rejected Q8_0 detail](bench/2026-12-06-qwen4-m5-decode-round2.md).
 
+## 2026-12-06 - Qwen4 M4 Append Floor: Exact-Order F32 MMA For 2..511-Row HC Inject/GDN Controls/Router, Bitwise, -112 ms Per Short Append
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, base `90b16e4c6`, release binaries,
+  interleaved A-B per window (fresh process or server per arm), shared host
+  (load average 1.3 to 5.5, thermal 0 to 2). Follow-up to the L35 floor: why a
+  5-row packed command costs ~128 ms GPU.
+- **Cause.** The exact-order `small_f32_mma` kernels (bitwise, qualified 2026-12-05)
+  were gated to 512..2048 rows, so every header, short tool result and tail ran
+  180 dispatches per command (HC injection K8192/N4 x80, GDN controls x60, router
+  x40) on the scalar-ordered generic F32 tile, 0.3 to 0.6 ms each. Dispatch-skip
+  ablations over-state the share (stale data changes MoE routing); the A-B runs
+  below are what count.
+- **Change.** `QWEN_FN_M4_SMALL_ROWS_MMA` (default on, `0` restores) routes those
+  three cohorts at 2..511 rows to the same linear K-order MMA, with new
+  `_rows` / `_rows_tiny` (2..7 rows) kernels that prefetch the next weight panel
+  and preload a panel's query fragments. M5/Apple10 and 512+ rows untouched.
+- **Bitwise:** kernel test vs the generic tile (3 shapes x 30 widths), and ragged
+  2..511-row commands on **v3 (4,200 rows) and v4 (3,942 rows): 0 differing
+  full-vocabulary logit rows** after each kernel version; 4 serve sessions with
+  identical per-turn token counts and 24/24 identical greedy outputs.
+- **One command (`qwen run` GPU ms, interleaved x5, medians, main -> new):** 3
+  tokens **131.3 -> 79.7**, 8 tokens **107.9 -> 57.5**, 24 tokens 153.6 -> 94.1,
+  100 tokens 211.4 -> 151.8, 400 tokens 446.0 -> 359.3. Per post-PLE layer at 23
+  rows **3.78 -> 2.36 ms** (HC-injection bridge stages 0.62 -> 0.08 each).
+- **Serve (ABBA, effort-off probe):** the 5-token header command **130 -> 79-85 ms**;
+  `prefill_ms` of appends under 512 tokens **-91 to -115 ms** (intercept 301/308 ->
+  193/190 ms). Agent session: turns 2-12 prefill 21.9 s -> 21.6/20.9 s (-3%,
+  about -0.5% of wall); appends of 512+ rows gain only the header command.
+- **Not done / negative.** Merging the header into the body command is **not
+  bitwise** past the dense QSA frontier for the 4-token header (4 differing rows at
+  bodies of 2,100 and 3,000; 0 at <=1,500 and for 5 tokens), and the boundary
+  state (GDN scan, PLE history, QSA pending block) is not available inside one
+  command, so the second command stays. Direct block output (skip the two bridge
+  copies per layer, `70291bc72`, reverted `9899ae144`) is bitwise but within
+  noise (8 tokens 59.3 -> 57.9). Remaining per-layer floor at 23 rows (2.36 ms):
+  MoE 1.15 (mostly expert weight reads), mixer 0.58, two HC reads 0.54.
+  [All samples, stage profiles, ablations and exactness](bench/2026-12-06-qwen4-append-floor-small-rows.md).
+
 ## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode: GDN Fusion, QSA Prepare Packets, and QSA Logits Reuse, Bitwise, +3.5% to +5.1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV),

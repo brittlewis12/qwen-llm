@@ -64,6 +64,7 @@ pub(super) fn bf16_enabled() -> bool {
 const Q8_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_q8_k320";
 const BF16_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_bf16_k320";
 const Q8_EXACT_K256_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_q8_exact_k256";
+const Q8_EXACT_K256_M5_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_q8_exact_k256_m5";
 
 pub(crate) fn preflight(ctx: &MetalContext) -> Result<(), Qwen4ExpMetalError> {
     for name in [Q8_KERNEL, BF16_KERNEL, Q8_EXACT_K256_KERNEL] {
@@ -100,7 +101,14 @@ pub(super) fn encode(
     scratch: &GatedResidualMetalScratch,
 ) -> Result<(), MetalError> {
     let is_qwen4 = (scratch.branch_count, scratch.hidden_size, scratch.low_rank) == (4, 2048, 256);
-    let pipeline = ctx.pipeline(if is_qwen4 {
+    let use_m5_vec = is_qwen4
+        && q8_decode_m5::is_m5_tier(ctx)
+        && hc_read::vec_m5_enabled()
+        && up.offset.is_multiple_of(2)
+        && scratch.low.offset.is_multiple_of(16);
+    let pipeline = ctx.pipeline(if use_m5_vec {
+        Q8_EXACT_K256_M5_KERNEL
+    } else if is_qwen4 {
         Q8_EXACT_K256_KERNEL
     } else if up.dtype == GgmlType::BF16 {
         BF16_KERNEL
@@ -247,5 +255,204 @@ mod tests {
                 / 4.0;
             assert!((f64::from(mixed[h]) - expected).abs() < 1e-4, "hidden {h}");
         }
+    }
+
+    #[test]
+    fn m5_vec_hc_q8_down_and_up_match_incumbent_bits() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let mut q8_bytes = |k: usize, n: usize| {
+            let blocks = (k / 32) * n;
+            let mut buf = vec![0u8; blocks * 34];
+            for b in 0..blocks {
+                let base = b * 34;
+                let f = ((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.2;
+                buf[base..base + 2].copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
+                for i in 0..32 {
+                    buf[base + 2 + i] = (next() >> 56) as u8;
+                }
+            }
+            buf
+        };
+        let mut f32_t = |len: usize| {
+            let v: Vec<f32> = (0..len)
+                .map(|_| ((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0)
+                .collect();
+            MetalTensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&v),
+                vec![len as u64],
+                GgmlType::F32,
+            )
+            .unwrap()
+        };
+        let bits = |t: &MetalTensor| {
+            let n = t.n_elements() as usize;
+            let mut out = vec![0u32; n];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    t.buffer.contents().as_ptr().cast::<u32>(),
+                    out.as_mut_ptr(),
+                    n,
+                );
+            }
+            out
+        };
+
+        // 1. HC down + inject (Q8_0, 8192 -> 256)
+        let w_down =
+            MetalTensor::from_bytes(&ctx, &q8_bytes(8192, 256), vec![8192, 256], GgmlType::Q8_0)
+                .unwrap();
+        let norm = f32_t(8192);
+        let inj_w = f32_t(8192 * 4);
+        let (low_r, inj_r, low_c, inj_c, low_n_r, low_n_c) = (
+            f32_t(256),
+            f32_t(4),
+            f32_t(256),
+            f32_t(4),
+            f32_t(256),
+            f32_t(256),
+        );
+
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        enc.set_pipeline(
+            &ctx.pipeline("kernel_qwen4exp_hc_down_silu_inject_q8_k8192")
+                .unwrap(),
+        );
+        for (i, t) in [&w_down, &norm, &low_r, &inj_w, &inj_r]
+            .into_iter()
+            .enumerate()
+        {
+            enc.set_tensor(i, t);
+        }
+        enc.dispatch(
+            MTLSize {
+                width: 260,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_pipeline(
+            &ctx.pipeline("kernel_qwen4exp_hc_down_silu_inject_q8_k8192_m5")
+                .unwrap(),
+        );
+        for (i, t) in [&w_down, &norm, &low_c, &inj_w, &inj_c]
+            .into_iter()
+            .enumerate()
+        {
+            enc.set_tensor(i, t);
+        }
+        enc.dispatch(
+            MTLSize {
+                width: 260,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_pipeline(
+            &ctx.pipeline("kernel_qwen4exp_hc_down_silu_q8_k8192")
+                .unwrap(),
+        );
+        for (i, t) in [&w_down, &norm, &low_n_r].into_iter().enumerate() {
+            enc.set_tensor(i, t);
+        }
+        enc.dispatch(
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_pipeline(
+            &ctx.pipeline("kernel_qwen4exp_hc_down_silu_q8_k8192_m5")
+                .unwrap(),
+        );
+        for (i, t) in [&w_down, &norm, &low_n_c].into_iter().enumerate() {
+            enc.set_tensor(i, t);
+        }
+        enc.dispatch(
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 2. HC up-mix (Q8_0, 256 -> 8192)
+        let w_up =
+            MetalTensor::from_bytes(&ctx, &q8_bytes(256, 8192), vec![256, 8192], GgmlType::Q8_0)
+                .unwrap();
+        let low = f32_t(256);
+        let (rg_r, m_r, rg_c, m_c) = (f32_t(8192), f32_t(2048), f32_t(8192), f32_t(2048));
+        enc.set_pipeline(&ctx.pipeline(Q8_EXACT_K256_KERNEL).unwrap());
+        for (i, t) in [&w_up, &low, &norm, &rg_r, &m_r].into_iter().enumerate() {
+            enc.set_tensor(i, t);
+        }
+        enc.dispatch(
+            MTLSize {
+                width: 512,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_pipeline(&ctx.pipeline(Q8_EXACT_K256_M5_KERNEL).unwrap());
+        for (i, t) in [&w_up, &low, &norm, &rg_c, &m_c].into_iter().enumerate() {
+            enc.set_tensor(i, t);
+        }
+        enc.dispatch(
+            MTLSize {
+                width: 512,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+
+        assert_eq!(bits(&low_r), bits(&low_c), "hc down+inject low");
+        assert_eq!(bits(&inj_r), bits(&inj_c), "hc down+inject injection");
+        assert_eq!(bits(&low_n_r), bits(&low_n_c), "hc down low");
+        assert_eq!(bits(&rg_r), bits(&rg_c), "hc up raw_gate");
+        assert_eq!(bits(&m_r), bits(&m_c), "hc up mixed");
     }
 }

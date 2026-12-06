@@ -227,3 +227,142 @@ kernel void kernel_shared_swiglu_q8_0_m5_sg1_t128(
         y[row] = gtot / (1.0f + exp(-gtot)) * utot;
     }
 }
+
+// ============================================================================
+// Lever 2: Exact-order M5 vectorized HC Q8_0 down(+inject) and up-mix
+// ============================================================================
+
+inline void hc_m5_inject_dot_1024_k8192(
+        device const float * inject,
+        device const float * normalized,
+        device float * injection,
+        threadgroup float * partial,
+        uint branch,
+        ushort tid,
+        ushort sg,
+        ushort lane) {
+    device const float * w = inject + ulong(branch) * 8192ul;
+    float sums[8] = {0.0f};
+#pragma clang loop unroll(disable)
+    for (uint i = 0; i < 8u; ++i) {
+#pragma clang loop unroll(full)
+        for (uint v = 0; v < 8; ++v) {
+            const uint k = uint(tid) + v * 128u + i * 1024u;
+            sums[v] += w[k] * normalized[k];
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint v = 0; v < 8; ++v) {
+        const float sum = simd_sum(sums[v]);
+        if (lane == 0) partial[v * 4 + sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float sum = simd_sum(partial[lane]);
+        if (lane == 0) injection[branch] = sum;
+    }
+}
+
+inline void hc_m5_down_silu_q8_k8192_row(
+        device const uchar * weights,
+        device const float * normalized,
+        device float * low,
+        threadgroup float * partial,
+        uint group,
+        ushort sg,
+        ushort lane) {
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    const uint ib0 = uint(sg) * 8u + ix;
+    device const uchar * rw = weights + ulong(group) * 256ul * 34ul;
+    device const float * xb = normalized + ulong(ib0) * 32ul + ulong(il) * 8ul;
+    float sumf = 0.0f;
+    for (uint ib = ib0; ib < 256u; ib += 32u) {
+        const float4 x0 = *(device const float4 *)(xb);
+        const float4 x1 = *(device const float4 *)(xb + 4);
+        sumf += q8_m5_dot8_exact(rw + ulong(ib) * 34ul, il, x0, x1);
+        xb += 1024ul;
+    }
+    const float s = simd_sum(sumf);
+    if (lane == 0) partial[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float total = simd_sum(lane < 4 ? partial[lane] : 0.0f);
+        if (lane == 0) {
+            volatile float raw = total;
+            const float value = raw * 0.25f;
+            low[group] = value / (1.0f + exp(-value));
+        }
+    }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_qwen4exp_hc_down_silu_q8_k8192_m5(
+        device const uchar * weights [[buffer(0)]],
+        device const float * normalized [[buffer(1)]],
+        device float * low [[buffer(2)]],
+        uint group [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (group >= 256u) return;
+    threadgroup float partial[4];
+    hc_m5_down_silu_q8_k8192_row(weights, normalized, low, partial, group, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_qwen4exp_hc_down_silu_inject_q8_k8192_m5(
+        device const uchar * weights [[buffer(0)]],
+        device const float * normalized [[buffer(1)]],
+        device float * low [[buffer(2)]],
+        device const float * inject [[buffer(3)]],
+        device float * injection [[buffer(4)]],
+        uint group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32];
+    if (group >= 256u) {
+        hc_m5_inject_dot_1024_k8192(inject, normalized, injection, partial, group - 256u, tid, sg, lane);
+        return;
+    }
+    hc_m5_down_silu_q8_k8192_row(weights, normalized, low, partial, group, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_qwen4exp_hc_up_mix_q8_exact_k256_m5(
+        device const uchar * weight [[buffer(0)]],
+        device const float * low [[buffer(1)]],
+        device const float * normalized [[buffer(2)]],
+        device float * raw_gate [[buffer(3)]],
+        device float * mixed [[buffer(4)]],
+        uint group [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint hidden = group * 4u + uint(sg);
+    if (hidden >= 2048u) return;
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    device const float * xb = low + ulong(ix) * 32ul + ulong(il) * 8ul;
+    const float4 x0 = *(device const float4 *)(xb);
+    const float4 x1 = *(device const float4 *)(xb + 4);
+    constexpr ulong ROW_STRIDE = 8ul * 34ul;
+    constexpr ulong BRANCH_STRIDE = 2048ul * ROW_STRIDE;
+    device const uchar * base = weight + ulong(hidden) * ROW_STRIDE + ulong(ix) * 34ul;
+    float totals[4];
+    for (ushort b = 0; b < 4; ++b) {
+        const float sumf = simd_sum(q8_m5_dot8_exact(base + ulong(b) * BRANCH_STRIDE, il, x0, x1));
+        totals[b] = sumf + 0.0f;
+    }
+    if (lane == 0) {
+        float sum = 0.0f;
+#pragma clang loop unroll(disable)
+        for (uint b = 0; b < 4; ++b) {
+            const ulong index = ulong(b) * 2048u + hidden;
+            volatile float raw = totals[b];
+            raw_gate[index] = raw;
+            const float gate = 1.0f / (1.0f + exp(-raw));
+            sum += gate * normalized[index];
+        }
+        mixed[hidden] = sum / 4.0f;
+    }
+}

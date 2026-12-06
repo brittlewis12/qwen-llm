@@ -12,10 +12,36 @@ crate::env_flag!(
     "QWEN_FN_QWEN4_HC_READ_FUSED"
 );
 
+crate::env_flag!(
+    /// Vectorized packed_ushort4/float4 Q8_0 HC down(+inject) and up-mix kernels for Qwen4 (branches4/H2048/rank256) on Apple10 / tensor-capable GPUs. Exact incumbent F32 dot, SIMD reduction, and epilogue order (bitwise identical); M4 and Flash-Next untouched. Set 0 for incumbent scalar-load HC kernels; QWEN_FN_QWEN4_HC_READ_FUSED=0 and QWEN_FN_QWEN4_HC_UP_MIX=0 retain priority.
+    default_off vec_m5_flag,
+    "QWEN_FN_QWEN4_HC_VEC_M5"
+);
+
 #[cfg(test)]
 thread_local! {
     static QWEN4_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static QWEN4_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VEC_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_vec_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VEC_M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(VEC_M5_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+pub(super) fn vec_m5_enabled() -> bool {
+    let flag = vec_m5_flag();
+    #[cfg(test)]
+    let flag = VEC_M5_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
 }
 
 #[cfg(test)]
@@ -55,6 +81,8 @@ pub(super) fn incumbent_tg_enabled() -> bool {
 const INJECT: &str = "kernel_qwen4exp_hc_down_silu_inject_bf16";
 const Q8_DOWN: &str = "kernel_qwen4exp_hc_down_silu_q8_k8192";
 const Q8_INJECT: &str = "kernel_qwen4exp_hc_down_silu_inject_q8_k8192";
+const Q8_DOWN_M5: &str = "kernel_qwen4exp_hc_down_silu_q8_k8192_m5";
+const Q8_INJECT_M5: &str = "kernel_qwen4exp_hc_down_silu_inject_q8_k8192_m5";
 
 // All tensor/device/disjointness checks precede this private encoder in the
 // parent HC contract. None means incumbent; Some(true) also prepared injection.
@@ -80,7 +108,14 @@ pub(super) fn try_encode(
                 && crate::metal::mat_vec_q8_0_lcpp_enabled()
                 && down.offset.is_multiple_of(2) =>
         {
-            (Q8_DOWN, Q8_INJECT, 256usize, true)
+            if q8_decode_m5::is_m5_tier(ctx)
+                && vec_m5_enabled()
+                && scratch.normalized.offset.is_multiple_of(16)
+            {
+                (Q8_DOWN_M5, Q8_INJECT_M5, 256usize, true)
+            } else {
+                (Q8_DOWN, Q8_INJECT, 256usize, true)
+            }
         }
         _ => return Ok(None),
     };

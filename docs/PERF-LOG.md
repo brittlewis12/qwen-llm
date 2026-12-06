@@ -6,6 +6,28 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-05 - Qwen4 M4 Prefill: Router Ragged-M Tail Qualified
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, `fa112d927`, separate-process ABBA
+  under both locks (`pp512,pp2048,pp4096,pp4095` plus isolated `pp4095`).
+  Extends `small_f32_mma` to non-128-aligned `512..=2048` rows for
+  `router_shape_qualified` shapes excluding Flash-Next `(2560, 512)` via
+  `kernel_qwen4exp_small_f32_mma_k128_s4` (`m % 32 == 0`) and `_tail`.
+- Bitwise exact across all **4,308 v3** and **3,941 v4** teacher-forced rows
+  (including `v4`'s 1,827-row chunk; dNLL/KL zero). `qwen4exp_prefill_tensor`
+  11/11, `qwen4exp_moe` 37/37 (5 ignored), `comparison_tripwire` 10/10,
+  `fmt` clean. Flash-Next `(2560, 512)` and Apple10 routes unchanged.
+- Accepted 2,045-row stage profiles: warm GPU **1597.19→1451.90 ms** (-145.3 ms),
+  profile GPU **1598.82→1453.00 ms** (-145.8 ms), L5 `moe.router`
+  **4.028→0.369 ms/layer**. Quiet ABBA `pp512` `0.9994x`, `pp2048` `1.0010x`,
+  `pp4096` `0.9816x` (A1→A2 thermal drift), `pp4095` (2,044-row chunk)
+  **1057.70/1070.70/1071.66/1036.39** (`1.0230x`, -88.5 ms); isolated quiet
+  `pp4095` **1056.59→1112.87/1111.44←1043.23** (`1.0593x`, -218.5 ms).
+- Default on; rollback `QWEN_FN_M4_ROUTER_TAIL=0` (also respects
+  `QWEN_FN_M4_ROUTER_MMA=0`). Part 2 (M5 expert tensor tile) halted before M5
+  work due to <25 GB free disk on both machines.
+  [All samples, load, stage profiles and quality](bench/2026-12-05-qwen4-router-tail.md).
+
 ## 2026-12-05 - Qwen4 M4 Singleton Decode Structure: QSA Prepare/Reuse and Direct GDN
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, six independent exact candidates,

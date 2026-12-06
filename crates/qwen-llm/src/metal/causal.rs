@@ -471,8 +471,8 @@ fn touches(
 }
 
 crate::env_flag!(
-    /// Qwen4 singleton decode on Apple10 / tensor-capable devices: fuse post-PLE Q8_0 output projection + HC inject and Q6_K R1 MoE down + shared axpy + HC inject inside causal scopes, eliminating 86 serial critical-path waves with exact F32 arithmetic and no new buffers. Default off; set 1 to enable.
-    default_off hc_inject_epilogue_m5_enabled,
+    /// Qwen4 singleton decode on Apple10 / tensor-capable devices: fuse post-PLE Q8_0 output projection + HC inject and Q6_K R1 MoE down + shared axpy + HC inject inside causal scopes, eliminating 86 serial critical-path waves with exact F32 arithmetic and no new buffers. Default on; set 0 to disable.
+    default_on hc_inject_epilogue_m5_enabled,
     "QWEN_FN_HC_INJECT_EPILOGUE_M5"
 );
 
@@ -723,12 +723,7 @@ fn fuse_flash_next(ctx: &MetalContext, nodes: &mut Vec<Node>, mode: u8) -> Resul
         while j + 1 < nodes.len() {
             let is_q8_mv = matches!(
                 nodes[j].name(),
-                "kernel_mat_vec_q8_0_f32_lcpp"
-                    | "kernel_mat_vec_q8_0_m5_exact_sg1_t32"
-                    | "kernel_mat_vec_q8_0_m5_exact_sg1_t64"
-                    | "kernel_mat_vec_q8_0_m5_exact_sg1_t128"
-                    | "kernel_mat_vec_q8_0_m5_exact_sg1_r2_t64"
-                    | "kernel_mat_vec_q8_0_m5_exact_nr1_nsg4"
+                "kernel_mat_vec_q8_0_f32_lcpp" | "kernel_mat_vec_q8_0_m5_exact_nr1_nsg4"
             );
             if is_q8_mv && nodes[j + 1].name() == "kernel_qwen4exp_hc_inject_f32" {
                 let mv = &nodes[j];

@@ -26,8 +26,8 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
-    /// Qwen4 singleton QSA split-merge on Apple10 / tensor-capable devices: spread 16 heads x 8 dim-slices across 128 threadgroups (1 simdgroup each) instead of 16, preserving identical F32 split summation order and gate math with no new buffers. Default off; set 1 to enable.
-    default_off split_merge_m5_enabled,
+    /// Qwen4 singleton QSA split-merge on Apple10 / tensor-capable devices: spread 16 heads x 8 dim-slices across 128 threadgroups (1 simdgroup each) instead of 16, preserving identical F32 split summation order and gate math with no new buffers. Default on; set 0 to disable.
+    default_on split_merge_m5_enabled,
     "QWEN_FN_QSA_SPLIT_MERGE_M5"
 );
 

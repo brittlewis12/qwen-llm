@@ -102,6 +102,7 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   `QWEN_FN_M4_GDN_CONTROLS_MMA=0`, `QWEN_FN_M4_HC_INJECT_TAIL=0`.
   [Per-kernel census, all 5 ABBA windows, stage profiles and quality](bench/2026-12-05-qwen4-gdn-hc-prefill.md).
 ## 2026-12-05 - Qwen4 Routed Experts On The A3B Kernels: Q6_K Down Default, Two Decode Stages Opt-In, Prefill Neutral
+
 ## 2026-12-05 - Qwen4 Routed Experts On The A3B Kernels: Q6_K Down Default, Q4_K Gate/Up And Q5_K Down Rejected, Prefill Neutral
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, base `02ebe78a5`, separate-process ABBA

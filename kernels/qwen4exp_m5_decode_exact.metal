@@ -730,3 +730,206 @@ kernel void kernel_shared_swiglu_q8_0_m5_exact_nr1_nsg4(
         }
     }
 }
+
+// ============================================================================
+// Lever 5: Exact-order M5 fused HC-inject epilogues for Q8_0 out & Q6_K MoE down
+// ============================================================================
+
+struct q8_m5_hc_inject_args {
+    uint n_in;
+    uint n_out;
+    uint branch_count;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void kernel_mat_vec_q8_0_m5_exact_sg1_t32_hc_inject(
+        constant q8_m5_hc_inject_args & args [[buffer(0)]],
+        device const uchar * weight [[buffer(1)]],
+        device const float * x [[buffer(2)]],
+        device const float * raw_injection [[buffer(3)]],
+        device float * residual [[buffer(4)]],
+        uint row [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (row >= args.n_out) return;
+
+    const uint nb = args.n_in / 32u;
+    const ushort ix = lane >> 2;
+    const ushort il = lane & 3;
+    const ulong row_stride = ulong(nb) * 34ul;
+    device const uchar * rw = weight + ulong(row) * row_stride;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    uint base = 0u;
+    for (; base + 32u <= nb; base += 32u) {
+        const uint b0 = base + uint(ix);
+        device const float * xb0 = x + ulong(b0) * 32ul + ulong(il) * 8ul;
+        acc0 += q8_m5_dot8_exact(
+            rw + ulong(b0) * 34ul, il, *(device const float4 *)(xb0), *(device const float4 *)(xb0 + 4));
+
+        const uint b1 = base + 8u + uint(ix);
+        device const float * xb1 = x + ulong(b1) * 32ul + ulong(il) * 8ul;
+        acc1 += q8_m5_dot8_exact(
+            rw + ulong(b1) * 34ul, il, *(device const float4 *)(xb1), *(device const float4 *)(xb1 + 4));
+
+        const uint b2 = base + 16u + uint(ix);
+        device const float * xb2 = x + ulong(b2) * 32ul + ulong(il) * 8ul;
+        acc2 += q8_m5_dot8_exact(
+            rw + ulong(b2) * 34ul, il, *(device const float4 *)(xb2), *(device const float4 *)(xb2 + 4));
+
+        const uint b3 = base + 24u + uint(ix);
+        device const float * xb3 = x + ulong(b3) * 32ul + ulong(il) * 8ul;
+        acc3 += q8_m5_dot8_exact(
+            rw + ulong(b3) * 34ul, il, *(device const float4 *)(xb3), *(device const float4 *)(xb3 + 4));
+    }
+    if (base < nb) {
+        const uint b0 = base + uint(ix);
+        if (b0 < nb) {
+            device const float * xb0 = x + ulong(b0) * 32ul + ulong(il) * 8ul;
+            acc0 += q8_m5_dot8_exact(
+                rw + ulong(b0) * 34ul, il, *(device const float4 *)(xb0), *(device const float4 *)(xb0 + 4));
+        }
+        const uint b1 = base + 8u + uint(ix);
+        if (b1 < nb) {
+            device const float * xb1 = x + ulong(b1) * 32ul + ulong(il) * 8ul;
+            acc1 += q8_m5_dot8_exact(
+                rw + ulong(b1) * 34ul, il, *(device const float4 *)(xb1), *(device const float4 *)(xb1 + 4));
+        }
+        const uint b2 = base + 16u + uint(ix);
+        if (b2 < nb) {
+            device const float * xb2 = x + ulong(b2) * 32ul + ulong(il) * 8ul;
+            acc2 += q8_m5_dot8_exact(
+                rw + ulong(b2) * 34ul, il, *(device const float4 *)(xb2), *(device const float4 *)(xb2 + 4));
+        }
+        const uint b3 = base + 24u + uint(ix);
+        if (b3 < nb) {
+            device const float * xb3 = x + ulong(b3) * 32ul + ulong(il) * 8ul;
+            acc3 += q8_m5_dot8_exact(
+                rw + ulong(b3) * 34ul, il, *(device const float4 *)(xb3), *(device const float4 *)(xb3 + 4));
+        }
+    }
+
+    const float s0 = simd_sum(acc0);
+    const float s1 = simd_sum(acc1);
+    const float s2 = simd_sum(acc2);
+    const float s3 = simd_sum(acc3);
+    float v = 0.0f;
+    if (lane == 0) v = s0;
+    else if (lane == 1) v = s1;
+    else if (lane == 2) v = s2;
+    else if (lane == 3) v = s3;
+    const float total = simd_sum(v);
+    if (lane == 0) {
+        for (uint b = 0u; b < args.branch_count; ++b) {
+            const float value = raw_injection[b] / float(args.branch_count);
+            const float injection = 2.0f / (1.0f + exp(-value));
+            residual[ulong(b) * args.n_out + row] += total * injection;
+        }
+    }
+}
+
+struct moe_down_q6k_r1_hc_inject_args {
+    uint n_in;
+    uint n_out;
+    uint n_expert;
+    uint topk;
+    uint branch_count;
+};
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void kernel_moe_down_weighted_sum_q6_K_r1_axpy_hc_inject_m5(
+        constant moe_down_q6k_r1_hc_inject_args & args [[buffer(0)]],
+        device const uchar * weight [[buffer(1)]],
+        device const float * inner [[buffer(2)]],
+        device const int * top_idx [[buffer(3)]],
+        device const float * top_w [[buffer(4)]],
+        device const float * shared_output [[buffer(5)]],
+        device const float * shared_scale [[buffer(6)]],
+        device const float * raw_injection [[buffer(7)]],
+        device float * residual [[buffer(8)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint8_t kmask1 = 0x03;
+    const uint8_t kmask2 = 0x0C;
+    const uint8_t kmask3 = 0x30;
+    const uint8_t kmask4 = 0xC0;
+
+    const uint nb = args.n_in / 256u;
+    const uint row = tgpig * 2u + uint(sgitg);
+    if (row >= args.n_out) return;
+
+    const ulong row_stride_bytes = ulong(nb) * 210ul;
+    const ulong expert_stride_bytes = ulong(args.n_out) * row_stride_bytes;
+
+    const ushort tid = tiisg / 2;
+    const ushort ix = tiisg % 2;
+    const ushort ip = tid / 8;
+    const ushort il = tid % 8;
+    const ushort l0 = 4u * il;
+    const ushort is = 8u * ip + l0 / 16u;
+    const ushort y_offset = 128u * ip + l0;
+    const ushort q_offset_l = 64u * ip + l0;
+    const ushort q_offset_h = 32u * ip + l0;
+
+    float acc = 0.0f;
+    float yl[16];
+
+    for (uint slot = 0; slot < args.topk; ++slot) {
+        const int expert_i = top_idx[slot];
+        if (expert_i < 0 || expert_i >= int(args.n_expert)) continue;
+
+        device const uchar * expert_w =
+            weight + ulong(expert_i) * expert_stride_bytes + ulong(row) * row_stride_bytes;
+        device const float * x = inner + ulong(slot) * args.n_in;
+        float sumf = 0.0f;
+
+        for (uint i = ix; i < nb; i += 2) {
+            device const float * y_blk = x + ulong(i) * 256ul + y_offset;
+            for (short l = 0; l < 4; ++l) {
+                yl[4 * l + 0] = y_blk[l + 0];
+                yl[4 * l + 1] = y_blk[l + 32];
+                yl[4 * l + 2] = y_blk[l + 64];
+                yl[4 * l + 3] = y_blk[l + 96];
+            }
+
+            device const uchar * blk = expert_w + ulong(i) * 210ul;
+            device const uchar * q1 = blk + q_offset_l;
+            device const uchar * q2 = q1 + 32;
+            device const uchar * qh = blk + 128 + q_offset_h;
+            device const int8_t * sc = (device const int8_t *)(blk + 192) + is;
+            device const half * dh = (device const half *)(blk + 208);
+
+            float4 sums = {0.f, 0.f, 0.f, 0.f};
+            for (short l = 0; l < 4; ++l) {
+                sums[0] += yl[4 * l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
+                sums[1] += yl[4 * l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
+                sums[2] += yl[4 * l + 2] * ((int8_t)((q1[l] >> 4) | ((qh[l] & kmask3) << 0)) - 32);
+                sums[3] += yl[4 * l + 3] * ((int8_t)((q2[l] >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+            }
+            sumf += float(dh[0]) * (
+                  sums[0] * float(sc[0])
+                + sums[1] * float(sc[2])
+                + sums[2] * float(sc[4])
+                + sums[3] * float(sc[6])
+            );
+        }
+
+        const float total = simd_sum(sumf);
+        if (tiisg == 0) {
+            acc += top_w[slot] * total;
+        }
+    }
+
+    if (tiisg == 0) {
+        acc += shared_scale[0] * shared_output[row];
+        for (uint b = 0u; b < args.branch_count; ++b) {
+            const float value = raw_injection[b] / float(args.branch_count);
+            const float injection = 2.0f / (1.0f + exp(-value));
+            residual[ulong(b) * args.n_out + row] += acc * injection;
+        }
+    }
+}

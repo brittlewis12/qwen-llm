@@ -470,6 +470,28 @@ fn touches(
     Ok(false)
 }
 
+crate::env_flag!(
+    /// Qwen4 singleton decode on Apple10 / tensor-capable devices: fuse post-PLE Q8_0 output projection + HC inject and Q6_K R1 MoE down + shared axpy + HC inject inside causal scopes, eliminating 86 serial critical-path waves with exact F32 arithmetic and no new buffers. Default off; set 1 to enable.
+    default_off hc_inject_epilogue_m5_enabled,
+    "QWEN_FN_HC_INJECT_EPILOGUE_M5"
+);
+
+#[cfg(test)]
+thread_local! {
+    static HC_INJECT_EPILOGUE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+fn hc_inject_epilogue_m5_active(ctx: &MetalContext) -> bool {
+    let enabled = hc_inject_epilogue_m5_enabled();
+    #[cfg(test)]
+    let enabled = HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.get().unwrap_or(enabled));
+    enabled
+        && (ctx
+            .device
+            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+            || ctx.tensor_ops_status().is_available())
+}
+
 /// Fuse only the proven scalar epilogue pattern, with all producer/consumer
 /// identities checked. Other model geometries and packed kernels stay intact.
 fn fuse_flash_next(ctx: &MetalContext, nodes: &mut Vec<Node>, mode: u8) -> Result<(), MetalError> {
@@ -576,6 +598,182 @@ fn fuse_flash_next(ctx: &MetalContext, nodes: &mut Vec<Node>, mode: u8) -> Resul
             nodes.remove(i);
         } else {
             i += 1;
+        }
+    }
+    if hc_inject_epilogue_m5_active(ctx) {
+        // 1) Fuse Q6_K R1 MoE down weighted sum + shared axpy + HC inject
+        //    on the 24 Q6_K post-PLE layers (eliminates 48 serial waves/token).
+        let moe = nodes
+            .iter()
+            .position(|n| n.name() == "kernel_moe_down_weighted_sum_q6_K_r1_f32");
+        let axpy = nodes
+            .iter()
+            .position(|n| n.name() == "kernel_axpy_scalar_f32");
+        let inject = nodes
+            .iter()
+            .rposition(|n| n.name() == "kernel_qwen4exp_hc_inject_f32");
+        if let (Some(moe), Some(axpy), Some(inject)) = (moe, axpy, inject) {
+            if moe < axpy && axpy + 1 == inject {
+                let m = &nodes[moe];
+                let a = &nodes[axpy];
+                let inj = &nodes[inject];
+                let mw = m.state.words(0).unwrap_or_default();
+                let aw = a.state.words(0).unwrap_or_default();
+                let iw = inj.state.words(0).unwrap_or_default();
+                if mw.len() == 4
+                    && aw.len() == 1
+                    && iw.len() == 2
+                    && iw[0] == 4
+                    && iw[1] == 2048
+                    && mw[1] == iw[1]
+                    && aw[0] == iw[1]
+                    && same_buffer(m.state.buffer(5), a.state.buffer(3))
+                    && same_buffer(a.state.buffer(3), inj.state.buffer(1))
+                    && !touches(
+                        ctx,
+                        &nodes[moe + 1..inject],
+                        access(m.state.buffer(1), false).unwrap(),
+                        true,
+                    )?
+                    && !touches(
+                        ctx,
+                        &nodes[moe + 1..inject],
+                        access(m.state.buffer(2), false).unwrap(),
+                        true,
+                    )?
+                    && !touches(
+                        ctx,
+                        &nodes[moe + 1..inject],
+                        access(m.state.buffer(3), false).unwrap(),
+                        true,
+                    )?
+                    && !touches(
+                        ctx,
+                        &nodes[moe + 1..inject],
+                        access(m.state.buffer(4), false).unwrap(),
+                        true,
+                    )?
+                    && !touches(
+                        ctx,
+                        &nodes[moe + 1..axpy],
+                        access(m.state.buffer(5), true).unwrap(),
+                        false,
+                    )?
+                    && !touches(
+                        ctx,
+                        &nodes[inject + 1..],
+                        access(m.state.buffer(5), false).unwrap(),
+                        false,
+                    )?
+                {
+                    if let Ok(pso) =
+                        ctx.pipeline("kernel_moe_down_weighted_sum_q6_K_r1_axpy_hc_inject_m5")
+                    {
+                        let mut state = Bindings {
+                            pipeline: Some(pso),
+                            ..Default::default()
+                        };
+                        for (dst, n, src) in [
+                            (1, m, 1),
+                            (2, m, 2),
+                            (3, m, 3),
+                            (4, m, 4),
+                            (5, a, 1),
+                            (6, a, 2),
+                            (7, inj, 2),
+                            (8, inj, 3),
+                        ] {
+                            state.bind(dst, n.state.buffer(src).unwrap().clone());
+                        }
+                        state.bind(
+                            0,
+                            Binding::Bytes(Arc::from(bytemuck::cast_slice(&[
+                                mw[0], mw[1], mw[2], mw[3], iw[0],
+                            ]))),
+                        );
+                        let fused = Node {
+                            state,
+                            grid: m.grid,
+                            threads: m.threads,
+                            #[cfg(feature = "perf-ablations")]
+                            label: nodes[inject].label,
+                        };
+                        nodes[inject] = fused;
+                        nodes.remove(axpy);
+                        nodes.remove(moe);
+                    }
+                }
+            }
+        }
+
+        // 2) Fuse post-PLE Q8_0 output projection + HC inject (eliminates 38 serial waves/token).
+        let mut j = 0;
+        while j + 1 < nodes.len() {
+            let is_q8_mv = matches!(
+                nodes[j].name(),
+                "kernel_mat_vec_q8_0_f32_lcpp"
+                    | "kernel_mat_vec_q8_0_m5_exact_sg1_t32"
+                    | "kernel_mat_vec_q8_0_m5_exact_sg1_t64"
+                    | "kernel_mat_vec_q8_0_m5_exact_sg1_t128"
+                    | "kernel_mat_vec_q8_0_m5_exact_sg1_r2_t64"
+                    | "kernel_mat_vec_q8_0_m5_exact_nr1_nsg4"
+            );
+            if is_q8_mv && nodes[j + 1].name() == "kernel_qwen4exp_hc_inject_f32" {
+                let mv = &nodes[j];
+                let inj = &nodes[j + 1];
+                let mw = mv.state.words(0).unwrap_or_default();
+                let iw = inj.state.words(0).unwrap_or_default();
+                if mw.len() == 2
+                    && iw.len() == 2
+                    && iw[0] == 4
+                    && iw[1] == 2048
+                    && mw[1] == iw[1]
+                    && mw[0] > 0
+                    && mw[0].is_multiple_of(32)
+                    && same_buffer(mv.state.buffer(3), inj.state.buffer(1))
+                    && !touches(
+                        ctx,
+                        &nodes[j + 2..],
+                        access(mv.state.buffer(3), false).unwrap(),
+                        false,
+                    )?
+                {
+                    if let Ok(pso) = ctx.pipeline("kernel_mat_vec_q8_0_m5_exact_sg1_t32_hc_inject")
+                    {
+                        let mut state = Bindings {
+                            pipeline: Some(pso),
+                            ..Default::default()
+                        };
+                        state.bind(
+                            0,
+                            Binding::Bytes(Arc::from(bytemuck::cast_slice(&[mw[0], mw[1], iw[0]]))),
+                        );
+                        state.bind(1, mv.state.buffer(1).unwrap().clone());
+                        state.bind(2, mv.state.buffer(2).unwrap().clone());
+                        state.bind(3, inj.state.buffer(2).unwrap().clone());
+                        state.bind(4, inj.state.buffer(3).unwrap().clone());
+                        let fused = Node {
+                            state,
+                            grid: MTLSize {
+                                width: mw[1] as usize,
+                                height: 1,
+                                depth: 1,
+                            },
+                            threads: MTLSize {
+                                width: 32,
+                                height: 1,
+                                depth: 1,
+                            },
+                            #[cfg(feature = "perf-ablations")]
+                            label: nodes[j + 1].label,
+                        };
+                        nodes[j] = fused;
+                        nodes.remove(j + 1);
+                        continue;
+                    }
+                }
+            }
+            j += 1;
         }
     }
     Ok(())
@@ -843,5 +1041,219 @@ mod tests {
             error[1]
         );
         drop(old);
+    }
+
+    #[test]
+    fn m5_hc_inject_epilogue_fusions_match_unfused_bits() {
+        let ctx = MetalContext::new().unwrap();
+        if ctx
+            .pipeline("kernel_mat_vec_q8_0_m5_exact_sg1_t32_hc_inject")
+            .is_err()
+        {
+            return;
+        }
+        let hidden = 2048usize;
+        let branches = 4usize;
+        let k_q8 = 4096usize;
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s
+        };
+        let make_f32 = |v: &[f32]| {
+            MetalTensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(v),
+                vec![v.len() as u64],
+                GgmlType::F32,
+            )
+            .unwrap()
+        };
+        let read_f32 = |t: &MetalTensor, len: usize| unsafe {
+            std::slice::from_raw_parts(
+                t.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(t.offset as usize)
+                    .cast::<f32>(),
+                len,
+            )
+            .to_vec()
+        };
+
+        // 1) Q8_0 out + HC inject exact match
+        let nb = k_q8 / 32;
+        let mut q8_bytes = Vec::with_capacity(hidden * nb * 34);
+        for _ in 0..hidden * nb {
+            let d = (((next() >> 48) as i32 % 401) - 200) as f32 / 1024.0;
+            q8_bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for _ in 0..32 {
+                q8_bytes.push((next() >> 56) as u8);
+            }
+        }
+        let x_vals: Vec<f32> = (0..k_q8)
+            .map(|_| (((next() >> 48) as i32 % 2001) - 1000) as f32 / 512.0)
+            .collect();
+        let raw_vals = [0.7f32, -1.1, 0.3, 1.9];
+        let resid_vals: Vec<f32> = (0..branches * hidden)
+            .map(|_| (((next() >> 48) as i32 % 2001) - 1000) as f32 / 256.0)
+            .collect();
+        let w_q8 = MetalTensor::from_bytes(
+            &ctx,
+            &q8_bytes,
+            vec![hidden as u64, k_q8 as u64],
+            GgmlType::Q8_0,
+        )
+        .unwrap();
+        let x = make_f32(&x_vals);
+        let raw = make_f32(&raw_vals);
+        let block_out = MetalTensor::zeros_f32(&ctx, vec![hidden as u64]).unwrap();
+
+        let run_q8 = |enable_fusion: bool| {
+            let resid = make_f32(&resid_vals);
+            let prev = HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.replace(Some(enable_fusion)));
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin_causal(&cmd);
+            encode_mat_vec_q8_0_f32(&ctx, &enc, &w_q8, &x, &block_out, k_q8, hidden).unwrap();
+            enc.set_pipeline(&ctx.pipeline("kernel_qwen4exp_hc_inject_f32").unwrap());
+            enc.set_bytes(0, &[branches as u32, hidden as u32]);
+            enc.set_tensor(1, &block_out);
+            enc.set_tensor(2, &raw);
+            enc.set_tensor(3, &resid);
+            enc.dispatch(
+                MTLSize {
+                    width: hidden.div_ceil(256),
+                    height: branches,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.finish_causal_scope(&ctx, true).unwrap();
+            enc.end();
+            cmd.commit();
+            wait_completed(&cmd).unwrap();
+            HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.set(prev));
+            read_f32(&resid, branches * hidden)
+        };
+        let unfused_q8 = run_q8(false);
+        let fused_q8 = run_q8(true);
+        for (i, (&a, &b)) in fused_q8.iter().zip(unfused_q8.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "Q8_0+hc_inject mismatch at {i}: {a} != {b}"
+            );
+        }
+
+        // 2) Q6_K R1 MoE down + axpy_scalar + HC inject exact match
+        let n_in = 512usize;
+        let n_expert = 4usize;
+        let topk = 2usize;
+        let nb_q6 = n_in / 256;
+        let mut q6_bytes = Vec::with_capacity(n_expert * hidden * nb_q6 * 210);
+        for _ in 0..n_expert * hidden * nb_q6 {
+            for _ in 0..208 {
+                q6_bytes.push((next() >> 56) as u8);
+            }
+            let d = (((next() >> 48) as i32 % 401) - 200) as f32 / 2048.0;
+            q6_bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        }
+        let w_q6 = MetalTensor::from_bytes(
+            &ctx,
+            &q6_bytes,
+            vec![n_expert as u64, hidden as u64, n_in as u64],
+            GgmlType::Q6_K,
+        )
+        .unwrap();
+        let inner_vals: Vec<f32> = (0..topk * n_in)
+            .map(|_| (((next() >> 48) as i32 % 2001) - 1000) as f32 / 512.0)
+            .collect();
+        let inner = make_f32(&inner_vals);
+        let idx = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&[2i32, 0i32]),
+            vec![topk as u64],
+            GgmlType::I32,
+        )
+        .unwrap();
+        let top_w = make_f32(&[0.65f32, 0.35f32]);
+        let shared_vals: Vec<f32> = (0..hidden)
+            .map(|_| (((next() >> 48) as i32 % 2001) - 1000) as f32 / 512.0)
+            .collect();
+        let shared = make_f32(&shared_vals);
+        let scale = make_f32(&[0.42f32]);
+        let moe_out = MetalTensor::zeros_f32(&ctx, vec![hidden as u64]).unwrap();
+
+        let run_q6 = |enable_fusion: bool| {
+            let resid = make_f32(&resid_vals);
+            let prev = HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.replace(Some(enable_fusion)));
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin_causal(&cmd);
+            enc.set_pipeline(
+                &ctx.pipeline("kernel_moe_down_weighted_sum_q6_K_r1_f32")
+                    .unwrap(),
+            );
+            enc.set_bytes(
+                0,
+                &[n_in as u32, hidden as u32, n_expert as u32, topk as u32],
+            );
+            enc.set_tensor(1, &w_q6);
+            enc.set_tensor(2, &inner);
+            enc.set_tensor(3, &idx);
+            enc.set_tensor(4, &top_w);
+            enc.set_tensor(5, &moe_out);
+            enc.dispatch(
+                MTLSize {
+                    width: hidden.div_ceil(2),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            encode_axpy_scalar_f32(&ctx, &enc, &shared, &scale, &moe_out).unwrap();
+            enc.set_pipeline(&ctx.pipeline("kernel_qwen4exp_hc_inject_f32").unwrap());
+            enc.set_bytes(0, &[branches as u32, hidden as u32]);
+            enc.set_tensor(1, &moe_out);
+            enc.set_tensor(2, &raw);
+            enc.set_tensor(3, &resid);
+            enc.dispatch(
+                MTLSize {
+                    width: hidden.div_ceil(256),
+                    height: branches,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.finish_causal_scope(&ctx, true).unwrap();
+            enc.end();
+            cmd.commit();
+            wait_completed(&cmd).unwrap();
+            HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.set(prev));
+            read_f32(&resid, branches * hidden)
+        };
+        let unfused_q6 = run_q6(false);
+        let fused_q6 = run_q6(true);
+        for (i, (&a, &b)) in fused_q6.iter().zip(unfused_q6.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "Q6K+axpy+hc_inject mismatch at {i}: {a} != {b}"
+            );
+        }
     }
 }

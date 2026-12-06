@@ -578,7 +578,16 @@ pub(crate) fn run_suite_with_measurement(
                 prefill_endpoint: pp[0],
             }
         } else {
-            FamilyBenchExtent::for_shapes(&pp, &tg, &depths, (warmup_pp, WARMUP_TG))?
+            let mut extent =
+                FamilyBenchExtent::for_shapes(&pp, &tg, &depths, (warmup_pp, WARMUP_TG))?;
+            // The GPU loop's depth-0 rows start from one untimed token, one
+            // position deeper than the synchronous rows reach.
+            if family == ModelFamily::Qwen4Exp
+                && qwen4exp_decode == crate::family_bench::Qwen4ExpDecodeMode::GpuLoop
+            {
+                extent.forwards += 1;
+            }
+            extent
         };
         let paired_preweight = if let Some(measurement) = paired_measurement {
             Some(crate::v41_ced_pair::preweight_plan(

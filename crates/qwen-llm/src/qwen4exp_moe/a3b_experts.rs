@@ -26,8 +26,8 @@ crate::env_flag!(
     "QWEN4EXP_A3B_DECODE_DOWN_Q5K"
 );
 crate::env_flag!(
-    /// Singleton decode routed down for Q6_K banks through the ordinary Qwen MoE fused weighted-sum kernel; off keeps `expert_native`.
-    default_off decode_down_q6k_env,
+    /// Singleton decode routed down for Q6_K banks through the ordinary Qwen MoE fused weighted-sum kernel; set to 0 to keep `expert_native`.
+    default_on decode_down_q6k_env,
     "QWEN4EXP_A3B_DECODE_DOWN_Q6K"
 );
 

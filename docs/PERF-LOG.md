@@ -6,6 +6,25 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M4 Max Decode Round-2 Baseline & 8K Census (`76.8 tok/s`)
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, `main` `90b16e4c6`, clean release `qwen-bench`
+  under build lock + Metal lease, thermal/power warnings `false`, load `2.84 -> 2.60`.
+  Measurement and attribution only; no kernel or default changed.
+- `tg128` (3 reps): **d0 77.595 tok/s** (sd `0.391`, `12.888 ms/tok`),
+  **d8192 76.759 tok/s** (sd `0.918`, `13.029 ms/tok`), **d32768 74.849 tok/s**
+  (sd `0.638`, `13.361 ms/tok`). Up **2.41x** from the `31.876 tok/s` 8K baseline;
+  `d0 -> d8192` step is now only `+0.141 ms/tok`.
+- 8K per-dispatch census (`QWEN_FN_DECODE_DISPATCHES=1`, 8 timed tokens): `1,100.0`
+  dispatches/tok (`0` overflow), `13.163 ms/tok` isolated kernel sum vs `6.563 ms/tok`
+  live `503.4 GB/s` active-payload floor (`3,304 MB`; LM head `q6_K` `0.829 ms`).
+  Gap to floor (`6.466 ms/tok` wall): HC **`1.635 ms` gap** (`2.020 ms` iso, `312` calls),
+  Q8_0 projections **`1.234 ms` gap** (`3.806 ms` iso, `170` calls), QSA **`1.120 ms` gap**
+  (`1.258 ms` iso, `90` calls), Routed experts **`1.095 ms` gap** (`2.423 ms` iso, `80` calls),
+  Shared expert `0.491 ms` gap (`0.669 ms` iso), Router+top-k `0.464 ms` gap (`0.631 ms` iso),
+  GDN `0.391 ms` gap (`1.223 ms` iso).
+  [Full role table, samples and lever ranking](bench/2026-12-06-qwen4-m4-decode-census-2.md).
+
 ## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode: GDN Fusion, QSA Prepare Packets, and QSA Logits Reuse, Bitwise, +3.5% to +5.1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV),

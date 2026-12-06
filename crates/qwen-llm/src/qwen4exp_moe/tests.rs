@@ -7,6 +7,20 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// On non-tensor pre-Apple10 devices the 2..511-row packed router takes the
+/// exact-order small-rows MMA; elsewhere the generic tile. Same arithmetic.
+fn router_kernel(first: Option<&str>) -> &'static str {
+    match first {
+        Some("kernel_qwen4exp_small_f32_mma_k128_s4_rows") => {
+            "kernel_qwen4exp_small_f32_mma_k128_s4_rows"
+        }
+        Some("kernel_qwen4exp_small_f32_mma_k128_s4_rows_tiny") => {
+            "kernel_qwen4exp_small_f32_mma_k128_s4_rows_tiny"
+        }
+        _ => "kernel_mat_mat_f32_f32",
+    }
+}
+
 #[test]
 fn flash_next_tensor_scope_is_bounded() {
     // Pin the rollback contract independently of the default append policy.
@@ -1984,7 +1998,7 @@ fn packed_common_moe_motor_matches_serial_rows_and_routes() {
             ]
         } else {
             vec![
-                "kernel_mat_mat_f32_f32",
+                router_kernel(census.first().map(|row| row.kernel.as_str())),
                 "kernel_topk_logits_softmax_dot_sigmoid_packed_f32",
                 "kernel_moe_route_bucket_slots_f32",
                 "kernel_moe_swiglu_iq3_xxs_f32_grouped_slots_n16",
@@ -2521,7 +2535,7 @@ fn packed_common_moe_motor_matches_serial_rows_and_routes() {
             ]
         } else {
             vec![
-                "kernel_mat_mat_f32_f32",
+                router_kernel(census.first().map(|row| row.kernel.as_str())),
                 "kernel_topk_logits_softmax_dot_sigmoid_packed_f32",
                 "kernel_moe_route_bucket_slots_f32",
                 "kernel_moe_swiglu_iq3_xxs_f32_grouped_slots_n16",
@@ -2687,7 +2701,7 @@ fn packed_common_moe_motor_matches_serial_rows_and_routes() {
             ]
         } else {
             vec![
-                "kernel_mat_mat_f32_f32",
+                router_kernel(census.first().map(|row| row.kernel.as_str())),
                 "kernel_topk_logits_softmax_dot_sigmoid_packed_f32",
                 "kernel_moe_route_bucket_slots_f32",
                 "kernel_moe_swiglu_iq4_xs_f32_grouped_slots_n16",
@@ -4254,7 +4268,7 @@ fn released_layers_two_and_three_packed_motor_match_serial_rows() {
                 .map(|row| row.kernel.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "kernel_mat_mat_f32_f32",
+                router_kernel(census.first().map(|row| row.kernel.as_str())),
                 "kernel_topk_logits_softmax_dot_sigmoid_packed_f32",
                 "kernel_moe_route_bucket_slots_f32",
                 gate_kernel,

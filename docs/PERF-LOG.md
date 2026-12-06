@@ -64,6 +64,32 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   `docs/ENV.md` 876 knobs (no conflicts).
   [All 49 samples, load logs, wave screen, 8K censuses, and causal DAG analysis](bench/2026-12-06-qwen4-m5-decode-round3.md).
 
+## 2026-12-06 - Qwen4 M4 Max Decode Overlap Characterization (`88.5 tok/s` in GPU Loop)
+
+- Diagnostic characterization on M4 Max (`main` `116892cef`, Qwen4-35B-A3B UD-Q4_K_XL).
+  Measurement and attribution only; no kernel or runtime code changed.
+- **Qwen4 already overlaps in `gpu_token_loop`:** In `fn_solo_bounds` at 8K
+  (`gpu_token_loop=true`, `causal_executor=true`, matching Flash-Next's `2026-11-09`
+  M4 setup), 1 token has `41` scopes, `1,101` nodes, `804` waves (`163` multi-node):
+  isolated `MTLEvent` sum = **`12.591 ms/tok`**, theoretical critical path =
+  **`10.442 ms/tok`** (**`2.149 ms`** theoretical overlap: GDN `1.696 ms`, QSA
+  `0.453 ms`), and realized `gpu_token_loop` wall = **`11.300 ms/tok` (`88.5 tok/s`,
+  `1.291 ms` / `10.3%` realized overlap)** — comparable to Flash-Next's `12.9%`
+  (`~2.9 / 22.49 ms`). Remaining `~0.86 ms` gap is DRAM-bus contention on M4 Max's
+  `503 GB/s` ceiling during concurrent Wave-3 mat-vecs.
+- **Why `qwen-bench` (`13.029 ms/tok`, `76.8 tok/s`) masks it:** `qwen-bench` runs
+  synchronous `forward_token+logits_copy` (no `gpu_token_loop`). On `qwen -n 64`
+  (d0), `QWEN4EXP_CAUSAL_EXECUTOR=1` cuts `decode_gpu_ms` (`11.159 -> 10.815 ms/tok`,
+  `-0.344 ms/tok`) but adds synchronous CPU `decode_encode_cpu_ms` (`0.940 ->
+  1.278 ms/tok`, `+0.338 ms/tok`) plus `waitUntilCompleted()` and `1 MB` logits copy
+  (`qwen-bench` d8192: `causal=0` `76.961` vs `causal=1` `75.185 tok/s`).
+- **Remaining wave serialization:** GDN (`29` scopes) already overlaps all independent
+  branches; QSA (`10` scopes) serializes `42.8 us` of `index_prepare -> index_scores
+  -> select_scan -> expand_ids` behind `attn_q` (`40.5 us`) at Wave 3's global
+  `memoryBarrierWithScope(Buffers)` (`~0.36 ms/tok` theoretical, unreachable inside
+  a single concurrent Metal encoder without multi-queue `MTLEvent` boundaries).
+  [Full wave breakdown and measurements](bench/2026-12-06-qwen4-m4-overlap.md).
+
 ## 2026-12-06 - Qwen4 M4 Max Decode Round-2 Levers (Negative/Neutral — Reverted)
 
 - Follow-up experiments on M4 Max (`main` `90b16e4c6`, `76.8 tok/s` 8K baseline). Both

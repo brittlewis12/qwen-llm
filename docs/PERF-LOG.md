@@ -40,6 +40,53 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   GDN `0.391 ms` gap (`1.223 ms` iso).
   [Full role table, samples and lever ranking](bench/2026-12-06-qwen4-m4-decode-census-2.md).
 
+## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode (Round 2): Vectorized HC Q8_0 & R1 Q6_K MoE Down, Bitwise, +3.7% to +9.7% (Q8_0 Mat-Vec Variants Rejected)
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV,
+  256 experts top-8), M5 Ultra (256 GB, 80 cores, Metal 4 TensorOps, SDK
+  `27.2`), based on `90b16e4c6`, clean release `qwen-bench` at `32dcc8215`
+  (Windows 1–3) and `46310ab13` (Window 4), promoted default-on and negative
+  Q8_0 gate removed at `c5b861519`. Separate-process A-B-B-A `tg128` at
+  `d0/8192/32768` (28 runs across 4 windows) + 8K `QWEN_FN_DECODE_DISPATCHES=1`
+  censuses under Metal lease, thermal/power warnings `false`. Strictly Qwen4
+  singleton on M5 tensor-capable tier; Flash-Next and M4 untouched; zero new
+  GPU buffers.
+- Two bitwise-exact winners promoted default-on (`c5b861519`):
+  1. **`QWEN_FN_QWEN4_HC_VEC_M5`** (`=0` rollback): `packed_ushort4`/`float4`
+     loads in Q8_0 HC down(+inject) `k8192` and up-mix `k256`, plus exact
+     `sumf + 0.0f` eliminating the redundant 2nd `simd_sum` in up-mix.
+     Cold-cache (>128 MB) M5 micro-screen: **1.980×** down (`11.06 -> 5.58 µs`),
+     **1.899×** up (`9.02 -> 4.75 µs`, `-0.78 ms/tok`). Real-model A-B-B-A:
+     W1 (load `5.3–6.5`) **+3.69% / +4.19% / +0.94%** (`121.27 -> 125.75`,
+     `113.11 -> 117.85`, `112.71 -> 113.78 tok/s`); W3 (load `6.1–12.5`)
+     **+6.98% / +11.96% / +2.92%** (peak **127.133 / 117.85 / 117.843 tok/s**).
+  2. **`QWEN_FN_MOE_DOWN_Q6K_R1_M5`** (`=0` rollback): exact `NR0=1, NSG=2`
+     Q6_K MoE down weighted sum (doubling grid `512 -> 1024` across 80 cores).
+     Cold-cache M5 micro-screen: **2.446×** (`23.56 -> 9.63 µs`, `-0.334 ms/tok`).
+     Real-model 8K census: **`0.381 -> 0.316–0.320 ms/tok` (-17.1%)** across all
+     4 censuses (`Q6K` steady `span_ms 8.82–8.97 ms`). W2 alone (load `5.7–6.6`):
+     `+0.06% / -0.97% / +2.17%`.
+- **Combined shipped default (`HC_VEC + Q6K_R1`, Window 3 A-B-B-A, load
+  `6.1–13.0`):** **`d0` +9.66%** (`113.15 -> 124.07 tok/s`, `-0.783 ms/t`),
+  **`d8192` +9.39%** (`103.40 -> 113.11 tok/s`, `-0.827 ms/t`), **`d32768`
+  +3.33%** (`100.62 -> 103.96 tok/s`, `-0.462 ms/t`).
+- **Rejected & removed (`c5b861519`):** Two M5 Q8_0 mat-vec candidates won
+  isolated cold-cache screening (`1.52–2.52×`) but lost in real-model decode:
+  (a) `QWEN_FN_Q8_0_M5_ZERO_BARRIER` (1-SG/row `t128` + fused GDN `x2` / QSA
+  `x3` + shared SwiGLU) cut 50 dispatches and `-0.633 ms` summed Q8 time but
+  regressed **-1.55% / -0.90% / -2.55%** (W1, load `6.4–7.4`) because fusing
+  `x2`/`x3` broke causal concurrent wave overlap (`span_ms 12.11 -> 13.57 ms`);
+  (b) `QWEN_FN_Q8_0_M5_VEC` (`nsg4_r2_1bar` + `k512_sg1_t64`) regressed on
+  `130` `lcpp` shapes (`~2.60 -> 3.05 ms` in 8K census) due to `NR=2` register
+  pressure under concurrent waves (W4 also hit host load `22.5–45.5`). Both
+  removed completely.
+- **Bitwise & contracts (on M5):** Real-model `qwen4_decode_m5_round2_corpus`
+  **4,308 / 4,308** (v3) and **3,941 / 3,941** (v4) full-vocab rows identical
+  (`dNLL = 0`, `mean_KL = 0`, `max_abs = 0`) at both `32dcc8215` and `46310ab13`.
+  Promoted `c5b861519` on M5: `qwen4exp_metal::` 27/27, `qwen4exp_moe::` 39/39,
+  `comparison_tripwire` 10/10, `docs/ENV.md` 872 knobs (no conflicts).
+  [All 28 samples, load logs, cold-cache screen, 8K censuses, and rejected Q8_0 detail](bench/2026-12-06-qwen4-m5-decode-round2.md).
+
 ## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode: GDN Fusion, QSA Prepare Packets, and QSA Logits Reuse, Bitwise, +3.5% to +5.1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV),

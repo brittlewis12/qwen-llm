@@ -51,21 +51,11 @@ fn qwen4_decode_a3b_experts_corpus() {
     let mut rows: Vec<Vec<f32>> = Vec::with_capacity(ids.len() - 1);
     let mut nll_ref = 0.0f64;
     // The reference arm first, then a control (the same route again must be
-    // bitwise), each stage alone, and the stages together.
-    let arms: [(&str, &[Stage]); 6] = [
+    // bitwise), then the Q6_K down stage.
+    let arms: [(&str, &[Stage]); 3] = [
         ("reference", &[]),
         ("control", &[]),
-        ("q4k_gate_up", &[Stage::DecodeGateUpQ4k]),
-        ("q5k_down", &[Stage::DecodeDownQ5k]),
         ("q6k_down", &[Stage::DecodeDownQ6k]),
-        (
-            "all_decode",
-            &[
-                Stage::DecodeGateUpQ4k,
-                Stage::DecodeDownQ5k,
-                Stage::DecodeDownQ6k,
-            ],
-        ),
     ];
     for (arm, (label, stages)) in arms.into_iter().enumerate() {
         let candidate = arm > 0;

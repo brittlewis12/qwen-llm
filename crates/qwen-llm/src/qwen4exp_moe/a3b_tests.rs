@@ -294,7 +294,7 @@ fn run_singleton(
 }
 
 #[test]
-fn a3b_decode_stages_match_expert_native_and_f64_reference() {
+fn a3b_decode_q6k_down_matches_expert_native_and_f64_reference() {
     use GgmlType::{Q4_K, Q5_K, Q6_K};
     let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
         return;
@@ -312,19 +312,23 @@ fn a3b_decode_stages_match_expert_native_and_f64_reference() {
         Bank::new(&fixture.ctx, Q5_K, H, F, 300),
         Bank::new(&fixture.ctx, Q5_K, H, F, 400),
     );
-    let down5 = Bank::new(&fixture.ctx, Q5_K, F, H, 500);
     let down6 = Bank::new(&fixture.ctx, Q6_K, F, H, 600);
 
-    let cases: [(&str, &Bank, &Bank, &Bank, &[Stage]); 3] = [
+    let cases: [(&str, &Bank, &Bank, &Bank, &[Stage]); 2] = [
         (
-            "Q4_K gate/up",
+            "Q4_K gate/up + Q6_K down",
             &q4.0,
             &q4.1,
-            &down5,
-            &[Stage::DecodeGateUpQ4k],
+            &down6,
+            &[Stage::DecodeDownQ6k],
         ),
-        ("Q5_K down", &q4.0, &q4.1, &down5, &[Stage::DecodeDownQ5k]),
-        ("Q6_K down", &q5.0, &q5.1, &down6, &[Stage::DecodeDownQ6k]),
+        (
+            "Q5_K gate/up + Q6_K down",
+            &q5.0,
+            &q5.1,
+            &down6,
+            &[Stage::DecodeDownQ6k],
+        ),
     ];
     for (label, gate, up, down, stages) in cases {
         let weights = fixture.weights(gate, up, down);
@@ -372,15 +376,16 @@ fn a3b_decode_stages_match_expert_native_and_f64_reference() {
 }
 
 #[test]
-fn a3b_stages_are_inert_outside_the_released_geometry() {
-    use super::a3b_experts::{decode_down_recipe, decode_gate_up_recipe};
+fn a3b_stage_is_inert_outside_the_released_geometry_and_other_dtypes() {
+    use super::a3b_experts::decode_down_recipe;
     let other = Qwen4ExpMoeMetalGeometry::new(2560, 512, 10, 512, 512).unwrap();
     with_stages(&Stage::ALL, || {
-        assert!(decode_gate_up_recipe(other, GgmlType::Q4_K, GgmlType::Q4_K).is_none());
         assert!(decode_down_recipe(other, GgmlType::Q6_K).is_none());
-        assert!(decode_gate_up_recipe(geometry(), GgmlType::Q4_K, GgmlType::Q4_K).is_some());
-        // Q5_K gate/up is not routed (neutral), nor are mixed gate/up dtypes.
-        assert!(decode_gate_up_recipe(geometry(), GgmlType::Q5_K, GgmlType::Q5_K).is_none());
-        assert!(decode_gate_up_recipe(geometry(), GgmlType::Q4_K, GgmlType::Q5_K).is_none());
+        assert!(decode_down_recipe(geometry(), GgmlType::Q6_K).is_some());
+        // Q5_K down was rejected at the v4 bound and is not routed.
+        assert!(decode_down_recipe(geometry(), GgmlType::Q5_K).is_none());
+    });
+    with_stages(&[], || {
+        assert!(decode_down_recipe(geometry(), GgmlType::Q6_K).is_none());
     });
 }

@@ -3,28 +3,18 @@
 //! kernels the ordinary Qwen MoE path already tunes for that shape.
 //! `expert_native` stays the parity reference and the rollback.
 //!
-//! Every stage is its own switch, per expert dtype, so each can be measured
-//! and rolled back alone. Packed prefill has no stage: the ordinary grouped
-//! kernels are bitwise equal to the generic grouped ones Qwen4 already runs
-//! and were not faster end to end (docs/PERF-LOG.md). Qualification is bound to the exact geometry: other
-//! `qwen4exp` models (Flash-Next) never take these routes.
+//! Only the Q6_K down projection is routed: it passed the v3/v4 teacher-forced
+//! bounds. The Q4_K gate/up and Q5_K down routes were faster but failed the v4
+//! KL bound (reorder-only kernels), and the Q5_K gate/up route and the packed
+//! prefill kernels were neutral; all are removed (docs/PERF-LOG.md). Exact-order
+//! variants of the first two are the follow-up. Qualification is bound to the
+//! exact geometry: other `qwen4exp` models (Flash-Next) never take this route.
 
 use super::*;
 use crate::metal_forward::{
-    RoutedDownRecipe, RoutedGateUpRecipe, encode_routed_down_decode, encode_routed_gate_up_decode,
-    moe_routed_down_decode_selector, moe_routed_gate_up_decode_selector,
+    RoutedDownRecipe, encode_routed_down_decode, moe_routed_down_decode_selector,
 };
 
-crate::env_flag!(
-    /// Opt-in singleton decode routed gate/up for Q4_K banks through the ordinary Qwen MoE fused SwiGLU kernel (faster, but not within the v4 teacher-forced KL bound; see docs/PERF-LOG.md); off keeps `expert_native`.
-    default_off decode_gate_up_q4k_env,
-    "QWEN4EXP_A3B_DECODE_GATE_UP_Q4K"
-);
-crate::env_flag!(
-    /// Opt-in singleton decode routed down for Q5_K banks through the ordinary Qwen MoE fused weighted-sum kernel (faster, but not within the v4 teacher-forced dNLL/KL bounds; see docs/PERF-LOG.md); off keeps `expert_native`.
-    default_off decode_down_q5k_env,
-    "QWEN4EXP_A3B_DECODE_DOWN_Q5K"
-);
 crate::env_flag!(
     /// Singleton decode routed down for Q6_K banks through the ordinary Qwen MoE fused weighted-sum kernel; set to 0 to keep `expert_native`.
     default_on decode_down_q6k_env,
@@ -33,18 +23,12 @@ crate::env_flag!(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
-    DecodeGateUpQ4k,
-    DecodeDownQ5k,
     DecodeDownQ6k,
 }
 
 impl Stage {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 3] = [
-        Self::DecodeGateUpQ4k,
-        Self::DecodeDownQ5k,
-        Self::DecodeDownQ6k,
-    ];
+    pub(crate) const ALL: [Self; 1] = [Self::DecodeDownQ6k];
 
     #[cfg(test)]
     const fn bit(self) -> u8 {
@@ -53,8 +37,6 @@ impl Stage {
 
     fn configured(self) -> bool {
         match self {
-            Self::DecodeGateUpQ4k => decode_gate_up_q4k_env(),
-            Self::DecodeDownQ5k => decode_down_q5k_env(),
             Self::DecodeDownQ6k => decode_down_q6k_env(),
         }
     }
@@ -99,20 +81,6 @@ pub(super) fn geometry_qualified(g: Qwen4ExpMoeMetalGeometry) -> bool {
     ) == (2_048, 512, 256, 8)
 }
 
-pub(super) fn decode_gate_up_recipe(
-    g: Qwen4ExpMoeMetalGeometry,
-    gate: GgmlType,
-    up: GgmlType,
-) -> Option<RoutedGateUpRecipe> {
-    if !geometry_qualified(g) {
-        return None;
-    }
-    let recipe = moe_routed_gate_up_decode_selector(gate, up)?;
-    // Q5_K gate/up (three dispatches: two projections and a SwiGLU) was
-    // measured neutral against `expert_native`'s two and is not routed.
-    (recipe == RoutedGateUpRecipe::Q4K && enabled(Stage::DecodeGateUpQ4k)).then_some(recipe)
-}
-
 pub(super) fn decode_down_recipe(
     g: Qwen4ExpMoeMetalGeometry,
     down: GgmlType,
@@ -121,41 +89,7 @@ pub(super) fn decode_down_recipe(
         return None;
     }
     let recipe = moe_routed_down_decode_selector(down)?;
-    let stage = match recipe {
-        RoutedDownRecipe::Q5K => Stage::DecodeDownQ5k,
-        RoutedDownRecipe::Q6K => Stage::DecodeDownQ6k,
-        _ => return None,
-    };
-    enabled(stage).then_some(recipe)
-}
-
-/// Singleton gate/up through the shared decode recipe. `scratch` is the
-/// routed-output buffer, dead until down, for the multi-pass recipes.
-pub(super) fn encode_decode_gate_up(
-    ctx: &MetalContext,
-    enc: &KernelEncoder,
-    recipe: RoutedGateUpRecipe,
-    input: &MetalTensor,
-    weights: Qwen4ExpMoeMetalWeights<'_>,
-    buffers: Qwen4ExpMoeSingletonBuffers<'_>,
-) -> Result<(), Qwen4ExpMoeError> {
-    let g = weights.geometry;
-    encode_routed_gate_up_decode(
-        ctx,
-        enc,
-        recipe,
-        weights.routed_gate,
-        weights.routed_up,
-        input,
-        buffers.topk_ids,
-        buffers.routed_inner,
-        buffers.routed_expert_output,
-        g.hidden_size,
-        g.routed_intermediate_size,
-        g.expert_count,
-        g.experts_per_token,
-    )?;
-    Ok(())
+    (recipe == RoutedDownRecipe::Q6K && enabled(Stage::DecodeDownQ6k)).then_some(recipe)
 }
 
 /// Singleton down through the shared decode recipe, finishing the weighted

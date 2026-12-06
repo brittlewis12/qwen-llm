@@ -18,11 +18,14 @@ marked). Binaries are clean (`build_dirty` 0) and report the commit shown.
 - `c2e682fc3` adds per-dtype stages for Qwen4 at exactly H2048/F512/E256/top-8
   (`crates/qwen-llm/src/qwen4exp_moe/a3b_experts.rs`); `expert_native` stays the
   parity reference and the rollback.
-- Kept: decode Q6_K down (default on, `QWEN4EXP_A3B_DECODE_DOWN_Q6K=0` rolls back,
-  `769564ced`); decode Q4_K gate/up and Q5_K down (opt-in, default off,
-  `QWEN4EXP_A3B_DECODE_GATE_UP_Q4K=1`, `QWEN4EXP_A3B_DECODE_DOWN_Q5K=1`).
-- Removed as neutral: decode Q5_K gate/up (`dee774211`) and all four packed-
-  prefill stages (`db27ecbc9`).
+- Kept: decode Q6_K down (default on, `QWEN4EXP_A3B_DECODE_DOWN_Q6K=0` rolls back).
+- Rejected at the v4 teacher-forced bound and removed: decode Q4_K gate/up and
+  Q5_K down (measured below; the code and switches no longer exist).
+  Follow-up is exact-order variants, not opt-in use.
+- Removed as neutral: decode Q5_K gate/up and all four packed-prefill stages.
+- Commit hashes below (`c2e682fc3`, `769564ced`, ...) name the builds that
+  produced each window; the branch was later rebased, so the final history
+  carries different hashes. The windows' stage switches exist only in those builds.
 
 ## Ordinary path unchanged
 
@@ -66,10 +69,11 @@ bitwise rows; control = the same route again, 4308/4308 and 3941/3941 exact):
 (v3 mean NLL 1.835087 reference; v4 4.859043. v3 standard errors were not
 printed by the first witness binary; the v4 table is from the final binary.)
 Q6_K down is inside |dNLL| <= 0.005 and KL <= 0.01 on both corpora and is the
-only stage defaulted on. Q4_K gate/up and Q5_K down change inner products in
-all of their layers, so near-tie router flips (3-4% of v4 top-1s) push v4 KL
-past 0.01 even though dNLL stays within about 1.5 standard errors of zero;
-they ship opt-in for the lead's decision. Raw logs:
+only stage kept. Q4_K gate/up and Q5_K down change inner products in all of
+their layers, so near-tie router flips (3-4% of v4 top-1s) push v4 KL past
+0.01 even though dNLL stays within about 1.5 standard errors of zero; they
+are **rejected at the bound** and removed (+4.5%/+5.0% combined at d0/8K,
+v4 KL 0.0386/0.0437). Raw logs:
 `decode-corpus3-v3.log`, `decode-corpus5-v4.log` under the run directory.
 
 ## Census (8K decode, isolated kernel ms/token)
@@ -96,7 +100,7 @@ they ship opt-in for the lead's decision. Raw logs:
 | dec-DOWN_Q6K — Q6_K down | c2e682fc3 | tg128@d8192 | 57.83 | 58.52 | 58.26 | 57.58 | 1.0119 | 5.32 5.95 7.42 / 4.89 5.79 7.32 / 4.92 5.74 7.27 / 5.59 5.88 7.27 |
 | fin-q6k — Q6_K down default vs rollback, DISTURBED host (repeated below) | 769564ced | tg128 | 61.75 | 62.04 | 62.05 | 58.11 | 1.0353 | 6.81 6.20 5.50 / 5.40 5.94 5.44 / 5.06 5.81 5.41 / 4.91 5.69 5.38 |
 |  |  | tg128@d8192 | 57.77 | 57.82 | 56.09 | 47.34 | 1.0837 |  |
-| fin-all3 — Q4_K gate/up + Q5_K down opt-in on top of default, DISTURBED host | 769564ced | tg128 | 43.37 | 47.37 | 64.28 | 61.14 | 1.0684 | 8.72 6.42 5.65 / 9.72 7.00 5.90 / 8.80 7.13 5.99 / 8.01 7.12 6.03 |
+| fin-all3 — Q4_K gate/up + Q5_K down (rejected stages) on top of default, DISTURBED host | 769564ced | tg128 | 43.37 | 47.37 | 64.28 | 61.14 | 1.0684 | 8.72 6.42 5.65 / 9.72 7.00 5.90 / 8.80 7.13 5.99 / 8.01 7.12 6.03 |
 |  |  | tg128@d8192 | 49.76 | 60.17 | 59.54 | 56.71 | 1.1243 |  |
 | fin2-q6k — Q6_K down default (B) vs QWEN4EXP_A3B_DECODE_DOWN_Q6K=0 (A) | 769564ced | tg128 | 59.28 | 62.34 | 62.22 | 61.67 | 1.0300 | 6.15 6.76 5.94 / 5.25 6.48 5.86 / 4.86 6.28 5.81 / 5.22 6.26 5.82 |
 |  |  | tg128@d8192 | 57.83 | 58.24 | 57.65 | 56.81 | 1.0109 |  |

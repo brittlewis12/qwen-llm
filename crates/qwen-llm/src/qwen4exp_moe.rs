@@ -1936,13 +1936,6 @@ fn encode_singleton_gate_up(
             g.experts_per_token,
         )?,
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
-            if let Some(recipe) =
-                a3b_experts::decode_gate_up_recipe(g, dtype, weights.routed_up.dtype)
-            {
-                return a3b_experts::encode_decode_gate_up(
-                    ctx, enc, recipe, input, weights, buffers,
-                );
-            }
             crate::metal::encode_all_slots_gate_up_swiglu_native(
                 ctx,
                 enc,

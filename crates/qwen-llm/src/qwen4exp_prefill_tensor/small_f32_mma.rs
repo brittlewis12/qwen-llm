@@ -10,9 +10,14 @@ crate::env_flag!(
     "QWEN_FN_PREFILL_F32_MMA"
 );
 crate::env_flag!(
-    /// Family F32 router projections on non-tensor, pre-Apple10 devices at K128-aligned H and E256..512 (E8-aligned) and qualified M512..2048 (M128-aligned) widths: reuse full-F32 SIMD matrix operations, without narrowing or new buffers. Set 0 for the incumbent (strict E8P32 where qualified, otherwise generic). The existing strict-router off-switch retains priority; Apple10 devices keep their original route even with tensor operations disabled.
+    /// Family F32 router projections on non-tensor, pre-Apple10 devices at K128-aligned H and E256..512 (E8-aligned) and qualified M512..2048 (M128-aligned, or non-128-aligned with QWEN_FN_M4_ROUTER_TAIL excluding Flash-Next H2560/E512): reuse full-F32 SIMD matrix operations, without narrowing or new buffers. Set 0 for the incumbent (strict E8P32 where qualified, otherwise generic). The existing strict-router off-switch retains priority; Apple10 devices keep their original route even with tensor operations disabled.
     default_on router_enabled,
     "QWEN_FN_M4_ROUTER_MMA"
+);
+crate::env_flag!(
+    /// Family F32 router projections on non-tensor, pre-Apple10 devices at K128-aligned H and E256..512 (E8-aligned, excluding Flash-Next H2560/E512) at non-128-aligned M512..M2048 rows (e.g. 2045-row selected chunks): reuse full-F32 SIMD matrix operations with the partial-M tail kernel, preserving linear K-order F32 accumulation. Set 0 to restore the scalar incumbent on ragged rows while keeping M128-aligned router MMA active. Also respects QWEN_FN_M4_ROUTER_MMA=0 and QWEN4EXP_PACKED_ROUTER_E8P32_STRICT=0. Apple10 devices retain their original route even with tensor operations disabled.
+    default_on router_tail_enabled,
+    "QWEN_FN_M4_ROUTER_TAIL"
 );
 crate::env_flag!(
     /// Family narrow F32 GDN control projections on non-tensor, pre-Apple10 devices at K128-aligned H, N8..64 (N8-aligned, excluding Flash-Next H2560/N48) and M512..M2048 (including partial-M tiles): reuse full-F32 SIMD matrix operations without narrowing or new buffers. Set 0 for the scalar-ordered incumbent. Also respects QWEN_FN_PREFILL_F32_MMA=0, QWEN_FN_SHORT_SMALL_F32=0 and QWEN_FN_SMALL_F32_TILES=0. Apple10 devices retain their original route even with tensor operations disabled.
@@ -27,6 +32,7 @@ crate::env_flag!(
 #[cfg(test)]
 thread_local! {
     static ROUTER_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROUTER_TAIL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GDN_CONTROLS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HC_INJECT_TAIL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MMA_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -54,6 +60,18 @@ pub(crate) fn without_router_mma<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(ROUTER_DISABLED.with(|s| s.replace(true)));
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn without_router_tail<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ROUTER_TAIL_DISABLED.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(ROUTER_TAIL_DISABLED.with(|s| s.replace(true)));
     f()
 }
 
@@ -113,18 +131,23 @@ pub(crate) fn try_encode(
     m: usize,
 ) -> Result<bool, MfError> {
     let router = router_shape_qualified(k, n);
+    let router_tail =
+        router && (k, n) != (2560, 512) && (512..=2048).contains(&m) && !m.is_multiple_of(128);
     let gdn_controls = gdn_controls_shape_qualified(k, n);
     let hc_inject_tail =
         n == 4 && k != 10240 && (512..=2048).contains(&m) && !m.is_multiple_of(128);
     #[cfg(test)]
     if MMA_DISABLED.with(|s| s.get())
         || (router && ROUTER_DISABLED.with(|s| s.get()))
+        || (router_tail && ROUTER_TAIL_DISABLED.with(|s| s.get()))
         || (gdn_controls && GDN_CONTROLS_DISABLED.with(|s| s.get()))
         || (hc_inject_tail && HC_INJECT_TAIL_DISABLED.with(|s| s.get()))
     {
         return Ok(false);
     }
-    let route_on = if router {
+    let route_on = if router_tail {
+        router_enabled() && router_tail_enabled()
+    } else if router {
         router_enabled()
     } else if gdn_controls {
         enabled() && gdn_controls_enabled()
@@ -133,8 +156,8 @@ pub(crate) fn try_encode(
     } else {
         enabled()
     };
-    let rows_ok =
-        (512..=2048).contains(&m) && (gdn_controls || hc_inject_tail || m.is_multiple_of(128));
+    let rows_ok = (512..=2048).contains(&m)
+        && (gdn_controls || hc_inject_tail || router_tail || m.is_multiple_of(128));
     if !route_on
         || ((router || gdn_controls || hc_inject_tail)
             && ctx
@@ -343,7 +366,12 @@ mod tests {
                 let command = ctx.queue.commandBuffer().unwrap();
                 let enc = KernelEncoder::begin(&command);
                 crate::metal::dispatch_census_begin();
-                for bad_m in [511, 513, 2049] {
+                let bad_ms: &[usize] = if k == 2560 {
+                    &[511, 513, 2049]
+                } else {
+                    &[511, 2049]
+                };
+                for &bad_m in bad_ms {
                     assert!(!try_encode(&ctx, &enc, &wt, &xt, &new, k, n, bad_m).unwrap());
                 }
                 let alias = xt.view_subrange(0, vec![n as u64, m as u64]);
@@ -637,6 +665,130 @@ mod tests {
         }
         without_hc_inject_tail(|| {
             assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, m).unwrap());
+        });
+        assert!(crate::metal::dispatch_census_take().is_empty());
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+    }
+
+    #[test]
+    fn m4_router_tail_mma_matches_f64_with_guards() {
+        use crate::metal::test_support::*;
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        if !router_enabled()
+            || !router_tail_enabled()
+            || ctx.tensor_ops_status().is_available()
+            || ctx
+                .device
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        {
+            let tiny = MetalTensor::zeros_f32(&ctx, vec![1]).unwrap();
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            crate::metal::dispatch_census_begin();
+            assert!(!try_encode(&ctx, &enc, &tiny, &tiny, &tiny, 2048, 256, 2045).unwrap());
+            assert!(crate::metal::dispatch_census_take().is_empty());
+            enc.end();
+            cmd.commit();
+            crate::metal::wait_completed(&cmd).unwrap();
+            return;
+        }
+        let mut state = 0x3579bdf02468u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 20001) as f32 / 10000.0 - 1.0
+        };
+        let (k, n) = (2048usize, 256usize);
+        let w: Vec<f32> = (0..k * n).map(|_| next() * 0.02).collect();
+        let guarded = |vals: &[f32], shape: Vec<u64>| {
+            offset_tensor(
+                &ctx,
+                16,
+                bytemuck::cast_slice(vals),
+                16,
+                shape,
+                GgmlType::F32,
+            )
+        };
+        let wt = guarded(&w, vec![k as u64, n as u64]);
+        for m in [513usize, 544, 1021, 1827, 2045, 2047] {
+            let x: Vec<f32> = (0..k * m).map(|_| next() * 4.0).collect();
+            let xt = guarded(&x, vec![k as u64, m as u64]);
+            let old = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
+            let new = guarded(&vec![f32::NAN; n * m], vec![n as u64, m as u64]);
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            crate::metal_forward::encode_mat_mat_dispatch_without_fewrow(
+                &ctx, &enc, &wt, &xt, &old, k, n, m,
+            )
+            .unwrap();
+            crate::metal::dispatch_census_begin();
+            assert!(try_encode(&ctx, &enc, &wt, &xt, &new, k, n, m).unwrap());
+            let census = crate::metal::dispatch_census_take();
+            assert_eq!(census.len(), 1);
+            assert_eq!(
+                census[0].kernel,
+                if m.is_multiple_of(32) {
+                    "kernel_qwen4exp_small_f32_mma_k128_s4"
+                } else {
+                    "kernel_qwen4exp_small_f32_mma_k128_s4_tail"
+                }
+            );
+            assert_eq!(census[0].grid_width, m.div_ceil(32) as u64);
+            assert_eq!(census[0].grid_height, (n / 8) as u64);
+            enc.end();
+            cmd.commit();
+            crate::metal::wait_completed(&cmd).unwrap();
+            let a = tensor_f32_at_offset(&old);
+            let b = tensor_f32_at_offset(&new);
+            assert!(a.iter().chain(&b).all(|v| v.is_finite()));
+            let mut errors = [0.0f64; 2];
+            for row in (m - 32..m).chain((0..64).map(|i| i * (m - 1) / 63)) {
+                for col in [0usize, 17, 127, 255] {
+                    let expected = (0..k)
+                        .map(|j| f64::from(w[col * k + j]) * f64::from(x[row * k + j]))
+                        .sum::<f64>();
+                    let actual = f64::from(b[row * n + col]);
+                    assert!(
+                        (actual - expected).abs() <= 3e-5 + 3e-5 * expected.abs(),
+                        "router tail M{m} row {row} col {col}: {actual} vs {expected}"
+                    );
+                    errors[0] += (f64::from(a[row * n + col]) - expected).powi(2);
+                    errors[1] += (actual - expected).powi(2);
+                }
+            }
+            assert!(errors[1] <= 2.25 * errors[0] + 1e-12);
+            for t in [&wt, &xt, &old, &new] {
+                assert_offset_guards(t, 16, 16);
+            }
+        }
+        // Flash-Next (2560, 512) ragged rows stay refused; rollback restores generic on ragged rows.
+        let m = 2045usize;
+        let x = MetalTensor::zeros_f32(&ctx, vec![k as u64, m as u64]).unwrap();
+        let y = MetalTensor::zeros_f32(&ctx, vec![n as u64, m as u64]).unwrap();
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        crate::metal::dispatch_census_begin();
+        for (bk, bn, bm) in [
+            (2560, 512, 527),
+            (2560, 512, 2045),
+            (k, n, 511),
+            (k, n, 2049),
+        ] {
+            assert!(!try_encode(&ctx, &enc, &wt, &x, &y, bk, bn, bm).unwrap());
+        }
+        without_router_tail(|| {
+            assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, m).unwrap());
+            assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, 544).unwrap());
+        });
+        without_router_mma(|| {
+            assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, m).unwrap());
+            assert!(!try_encode(&ctx, &enc, &wt, &x, &y, k, n, 512).unwrap());
         });
         assert!(crate::metal::dispatch_census_take().is_empty());
         enc.end();

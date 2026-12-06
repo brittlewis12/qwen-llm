@@ -263,28 +263,28 @@ mod tests {
             return;
         };
         let mut state = 0x517c_c1b7_2722_0a95u64;
-        let mut next = || {
-            state = state
+        fn next(state: &mut u64) -> u64 {
+            *state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            state
-        };
-        let mut q8_bytes = |k: usize, n: usize| {
+            *state
+        }
+        let q8_bytes = |state: &mut u64, k: usize, n: usize| {
             let blocks = (k / 32) * n;
             let mut buf = vec![0u8; blocks * 34];
             for b in 0..blocks {
                 let base = b * 34;
-                let f = ((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.2;
+                let f = ((next(state) >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.2;
                 buf[base..base + 2].copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
                 for i in 0..32 {
-                    buf[base + 2 + i] = (next() >> 56) as u8;
+                    buf[base + 2 + i] = (next(state) >> 56) as u8;
                 }
             }
             buf
         };
-        let mut f32_t = |len: usize| {
+        let f32_t = |state: &mut u64, len: usize| {
             let v: Vec<f32> = (0..len)
-                .map(|_| ((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0)
+                .map(|_| ((next(state) >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0)
                 .collect();
             MetalTensor::from_bytes(
                 &ctx,
@@ -308,18 +308,22 @@ mod tests {
         };
 
         // 1. HC down + inject (Q8_0, 8192 -> 256)
-        let w_down =
-            MetalTensor::from_bytes(&ctx, &q8_bytes(8192, 256), vec![8192, 256], GgmlType::Q8_0)
-                .unwrap();
-        let norm = f32_t(8192);
-        let inj_w = f32_t(8192 * 4);
+        let w_down = MetalTensor::from_bytes(
+            &ctx,
+            &q8_bytes(&mut state, 8192, 256),
+            vec![8192, 256],
+            GgmlType::Q8_0,
+        )
+        .unwrap();
+        let norm = f32_t(&mut state, 8192);
+        let inj_w = f32_t(&mut state, 8192 * 4);
         let (low_r, inj_r, low_c, inj_c, low_n_r, low_n_c) = (
-            f32_t(256),
-            f32_t(4),
-            f32_t(256),
-            f32_t(4),
-            f32_t(256),
-            f32_t(256),
+            f32_t(&mut state, 256),
+            f32_t(&mut state, 4),
+            f32_t(&mut state, 256),
+            f32_t(&mut state, 4),
+            f32_t(&mut state, 256),
+            f32_t(&mut state, 256),
         );
 
         let cmd = ctx.queue.commandBuffer().unwrap();
@@ -408,11 +412,20 @@ mod tests {
         );
 
         // 2. HC up-mix (Q8_0, 256 -> 8192)
-        let w_up =
-            MetalTensor::from_bytes(&ctx, &q8_bytes(256, 8192), vec![256, 8192], GgmlType::Q8_0)
-                .unwrap();
-        let low = f32_t(256);
-        let (rg_r, m_r, rg_c, m_c) = (f32_t(8192), f32_t(2048), f32_t(8192), f32_t(2048));
+        let w_up = MetalTensor::from_bytes(
+            &ctx,
+            &q8_bytes(&mut state, 256, 8192),
+            vec![256, 8192],
+            GgmlType::Q8_0,
+        )
+        .unwrap();
+        let low = f32_t(&mut state, 256);
+        let (rg_r, m_r, rg_c, m_c) = (
+            f32_t(&mut state, 8192),
+            f32_t(&mut state, 2048),
+            f32_t(&mut state, 8192),
+            f32_t(&mut state, 2048),
+        );
         enc.set_pipeline(&ctx.pipeline(Q8_EXACT_K256_KERNEL).unwrap());
         for (i, t) in [&w_up, &low, &norm, &rg_r, &m_r].into_iter().enumerate() {
             enc.set_tensor(i, t);

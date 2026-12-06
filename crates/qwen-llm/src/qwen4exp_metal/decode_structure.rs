@@ -12,7 +12,7 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Qwen4 M4 singleton QSA preparation packets: serial-order norm shared per head, pending index write and optional parallel pool publication, main Q/K normalization and F16 KV publication. Set 0 for separate dispatches; pool rollback still controls the publication variant.
-    default_off qsa_prep_flag, "QWEN_FN_QWEN4_QSA_PREP_M4"
+    default_on qsa_prep_flag, "QWEN_FN_QWEN4_QSA_PREP_M4"
 );
 crate::env_flag!(
     /// Qwen4 M4 singleton GDN output projection directly into the validated mixer bridge, removing its extra copy. No HC arithmetic or buffer allocation change. Set 0 for the original private output and copy.

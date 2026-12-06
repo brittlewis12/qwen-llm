@@ -1984,6 +1984,23 @@ fn encode_singleton_gate_up(
             g.experts_per_token,
         )?,
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
+            if exact_route(g, expert_fused_gate_up())
+                && (dtype != GgmlType::Q5_K || exact_route(g, expert_fused_gate_up_q5k()))
+                && a3b_experts::try_encode_decode_gate_up_rows_m5(
+                    ctx,
+                    enc,
+                    weights.routed_gate,
+                    weights.routed_up,
+                    input,
+                    buffers.topk_ids,
+                    buffers.route_status,
+                    buffers.routed_inner,
+                    g,
+                    f32::MAX,
+                )?
+            {
+                return Ok(());
+            }
             // The fused kernels run both projections and the SwiGLU in one
             // dispatch with `expert_native`'s per-row arithmetic (bitwise).
             let encode = if !exact_route(g, expert_fused_gate_up()) {

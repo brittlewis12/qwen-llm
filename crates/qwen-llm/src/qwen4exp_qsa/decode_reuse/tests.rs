@@ -154,4 +154,33 @@ fn scalar_query_reuse_preserves_bits_invalid_ids_and_padding() {
             guards(t);
         }
     }
+    if ctx.tensor_ops_status().is_available() {
+        let g = QwenSparseAttentionMetalGeometry {
+            hidden_size: 2048,
+            index_query_heads: 4,
+            index_head_dim: 128,
+            query_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            rotary_dim: 64,
+            token_budget: 2048,
+            ratio: 4,
+            capacity: 2056,
+            theta: 1_000_000.0,
+            eps: 1e-6,
+        };
+        let w = QwenSparseAttentionMetalWorkspace::new(&ctx, g).unwrap();
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        with_m5_q16_override(false, || {
+            assert!(!try_encode(&ctx, &enc, &w, 256, true).unwrap());
+        });
+        with_m5_q16_override(true, || {
+            assert!(!try_encode(&ctx, &enc, &w, 256, false).unwrap());
+            assert!(try_encode(&ctx, &enc, &w, 256, true).unwrap());
+        });
+        enc.end();
+        cmd.commit();
+        crate::metal::wait_completed(&cmd).unwrap();
+    }
 }

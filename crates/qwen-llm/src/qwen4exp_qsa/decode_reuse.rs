@@ -4,6 +4,37 @@ crate::env_flag!(
     default_on enabled,
     "QWEN_FN_DECODE_QSA_REUSE"
 );
+
+crate::env_flag!(
+    /// Qwen4 singleton Q16/KV2/D256 QSA decode logits reuse on the M5 tensor-capable tier; same F32 query/F16 key dot and SIMD reduction. Set 0 for incumbent; QWEN_FN_DECODE_QSA_REUSE=0 retains priority.
+    default_off m5_q16_flag,
+    "QWEN_FN_QSA_LOGITS_REUSE_Q16_M5"
+);
+
+#[cfg(test)]
+thread_local! {
+    static M5_Q16_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_m5_q16_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            M5_Q16_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(M5_Q16_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn m5_q16_enabled() -> bool {
+    let flag = m5_q16_flag();
+    #[cfg(test)]
+    let flag = M5_Q16_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
 pub(super) fn batch_enabled() -> bool {
     enabled()
 }
@@ -15,17 +46,18 @@ pub(super) fn try_encode(
     singleton: bool,
 ) -> Result<bool, MetalError> {
     let g = w.geometry;
-    let qwen4_m4 = singleton
+    let qwen4_singleton = singleton
         && g.hidden_size == 2048
         && g.query_heads == 16
         && g.kv_heads == 2
         && g.head_dim == 256
-        && crate::qwen4exp_metal::decode_structure::selected(
-            crate::qwen4exp_metal::decode_structure::Lever::Reuse,
-            ctx,
-        );
+        && ((ctx.tensor_ops_status().is_available() && m5_q16_enabled())
+            || crate::qwen4exp_metal::decode_structure::selected(
+                crate::qwen4exp_metal::decode_structure::Lever::Reuse,
+                ctx,
+            ));
     if !enabled()
-        || !(selected_value::geometry_qualified(g) || qwen4_m4)
+        || !(selected_value::geometry_qualified(g) || qwen4_singleton)
         || ids < 256
         || ids > g.output_width()
     {

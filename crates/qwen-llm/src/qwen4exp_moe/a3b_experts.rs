@@ -33,6 +33,9 @@ const Q6K_R1_KERNEL: &str = "kernel_moe_down_weighted_sum_q6_K_r1_f32";
 /// Exact-order M5 (Apple10 / tensor tier) zero-barrier vectorized routed expert gate/up mode for Qwen4 A3B (Q4_K and Q5_K): 0 = incumbent (default off), 1 = t64 (2 SGs/TG), 2 = t32 (1 SG/TG), 3 = t128 (4 SGs/TG). Preserves exact incumbent F32 arithmetic and SIMD reduction order with no new buffers; M4 and Flash-Next untouched.
 const MOE_GATE_UP_M5_MODE_ENV: &str = "QWEN_FN_MOE_GATE_UP_M5";
 
+/// Exact-order M5 (Apple10 / tensor tier) vectorized Q5_K routed down (`split_rows2`) mode for Qwen4 A3B: 0 = incumbent (default off), 1 = t128, 2 = t64. Preserves exact incumbent F32 arithmetic and SIMD reduction order with no new buffers; M4 and Flash-Next untouched.
+const MOE_DOWN_Q5K_M5_MODE_ENV: &str = "QWEN_FN_MOE_DOWN_Q5K_M5";
+
 fn parse_m5_mode(name: &str) -> u8 {
     std::env::var(name)
         .ok()
@@ -72,6 +75,19 @@ thread_local! {
     static OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     static Q6K_R1_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static GATE_UP_M5_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static DOWN_Q5K_M5_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_down_q5k_m5_override<R>(mode: u8, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DOWN_Q5K_M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(DOWN_Q5K_M5_OVERRIDE.with(|s| s.replace(Some(mode))));
+    work()
 }
 
 #[cfg(test)]
@@ -423,6 +439,119 @@ fn try_encode_gate_up_m5_mode(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_encode_decode_down_q5k_m5(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    bank: &MetalTensor,
+    input: &MetalTensor,
+    ids: &MetalTensor,
+    status: &MetalTensor,
+    output: &MetalTensor,
+    g: Qwen4ExpMoeMetalGeometry,
+) -> Result<bool, MetalError> {
+    if !geometry_qualified(g) || !is_m5_tier(ctx) || bank.dtype != GgmlType::Q5_K {
+        return Ok(false);
+    }
+    let mode = parse_m5_mode(MOE_DOWN_Q5K_M5_MODE_ENV);
+    #[cfg(test)]
+    let mode = DOWN_Q5K_M5_OVERRIDE.with(|s| s.get().unwrap_or(mode));
+    if mode == 0 {
+        return Ok(false);
+    }
+    try_encode_down_q5k_m5_mode(
+        ctx,
+        enc,
+        bank,
+        input,
+        ids,
+        status,
+        output,
+        g.routed_intermediate_size,
+        g.hidden_size,
+        g.expert_count,
+        g.experts_per_token,
+        mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_encode_down_q5k_m5_mode(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    bank: &MetalTensor,
+    input: &MetalTensor,
+    ids: &MetalTensor,
+    status: &MetalTensor,
+    output: &MetalTensor,
+    n_in: usize,
+    n_out: usize,
+    experts: usize,
+    top_k: usize,
+    mode: u8,
+) -> Result<bool, MetalError> {
+    if bank.dtype != GgmlType::Q5_K
+        || n_in == 0
+        || n_in > 512
+        || !n_in.is_multiple_of(256)
+        || bank.offset % 8 != 0
+        || input.offset % 16 != 0
+    {
+        return Ok(false);
+    }
+    let (nsg, kernel) = match mode {
+        1 => (4usize, "kernel_expert_native_q5_K_m5_split_rows2_t128"),
+        2 => (2usize, "kernel_expert_native_q5_K_m5_split_rows2_t64"),
+        _ => return Ok(false),
+    };
+    let pso = match ctx.pipeline(kernel) {
+        Ok(p)
+            if p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= nsg * 32 =>
+        {
+            p
+        }
+        Ok(_) | Err(MetalError::NoFunction(_) | MetalError::Pipeline(_, _)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let row_bytes = ((n_in / 256) * 176) as u64;
+    enc.note_read(bank);
+    enc.note_read(input);
+    enc.note_read(ids);
+    enc.note_read(status);
+    enc.note_write(output);
+    enc.set_pipeline(&pso);
+    enc.set_bytes(
+        0,
+        &ExpertM5Args {
+            row_bytes,
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            experts: experts as u32,
+            top_k: top_k as u32,
+            mode: 2,
+            clamp: 0.0,
+        },
+    );
+    enc.set_tensor(1, bank);
+    enc.set_tensor(2, input);
+    enc.set_tensor(3, ids);
+    enc.set_tensor(4, status);
+    enc.set_tensor(5, output);
+    enc.dispatch(
+        MTLSize {
+            width: n_out.div_ceil(nsg * 2),
+            height: top_k,
+            depth: 1,
+        },
+        MTLSize {
+            width: nsg * 32,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +790,129 @@ mod tests {
                         "{dtype:?} mode={mode} status={status_v} bits mismatch"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn m5_moe_down_q5k_rows2_matches_incumbent_bits() {
+        let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+            return;
+        };
+        if ctx
+            .pipeline("kernel_expert_native_q5_K_m5_split_rows2_t128")
+            .is_err()
+        {
+            return;
+        }
+        let mut seed = 0x1618_0339_8874_9895u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let (n_in, n_out, experts, top_k) = (512usize, 131usize, 6usize, 8usize);
+        let blocks = (n_in / 256) * n_out * experts;
+        let mut bytes = vec![0u8; blocks * 176];
+        for b in 0..blocks {
+            let base = b * 176;
+            let d = half::f16::from_f32(((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.1);
+            let dmin =
+                half::f16::from_f32(((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.1);
+            bytes[base..base + 2].copy_from_slice(&d.to_le_bytes());
+            bytes[base + 2..base + 4].copy_from_slice(&dmin.to_le_bytes());
+            for i in 4..176 {
+                bytes[base + i] = (next() >> 56) as u8;
+            }
+        }
+        let bank = MetalTensor::from_bytes(
+            &ctx,
+            &bytes,
+            vec![n_in as u64, n_out as u64, experts as u64],
+            GgmlType::Q5_K,
+        )
+        .unwrap();
+        let x_v: Vec<f32> = (0..top_k * n_in)
+            .map(|_| ((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0)
+            .collect();
+        let x = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&x_v),
+            vec![top_k as u64, n_in as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let idx_v = [0i32, 3, -1, 5, 6, 2, 1, 99];
+        let idx = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&idx_v),
+            vec![top_k as u64],
+            GgmlType::I32,
+        )
+        .unwrap();
+        let read_bits = |t: &MetalTensor| {
+            let mut out = vec![0u32; top_k * n_out];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    t.buffer.contents().as_ptr().cast::<u32>(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+            out
+        };
+        for status_v in [1i32, 0i32] {
+            let status = MetalTensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&[status_v]),
+                vec![1],
+                GgmlType::I32,
+            )
+            .unwrap();
+            let out_ref = MetalTensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&vec![f32::NAN; top_k * n_out]),
+                vec![top_k as u64, n_out as u64],
+                GgmlType::F32,
+            )
+            .unwrap();
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            crate::metal::encode_all_slots_down_native_qwen4exp(
+                &ctx, &enc, &bank, &x, &idx, &status, &out_ref, n_in, n_out, experts, top_k,
+            )
+            .unwrap();
+            enc.end();
+            cmd.commit();
+            wait_completed(&cmd).unwrap();
+            let expected = read_bits(&out_ref);
+
+            for mode in 1u8..=2u8 {
+                let out_cand = MetalTensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&vec![f32::NAN; top_k * n_out]),
+                    vec![top_k as u64, n_out as u64],
+                    GgmlType::F32,
+                )
+                .unwrap();
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                assert!(
+                    try_encode_down_q5k_m5_mode(
+                        &ctx, &enc, &bank, &x, &idx, &status, &out_cand, n_in, n_out, experts,
+                        top_k, mode,
+                    )
+                    .unwrap()
+                );
+                enc.end();
+                cmd.commit();
+                wait_completed(&cmd).unwrap();
+                assert_eq!(
+                    read_bits(&out_cand),
+                    expected,
+                    "q5k down mode={mode} status={status_v} bits mismatch"
+                );
             }
         }
     }

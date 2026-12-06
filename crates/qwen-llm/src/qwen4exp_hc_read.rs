@@ -7,8 +7,8 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
-    /// Qwen4 Q8_0 HC decode at branches4/H2048/rank256: fuse Q8_0 down projection with SiLU (1 row/TG, exact LCPP split-K and SIMD reductions) and prepare F32 injection before the block when its incumbent uses 1024 lanes, unlocking the existing causal FFN-epilogue and copy+inject folds. Set 0 for the incumbent; QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
-    default_off qwen4_flag,
+    /// Qwen4 Q8_0 HC decode at branches4/H2048/rank256: fuse Q8_0 down projection with SiLU (1 row/TG, exact LCPP split-K and SIMD reductions) and prepare F32 injection before the block when its incumbent uses 1024 lanes, unlocking the existing causal FFN-epilogue and copy+inject folds. Default on; set 0 for the incumbent; QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
+    default_on qwen4_flag,
     "QWEN_FN_QWEN4_HC_READ_FUSED"
 );
 

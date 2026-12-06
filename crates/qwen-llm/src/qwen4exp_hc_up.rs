@@ -1,8 +1,8 @@
 use super::*;
 
 crate::env_flag!(
-    /// Qwen4 Q8_0 HC up-mix at branches4/H2048/rank256: fuse Q8_0 up projection and gated branch mean while preserving the exact incumbent LCPP lane dots and both 32-lane SIMD reductions. Set 0 for separate projection and gated mean; QWEN_FN_HC_UP_MIX=0 and QWEN_MATVEC_Q8_0_LCPP=0 retain priority.
-    default_off qwen4_flag,
+    /// Qwen4 Q8_0 HC up-mix at branches4/H2048/rank256: fuse Q8_0 up projection and gated branch mean while preserving the exact incumbent LCPP lane dots and both 32-lane SIMD reductions. Default on; set 0 for separate projection and gated mean; QWEN_FN_HC_UP_MIX=0 and QWEN_MATVEC_Q8_0_LCPP=0 retain priority.
+    default_on qwen4_flag,
     "QWEN_FN_QWEN4_HC_UP_MIX"
 );
 

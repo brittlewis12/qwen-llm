@@ -238,6 +238,7 @@ Do not compare numbers across regimes without labeling them.
 | --- | --- | --- | --- |
 | Cold/tooling trial | Characterizing profiler overhead, load, or first-use costs | `qwen-bench ... --no-warmup` under the profiler | No, use for attribution only. |
 | Throughput comparison | Confirming before/after speed | `qwen-bench` without `--no-warmup`; optionally wrap in `hyperfine --warmup` | Yes, if command, model, prompt, and build are fixed. |
+| Qwen4 / Flash-Next decode | Any `tg` number for the `qwen4exp` family | `qwen-bench suite --tg 128 -d 0,8192` (default `--decode-mode gpu-loop`, the production GPU token loop; `--decode-mode sync` for the older synchronous series) | Only within one `decode_mode`; the synchronous mode understates the loop by about 20% on the M4 (see [BENCH](BENCH.md)). |
 | Steady decode attribution | Finding CPU work during decode | Longer token counts under `Time Profiler` or `samply` | No, explain a separate throughput result. |
 | GPU phase attribution | Understanding model phase share | `qwen-bench phase` or `qwen-bench dflash --profile` | Compare phase shares within the same harness. |
 | Metal timeline | Finding queue gaps, command-buffer cadence, or competing GPU ownership | `Metal System Trace` | Compare timeline summaries, not raw wall time. |

@@ -19,6 +19,29 @@ For priorities: `docs/PERF-ROADMAP.md`.
 - In `scripts/bench/family.py`, `--shapes` is exact: `--shapes tg128` runs only
   `tg128`; omit `--shapes` for the default family grid.
 
+## Decode mode of the qwen4exp lane (Qwen4, Flash-Next)
+
+- `qwen-bench suite` times `tg` rows of the `qwen4exp` family on the
+  **production GPU token loop** by default (`--decode-mode gpu-loop`:
+  `Qwen4ExpTextRunner::generate_gpu_tokens`, GPU-side sampling and PLE inputs,
+  token N+1 encoded while token N runs), the loop `qwen run` and `qwen serve`
+  use. `--decode-mode sync` selects the synchronous `forward_token` plus host
+  logits copy that the lane measured before 2026-12-06; `family.py` passes it as
+  `--qwen4exp-decode-mode`. Every row records its mode in `decode_mode`:
+  `gpu_token_loop+gpu_sampling` or `forward_token+logits_copy`.
+- `n` timed steps are `n` forwarded tokens in both modes. The GPU loop continues
+  the model's own greedy tokens (no stop tokens, so a run never ends early);
+  depth-0 rows start from one untimed token because the loop samples from existing
+  logits. The loop's one-time import/registration (about 0.23 s) belongs in the
+  warm-up: do not pass `--no-warmup` for throughput.
+- Numbers from the two modes are not interchangeable: the synchronous mode
+  understates the loop by about 20% on the M4 and can flip the sign of levers
+  that change dispatch scheduling (the causal executor). Use the GPU-loop rows as
+  the decode number; keep `sync` rows for comparison with older PERF-LOG entries
+  (the 2026-12-06 bridge entry records both modes on one binary).
+- `QWEN4EXP_GPU_TOKEN_LOOP=0` makes the default mode refuse to run; pass
+  `--decode-mode sync`. `QWEN_FN_DECODE_DISPATCHES` is a synchronous-mode hook.
+
 ## What we don't
 
 - `MTL,BLAS` in lcpp's `backends` is a registration artifact — BLAS does

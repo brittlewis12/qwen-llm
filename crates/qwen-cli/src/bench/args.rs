@@ -481,6 +481,10 @@ pub(crate) struct TgArgs {
     /// Bench-only GDN front-projection overlap path.
     #[arg(long)]
     pub(crate) concurrent_gdn_proj: bool,
+    /// Decode mode of qwen4exp (Qwen4, Flash-Next) rows: `gpu-loop` (default,
+    /// the production GPU token loop) or `sync`; see `suite --decode-mode`.
+    #[arg(long, value_enum)]
+    pub(crate) decode_mode: Option<crate::family_bench::Qwen4ExpDecodeMode>,
     /// Deterministic seed for random token selection.
     #[arg(long, default_value = "1")]
     pub(crate) seed: u64,

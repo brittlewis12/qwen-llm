@@ -779,6 +779,13 @@ def main() -> int:
         help="sleep before each measured engine command after the first",
     )
     ap.add_argument("--run-tag", default="", help="suffix on the output dir name")
+    ap.add_argument(
+        "--qwen4exp-decode-mode",
+        choices=("gpu-loop", "sync"),
+        help="decode mode of qwen4exp (Qwen4, Flash-Next) tg rows, passed to "
+        "qwen-bench as --decode-mode; default is qwen-bench's gpu-loop, the "
+        "production GPU token loop. Other families ignore it.",
+    )
     ap.add_argument("--no-digest", action="store_true")
     ap.add_argument(
         "--overwrite",
@@ -1034,7 +1041,13 @@ def main() -> int:
                             ",".join(str(n) for n in tg_shapes),
                             "--depth",
                             ",".join(str(d) for d in depths),
-                        ],
+                        ]
+                        + (
+                            ["--decode-mode", args.qwen4exp_decode_mode]
+                            if args.qwen4exp_decode_mode
+                            and row.get("family") == "qwen4exp"
+                            else []
+                        ),
                         {shape_test("tg", n, d) for n in tg_shapes for d in depths},
                     )
                 )

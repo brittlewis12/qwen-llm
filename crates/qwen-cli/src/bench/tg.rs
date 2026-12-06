@@ -21,7 +21,7 @@ pub(crate) fn run_tg(args: TgArgs) -> Result<()> {
             v41_ced_pair_diagnostic: false,
             v41_ced_pair_production_timing: false,
             v41_ced_pair_schedule: None,
-            decode_mode: None,
+            decode_mode: args.decode_mode,
             model: args.model,
             pp: Vec::new(),
             tg: vec![args.n_gen],
@@ -40,6 +40,7 @@ pub(crate) fn run_tg(args: TgArgs) -> Result<()> {
         no_warmup,
         pipelined,
         concurrent_gdn_proj,
+        decode_mode: _,
         seed,
         output,
     } = args;

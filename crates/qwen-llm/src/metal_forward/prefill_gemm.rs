@@ -265,6 +265,19 @@ pub(crate) fn encode_qwen4exp_prefill_mat_mat(
             crate::metal::encode_mat_mat_tensor_f32_narrow(ctx, enc, weight, x, y, k, n, m)?;
         }
         Ok(())
+    } else if crate::qwen4exp_prefill_tensor::q8_prefill::try_encode(
+        ctx, enc, weight, x, y, k, n, m,
+    )? {
+        if k > n {
+            crate::half_telemetry::record(
+                ctx,
+                enc,
+                crate::half_telemetry::SITE_DENSE_DOWN,
+                u32::MAX,
+                x,
+            );
+        }
+        Ok(())
     } else {
         super::encode_mat_mat_dispatch_without_fewrow(ctx, enc, weight, x, y, k, n, m)
     }

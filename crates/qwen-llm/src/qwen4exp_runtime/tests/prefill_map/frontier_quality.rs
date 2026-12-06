@@ -840,6 +840,18 @@ fn qwen4_prefill_hc_inject_tail_quality() {
 
 #[test]
 #[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
+fn qwen4_prefill_q8_tiles_quality() {
+    qwen4_prefill_gate_quality("q8_prefill_tiles", |candidate, work| {
+        if candidate {
+            work()
+        } else {
+            crate::qwen4exp_prefill_tensor::q8_prefill::without_q8_prefill_tiles(work)
+        }
+    });
+}
+
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
 fn qwen4_prefill_router_tail_quality() {
     qwen4_prefill_gate_quality("router_tail", |candidate, work| {
         if candidate {

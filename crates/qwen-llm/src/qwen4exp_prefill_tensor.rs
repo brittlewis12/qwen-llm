@@ -2,6 +2,7 @@
 
 mod hc_dot;
 pub(crate) mod ple_mma;
+pub(crate) mod q8_prefill;
 pub(crate) mod qsa_index_mma;
 pub(crate) mod shapes;
 pub(crate) mod small_f32;

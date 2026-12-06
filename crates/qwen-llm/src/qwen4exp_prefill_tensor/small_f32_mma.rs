@@ -514,13 +514,11 @@ mod tests {
         let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
             return;
         };
-        if !enabled()
-            || !gdn_controls_enabled()
-            || ctx.tensor_ops_status().is_available()
+        let apple10_or_tensor = ctx.tensor_ops_status().is_available()
             || ctx
                 .device
-                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        {
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
+        if !enabled() || !gdn_controls_enabled() || (apple10_or_tensor && !m5_enabled()) {
             let tiny = MetalTensor::zeros_f32(&ctx, vec![1]).unwrap();
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);
@@ -547,6 +545,9 @@ mod tests {
             (2048, 32, 2048),
             (1024, 16, 513),
         ] {
+            if apple10_or_tensor && (k, n) != (2048, 32) {
+                continue;
+            }
             let w: Vec<f32> = (0..k * n).map(|_| next() * 0.02).collect();
             let x: Vec<f32> = (0..k * m).map(|_| next() * 4.0).collect();
             let guarded = |vals: &[f32], shape: Vec<u64>| {
@@ -648,13 +649,11 @@ mod tests {
         let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
             return;
         };
-        if !enabled()
-            || !hc_inject_tail_enabled()
-            || ctx.tensor_ops_status().is_available()
+        let apple10_or_tensor = ctx.tensor_ops_status().is_available()
             || ctx
                 .device
-                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        {
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
+        if !enabled() || !hc_inject_tail_enabled() || (apple10_or_tensor && !m5_enabled()) {
             let tiny = MetalTensor::zeros_f32(&ctx, vec![1]).unwrap();
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);
@@ -755,13 +754,11 @@ mod tests {
         let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
             return;
         };
-        if !router_enabled()
-            || !router_tail_enabled()
-            || ctx.tensor_ops_status().is_available()
+        let apple10_or_tensor = ctx.tensor_ops_status().is_available()
             || ctx
                 .device
-                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        {
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
+        if !router_enabled() || !router_tail_enabled() || (apple10_or_tensor && !m5_enabled()) {
             let tiny = MetalTensor::zeros_f32(&ctx, vec![1]).unwrap();
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);
@@ -880,13 +877,11 @@ mod tests {
         let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
             return;
         };
-        if !enabled()
-            || !small_rows_enabled()
-            || ctx.tensor_ops_status().is_available()
+        let apple10_or_tensor = ctx.tensor_ops_status().is_available()
             || ctx
                 .device
-                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        {
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
+        if !enabled() || !small_rows_enabled() || (apple10_or_tensor && !m5_enabled()) {
             let tiny = MetalTensor::zeros_f32(&ctx, vec![1]).unwrap();
             let cmd = ctx.queue.commandBuffer().unwrap();
             let enc = KernelEncoder::begin(&cmd);

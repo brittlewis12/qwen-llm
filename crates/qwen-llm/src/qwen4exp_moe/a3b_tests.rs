@@ -320,20 +320,13 @@ fn a3b_decode_stages_match_expert_native_and_f64_reference() {
     let down5 = Bank::new(&fixture.ctx, Q5_K, F, H, 500);
     let down6 = Bank::new(&fixture.ctx, Q6_K, F, H, 600);
 
-    let cases: [(&str, &Bank, &Bank, &Bank, &[Stage]); 4] = [
+    let cases: [(&str, &Bank, &Bank, &Bank, &[Stage]); 3] = [
         (
             "Q4_K gate/up",
             &q4.0,
             &q4.1,
             &down5,
             &[Stage::DecodeGateUpQ4k],
-        ),
-        (
-            "Q5_K gate/up",
-            &q5.0,
-            &q5.1,
-            &down6,
-            &[Stage::DecodeGateUpQ5k],
         ),
         ("Q5_K down", &q4.0, &q4.1, &down5, &[Stage::DecodeDownQ5k]),
         ("Q6_K down", &q5.0, &q5.1, &down6, &[Stage::DecodeDownQ6k]),

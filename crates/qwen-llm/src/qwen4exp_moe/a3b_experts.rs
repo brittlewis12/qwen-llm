@@ -19,11 +19,6 @@ crate::env_flag!(
     "QWEN4EXP_A3B_DECODE_GATE_UP_Q4K"
 );
 crate::env_flag!(
-    /// Singleton decode routed gate/up for Q5_K banks through the ordinary Qwen MoE Q5_K kernels; off keeps `expert_native`.
-    default_off decode_gate_up_q5k_env,
-    "QWEN4EXP_A3B_DECODE_GATE_UP_Q5K"
-);
-crate::env_flag!(
     /// Singleton decode routed down for Q5_K banks through the ordinary Qwen MoE fused weighted-sum kernel; off keeps `expert_native`.
     default_off decode_down_q5k_env,
     "QWEN4EXP_A3B_DECODE_DOWN_Q5K"
@@ -57,7 +52,6 @@ crate::env_flag!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     DecodeGateUpQ4k,
-    DecodeGateUpQ5k,
     DecodeDownQ5k,
     DecodeDownQ6k,
     PrefillGateUpQ4k,
@@ -67,9 +61,8 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::DecodeGateUpQ4k,
-        Self::DecodeGateUpQ5k,
         Self::DecodeDownQ5k,
         Self::DecodeDownQ6k,
         Self::PrefillGateUpQ4k,
@@ -85,7 +78,6 @@ impl Stage {
     fn configured(self) -> bool {
         match self {
             Self::DecodeGateUpQ4k => decode_gate_up_q4k_env(),
-            Self::DecodeGateUpQ5k => decode_gate_up_q5k_env(),
             Self::DecodeDownQ5k => decode_down_q5k_env(),
             Self::DecodeDownQ6k => decode_down_q6k_env(),
             Self::PrefillGateUpQ4k => prefill_gate_up_q4k_env(),
@@ -144,12 +136,9 @@ pub(super) fn decode_gate_up_recipe(
         return None;
     }
     let recipe = moe_routed_gate_up_decode_selector(gate, up)?;
-    let stage = match recipe {
-        RoutedGateUpRecipe::Q4K => Stage::DecodeGateUpQ4k,
-        RoutedGateUpRecipe::Q5K => Stage::DecodeGateUpQ5k,
-        _ => return None,
-    };
-    enabled(stage).then_some(recipe)
+    // Q5_K gate/up (three dispatches: two projections and a SwiGLU) was
+    // measured neutral against `expert_native`'s two and is not routed.
+    (recipe == RoutedGateUpRecipe::Q4K && enabled(Stage::DecodeGateUpQ4k)).then_some(recipe)
 }
 
 pub(super) fn decode_down_recipe(

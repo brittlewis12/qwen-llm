@@ -47,7 +47,7 @@ fn witness(census: &[crate::metal::DispatchCensusRow], steps: usize, split: bool
     );
     for name in [
         "kernel_qwen4exp_qsa_split_f16",
-        "kernel_qwen4exp_qsa_split_merge_tg256_f32",
+        "kernel_qwen4exp_qsa_split_merge_f32",
     ] {
         assert_eq!(
             census.iter().filter(|r| r.kernel == name).count(),

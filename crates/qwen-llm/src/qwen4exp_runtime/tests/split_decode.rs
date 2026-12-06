@@ -430,7 +430,7 @@ fn product_split_decode_shared_prefix() {
         "kernel_qwen4exp_qsa_attention_logits_f16",
         "kernel_qwen4exp_qsa_split_softmax_f32",
         "kernel_qwen4exp_qsa_split_f16",
-        "kernel_qwen4exp_qsa_split_merge_tg256_f32",
+        "kernel_qwen4exp_qsa_split_merge_f32",
     ] {
         assert_eq!(count(name), STEPS * 12, "candidate census {name}");
     }

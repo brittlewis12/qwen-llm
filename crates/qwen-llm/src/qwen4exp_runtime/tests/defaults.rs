@@ -57,7 +57,7 @@ pub(super) fn witness(census: &[DispatchCensusRow], steps: usize, flags: [bool; 
     for (name, per_step, enabled) in [
         (crate::qwen4exp_moe::guarded_topk::kernel(), 48, flags[0]),
         ("kernel_qwen4exp_qsa_split_f16", 12, true),
-        ("kernel_qwen4exp_qsa_split_merge_tg256_f32", 12, true),
+        ("kernel_qwen4exp_qsa_split_merge_f32", 12, true),
         ("kernel_qwen4exp_qsa_split_softmax_f32", 12, true),
         ("kernel_qwen4exp_qsa_attention_softmax_value_f16", 12, false),
         ("kernel_qwen4exp_hc_up_mix_q8_k320", 97, flags[1]),
@@ -132,7 +132,7 @@ fn qualified_defaults_final_closure() {
     for name in [
         crate::qwen4exp_moe::guarded_topk::kernel(),
         "kernel_qwen4exp_qsa_split_f16",
-        "kernel_qwen4exp_qsa_split_merge_tg256_f32",
+        "kernel_qwen4exp_qsa_split_merge_f32",
         "kernel_qwen4exp_hc_up_mix_q8_k320",
     ] {
         assert!(!census.iter().any(|r| r.kernel == name), "packed {name}");

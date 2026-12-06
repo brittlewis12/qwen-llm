@@ -75,6 +75,7 @@ pub(super) fn selector_threads(ctx: &MetalContext, capacity: usize, count: usize
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode(
     ctx: &MetalContext,

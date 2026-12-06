@@ -6,6 +6,49 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M4 Long-Prompt Prefill: Exact-Order Q16 Selected QSA (Value, Logits, Shallow Index Reuse), Bitwise, +17.6% to +23.1%
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 16Q/2KV/D256), M4 Max (128 GB, macOS 15,
+  SDK `26.2`), clean release `qwen-bench` at `77f3c1f79` (`1000856fe` default-on,
+  `ee3da1bfc` warning fix), separate-process A-B-B-A under build lock + Metal
+  lease, thermal/power warnings all `false`, AC power. Strictly Qwen4 Q16 on
+  pre-Apple10 SIMD devices; Flash-Next (24-head) and Metal 4 TensorOps (M5)
+  unchanged; zero new GPU buffers allocated.
+- Three exact-order levers (same per-row F32 reduction order as incumbents):
+  1. **`QWEN_FN_QSA_PREFILL_Q16_VALUE`** (default on, `=0` rollback): exact
+     softmax (`kernel_qwen4exp_qsa_selected_softmax_q16_f32`, reusing
+     `selected.attention_denominators`) + `head_dim`-split GQA8 value
+     (`kernel_qwen4exp_qsa_selected_value_q16_d64_sg1_p4`, 1 SIMDgroup / 64
+     dims via `half2`, `simd_broadcast` tile loads, 4-way value prefetch,
+     chronological `slot = 0..id_count-1` F32 accumulation). Micro-screen 2.70×
+     (`38.67 -> 14.35 ms/layer`). Clean A-B-B-A (Window 3): `pp8192` **+11.48%**
+     (`-822 ms`), `pp16384` **+14.77%** (`-2,216 ms`), `pp32768` **+11.67%**
+     (`-3,618 ms`).
+  2. **`QWEN_FN_QSA_PREFILL_Q16_LOGITS`** (default on, `=0` rollback):
+     batched-4 shared-key GQA8 logits
+     (`kernel_qwen4exp_qsa_logits_q16_gqa8_s16_b4`, 4 F16 key rows staged once
+     per KV head in 4 KB TG memory, 4 F32 query heads/SIMDgroup across 16 keys).
+     Micro-screen 2.06× (`26.03 -> 12.66 ms/layer`). A-B-B-A (Window 1):
+     `pp8192` **+5.73%** (`-452 ms`), `pp16384` **+6.71%** (`-1,088 ms`),
+     `pp32768` **+6.67%** (`-2,227 ms`).
+  3. **`QWEN_FN_QSA_INDEX_REUSE_SHALLOW`** (default on, `=0` rollback): lowers
+     non-tensor M4 Qwen4 gate for existing bitwise `index_reuse8_f32` from
+     `end/ratio >= 8192` to `>= 512` (Flash-Next retains 8192). A-B-B-A
+     (Window 2): `pp8192` `-0.65%` (`+52 ms`, within jitter), `pp16384`
+     **+1.28%** (`-212 ms`), `pp32768` **+1.57%** (`-536 ms`).
+- **Combined A-B-B-A (`V+L+I` vs `0/0/0`, Window 2, steady load 1.18–2.38):**
+  - **`pp8192`:** `1017.955 -> 1196.940 tok/s` (**+17.58%**, `-1,203.2 ms`)
+  - **`pp16384`:** `977.210 -> 1180.014 tok/s` (**+20.75%**, `-2,881.6 ms`)
+  - **`pp32768`:** `937.278 -> 1153.300 tok/s` (**+23.05%**, `-6,549.3 ms`; sum
+    of individual savings `-6,382 ms`)
+- **Bitwise & contracts:** Real-model forced-ID replay (all 3 ON vs OFF)
+  **4,308 / 4,308** (v3, `mean_nll = 1.8308641566255792`) and **3,941 / 3,941**
+  (v4, `mean_nll = 4.859565804632081`) full-vocabulary logit rows bitwise
+  identical (`delta_nll = 0.0`, `mean_kl = 0.0`). `qwen4exp_qsa::` 52/52 pass,
+  `comparison_tripwire` 10/10 pass, `docs/ENV.md` 866 knobs (no conflicts).
+  Rejected value/logits variants (V1/V3/V4, `gqa8_s8`, `gqa8_s16`) were trimmed.
+  [All samples, micro-screen, and rollback details](bench/2026-12-06-qwen4-m4-selected-qsa-exact.md).
+
 ## 2026-12-06 - Qwen4 M4 Long-Prompt Prefill Baseline & 8K–32K Selected-Chunk Census
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max (128 GB, macOS 15, SDK `26.2`), clean

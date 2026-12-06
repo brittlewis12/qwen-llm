@@ -241,36 +241,6 @@ Q8_EXACT_TILE(4, 2)
 Q8_EXACT_TILE(4, 4)
 #undef Q8_EXACT_TILE
 
-// Qwen4 singleton projection packet. Matrix selection is uniform per TG;
-/// the large projections keep the qualified R4 tile, small K/V keep R2.
-kernel void kernel_qwen4exp_q8_projection_packet(
-        constant mat_vec_q8_0_args * args [[buffer(0)]],
-        device const uchar * w0 [[buffer(1)]],
-        device const uchar * w1 [[buffer(2)]],
-        device const uchar * w2 [[buffer(3)]],
-        device const float * x [[buffer(4)]],
-        device float * y0 [[buffer(5)]],
-        device float * y1 [[buffer(6)]],
-        device float * y2 [[buffer(7)]],
-        threadgroup float * partials [[threadgroup(0)]],
-        uint tg [[threadgroup_position_in_grid]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    const uint groups0 = args[0].n_out / 4;
-    const uint groups1 = args[1].n_out / (args[1].n_out >= 4096 ? 4 : 2);
-    if (tg < groups0) {
-        q8_lcpp_exact_tile<4,4>(args[0],w0,x,y0,partials,tg,sg,lane);
-    } else if (tg < groups0+groups1) {
-        if (args[1].n_out >= 4096) {
-            q8_lcpp_exact_tile<4,4>(args[1],w1,x,y1,partials,tg-groups0,sg,lane);
-        } else {
-            q8_lcpp_exact_tile<2,4>(args[1],w1,x,y1,partials,tg-groups0,sg,lane);
-        }
-    } else {
-        q8_lcpp_exact_tile<2,4>(args[2],w2,x,y2,partials,tg-groups0-groups1,sg,lane);
-    }
-}
-
 struct mat_vec_q8_x3_args { uint n_in; uint n0; uint n1; uint n2; };
 // Matrix selection is uniform within each two-row threadgroup. Everything
 // after selecting the native weight/output pointers matches the singleton

@@ -4455,17 +4455,7 @@ fn encode_step_parts(
     let g = workspace.geometry;
     #[cfg(test)]
     let child_index = crate::qwen4exp_child_profile::span(enc, "index_projection_norm_pending");
-    if !projected
-        && !(g.hidden_size == 2048
-            && g.query_heads == 16
-            && crate::qwen4exp_metal::decode_structure::packets::bf16(
-                ctx,
-                enc,
-                [weights.index_query, weights.index_key],
-                input,
-                [&workspace.index_query_raw, &workspace.index_key_raw],
-            )?)
-    {
+    if !projected {
         encode_mat_vec_dispatch(
             ctx,
             enc,
@@ -4568,21 +4558,7 @@ fn encode_step_parts(
 
     #[cfg(test)]
     let child_qkv = crate::qwen4exp_child_profile::span(enc, "qkv_norm_publish");
-    if !projected
-        && !(g.hidden_size == 2048
-            && g.query_heads == 16
-            && crate::qwen4exp_metal::decode_structure::packets::q8(
-                ctx,
-                enc,
-                &[weights.query, weights.key, weights.value],
-                input,
-                &[
-                    &workspace.query_gate_projection,
-                    &workspace.key_raw,
-                    &workspace.value,
-                ],
-            )?)
-    {
+    if !projected {
         crate::qwen4exp_metal::q8_decode::project(
             ctx,
             enc,

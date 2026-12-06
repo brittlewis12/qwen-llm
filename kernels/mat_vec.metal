@@ -935,47 +935,6 @@ kernel void kernel_mat_vec_bf16_f32_tg(
     }
 }
 
-// Two independent BF16 projections of the same singleton F32 input.
-// The per-row split-K body is unchanged.
-kernel void kernel_qwen4exp_bf16_index_packet(
-        constant mat_vec_args * args [[buffer(0)]],
-        device const uint4 * w0 [[buffer(1)]],
-        device const uint4 * w1 [[buffer(2)]],
-        device const float4 * x [[buffer(3)]],
-        device float * y0 [[buffer(4)]],
-        device float * y1 [[buffer(5)]],
-        uint group [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sgitg [[simdgroup_index_in_threadgroup]],
-        ushort tiisg [[thread_index_in_simdgroup]]) {
-    const bool first = group < args[0].n_out;
-    const uint row = first ? group : group - args[0].n_out;
-    device const uint4 * weight = first ? w0 : w1;
-    device float * y = first ? y0 : y1;
-    threadgroup float partial[MAT_VEC_BF16_TG / 32];
-    const uint chunks = args[0].n_in / 8;
-    device const uint4 * w = weight + (ulong)row * chunks;
-    float s0 = 0.0f;
-    float s1 = 0.0f;
-    uint c = tid;
-    for (; c + MAT_VEC_BF16_TG < chunks; c += 2 * MAT_VEC_BF16_TG) {
-        const uint d = c + MAT_VEC_BF16_TG;
-        const uint4 a = w[c];
-        const uint4 b = w[d];
-        s0 += mv_bf16_dot8(a, x[2 * c], x[2 * c + 1]);
-        s1 += mv_bf16_dot8(b, x[2 * d], x[2 * d + 1]);
-    }
-    if (c < chunks) {
-        s0 += mv_bf16_dot8(w[c], x[2 * c], x[2 * c + 1]);
-    }
-    const float sum = simd_sum(s0 + s1);
-    if (tiisg == 0) partial[sgitg] = sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        y[row] = (partial[0] + partial[1]) + (partial[2] + partial[3]);
-    }
-}
-
 struct fn_bf16_members_args {
     uint n_in;
     uint n_out;

@@ -563,7 +563,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                 eprintln!("q8_tiles candidate={candidate} projections={count}");
                 assert_eq!(count > 0, candidate);
             } else if structure {
-                crate::qwen4exp_metal::decode_structure::with_override([candidate; 6], &mut replay);
+                crate::qwen4exp_metal::decode_structure::with_override([candidate; 4], &mut replay);
             } else {
                 replay();
             }

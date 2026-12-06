@@ -650,38 +650,27 @@ fn encode_gated_delta_net_inner(
     reserve_command(workspace, enc)?;
 
     let geometry = workspace.geometry;
-    let packet = geometry.hidden_size == 2048
-        && geometry.value_heads == 32
-        && crate::qwen4exp_metal::decode_structure::packets::q8(
-            ctx,
-            enc,
-            &[weights.qkv, weights.gate],
-            input,
-            &[&workspace.qkv, &workspace.gate],
-        )?;
-    if !packet {
-        crate::qwen4exp_metal::q8_decode::project(
-            ctx,
-            enc,
-            weights.qkv,
-            input,
-            &workspace.qkv,
-            geometry.hidden_size,
-            geometry.conv_width(),
-            geometry.hidden_size == 2048 && geometry.value_heads == 32,
-        )?;
-        crate::qwen4exp_metal::q8_decode::project(
-            ctx,
-            enc,
-            weights.gate,
-            input,
-            &workspace.gate,
-            geometry.hidden_size,
-            geometry.value_width(),
-            geometry.hidden_size == 2048 && geometry.value_heads == 32,
-        )?;
-    }
-    encode_recurrence_inner(ctx, enc, input, weights, workspace, true)?;
+    crate::qwen4exp_metal::q8_decode::project(
+        ctx,
+        enc,
+        weights.qkv,
+        input,
+        &workspace.qkv,
+        geometry.hidden_size,
+        geometry.conv_width(),
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
+    )?;
+    crate::qwen4exp_metal::q8_decode::project(
+        ctx,
+        enc,
+        weights.gate,
+        input,
+        &workspace.gate,
+        geometry.hidden_size,
+        geometry.value_width(),
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
+    )?;
+    encode_recurrence(ctx, enc, input, weights, workspace)?;
     encode_mat_vec_dispatch(
         ctx,
         enc,
@@ -730,19 +719,8 @@ fn encode_recurrence(
     weights: GatedDeltaNetMetalWeights<'_>,
     workspace: &GatedDeltaNetMetalWorkspace,
 ) -> Result<(), Qwen4ExpGdnError> {
-    encode_recurrence_inner(ctx, enc, input, weights, workspace, false)
-}
-
-fn encode_recurrence_inner(
-    ctx: &MetalContext,
-    enc: &KernelEncoder,
-    input: &MetalTensor,
-    weights: GatedDeltaNetMetalWeights<'_>,
-    workspace: &GatedDeltaNetMetalWorkspace,
-    singleton: bool,
-) -> Result<(), Qwen4ExpGdnError> {
     let geometry = workspace.geometry;
-    encode_recurrence_prepare_inner(ctx, enc, input, weights, workspace, singleton)?;
+    encode_recurrence_prepare(ctx, enc, input, weights, workspace)?;
     let value = workspace.qkv_conv.view_subrange(
         (2 * geometry.key_width()) as u64,
         vec![geometry.value_width() as u64],
@@ -780,23 +758,8 @@ fn encode_recurrence_prepare(
     weights: GatedDeltaNetMetalWeights<'_>,
     workspace: &GatedDeltaNetMetalWorkspace,
 ) -> Result<(), Qwen4ExpGdnError> {
-    encode_recurrence_prepare_inner(ctx, enc, input, weights, workspace, false)
-}
-
-fn encode_recurrence_prepare_inner(
-    ctx: &MetalContext,
-    enc: &KernelEncoder,
-    input: &MetalTensor,
-    weights: GatedDeltaNetMetalWeights<'_>,
-    workspace: &GatedDeltaNetMetalWorkspace,
-    singleton: bool,
-) -> Result<(), Qwen4ExpGdnError> {
     let geometry = workspace.geometry;
-    let fusion = if singleton {
-        controls::try_encode_singleton(ctx, enc, input, weights, workspace)?
-    } else {
-        controls::try_encode(ctx, enc, input, weights, workspace)?
-    };
+    let fusion = controls::try_encode(ctx, enc, input, weights, workspace)?;
     if fusion == controls::Fusion::Incumbent {
         encode_mat_vec_f32_sigmoid(
             ctx,

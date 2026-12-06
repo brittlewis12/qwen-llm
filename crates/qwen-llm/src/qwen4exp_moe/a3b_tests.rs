@@ -399,3 +399,78 @@ fn exact_expert_routes_are_inert_outside_the_released_geometry() {
     assert!(with_exact_experts(true, || exact_route(geometry(), false)));
     assert!(!with_exact_experts(false, || exact_route(geometry(), true)));
 }
+
+#[test]
+fn q4_k_gate_up_k2048_r4_is_bitwise_with_incumbent() {
+    use crate::metal::{
+        KernelEncoder, MetalContext, MetalTensor, encode_all_slots_gate_up_swiglu_native_fused,
+        encode_all_slots_gate_up_swiglu_native_fused_qwen4exp,
+    };
+    use objc2_metal::MTLCommandBuffer;
+
+    let Ok(ctx) = MetalContext::new() else {
+        return;
+    };
+    let (experts, n_in, n_out, top_k) = (16usize, 2048usize, 64usize, 4usize);
+    let row_bytes = (n_in / 256) * 144;
+    let total_rows = experts * n_out;
+    let gate_bytes: Vec<u8> = (0..total_rows * row_bytes)
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    let up_bytes: Vec<u8> = (0..total_rows * row_bytes)
+        .map(|i| ((i * 53 + 7) & 0xff) as u8)
+        .collect();
+    let gate_bank = MetalTensor::from_bytes(
+        &ctx,
+        &gate_bytes,
+        vec![n_in as u64, n_out as u64, experts as u64],
+        GgmlType::Q4_K,
+    )
+    .unwrap();
+    let up_bank = MetalTensor::from_bytes(
+        &ctx,
+        &up_bytes,
+        vec![n_in as u64, n_out as u64, experts as u64],
+        GgmlType::Q4_K,
+    )
+    .unwrap();
+    let input_vals: Vec<f32> = (0..n_in).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
+    let input = tensor_f32(&ctx, &input_vals, vec![n_in as u64]);
+    let ids_vals: [i32; 4] = [3, 7, 12, 15];
+    let ids = MetalTensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&ids_vals),
+        vec![top_k as u64],
+        GgmlType::I32,
+    )
+    .unwrap();
+    let status =
+        MetalTensor::from_bytes(&ctx, bytemuck::cast_slice(&[1i32]), vec![1], GgmlType::I32)
+            .unwrap();
+    let zero_out = vec![0.0f32; top_k * n_out];
+    let out_ref = tensor_f32(&ctx, &zero_out, vec![n_out as u64, top_k as u64]);
+    let out_cand = tensor_f32(&ctx, &zero_out, vec![n_out as u64, top_k as u64]);
+
+    let cb = ctx.queue.commandBuffer().unwrap();
+    {
+        let enc = KernelEncoder::begin(&cb);
+        encode_all_slots_gate_up_swiglu_native_fused(
+            &ctx, &enc, &gate_bank, &up_bank, &input, &ids, &status, &out_ref, n_in, n_out,
+            experts, top_k, 1e9,
+        )
+        .unwrap();
+        encode_all_slots_gate_up_swiglu_native_fused_qwen4exp(
+            &ctx, &enc, &gate_bank, &up_bank, &input, &ids, &status, &out_cand, n_in, n_out,
+            experts, top_k, 1e9,
+        )
+        .unwrap();
+    }
+    cb.commit();
+    cb.waitUntilCompleted();
+
+    let ref_v = read_f32(&out_ref);
+    let cand_v = read_f32(&out_cand);
+    for (i, (&a, &b)) in ref_v.iter().zip(cand_v.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at {i}: {a} vs {b}");
+    }
+}

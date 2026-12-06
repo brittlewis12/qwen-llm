@@ -293,6 +293,8 @@ pub(crate) use causal::graph::nodes_active as causal_node_graph_active;
 pub use causal::graph::{
     CausalGraphGuard, causal_graph_begin, causal_graph_finish, causal_node_graph_begin,
 };
+#[cfg(test)]
+pub(crate) use causal::with_hc_inject_epilogue_m5_override;
 #[cfg(feature = "perf-ablations")]
 pub use causal::{TokenPriceBook, TokenPriceGuard, TokenPriceMode};
 mod qos;

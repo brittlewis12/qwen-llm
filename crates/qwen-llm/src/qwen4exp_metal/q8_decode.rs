@@ -36,6 +36,19 @@ fn is_m5_tier(ctx: &MetalContext) -> bool {
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static M5_MODE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_m5_exact_mode_override<R>(mode: u8, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            M5_MODE_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(M5_MODE_OVERRIDE.with(|s| s.replace(Some(mode))));
+    work()
 }
 
 #[cfg(test)]
@@ -164,6 +177,8 @@ pub(crate) fn project(
     {
         if m5 {
             let mode = parse_mode(M5_EXACT_MODE_ENV);
+            #[cfg(test)]
+            let mode = M5_MODE_OVERRIDE.with(|s| s.get().unwrap_or(mode));
             if mode != 0 && try_encode_m5_q8_exact(ctx, enc, weight, input, output, k, n, mode)? {
                 return Ok(());
             }

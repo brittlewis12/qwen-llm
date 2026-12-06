@@ -481,6 +481,18 @@ thread_local! {
     static HC_INJECT_EPILOGUE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn with_hc_inject_epilogue_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(HC_INJECT_EPILOGUE_OVERRIDE.with(|c| c.replace(Some(value))));
+    work()
+}
+
 fn hc_inject_epilogue_m5_active(ctx: &MetalContext) -> bool {
     let enabled = hc_inject_epilogue_m5_enabled();
     #[cfg(test)]

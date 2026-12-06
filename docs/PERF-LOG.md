@@ -6,6 +6,38 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M4 Long-Prompt Prefill Baseline & 8K–32K Selected-Chunk Census
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max (128 GB, macOS 15, SDK `26.2`), clean
+  release `qwen-bench` at `1f2f25f7a`, separate processes under build lock +
+  Metal lease, thermal/power warnings all `false`, load 7.7→1.2. Measurement
+  and attribution only; no kernel or default changed.
+- Two-process `qwen-bench suite --pp 4096,8192,16384,32768 --runs 1 --seed 1`:
+  - **`pp4096`:** **1031.897 tok/s** (3973.76 ms; reps `1066.103 / 997.691`)
+  - **`pp8192`:** **950.420 tok/s** (8620.66 ms; reps `962.120 / 938.720`)
+  - **`pp16384`:** **847.773 tok/s** (19446.30 ms; reps `781.075 / 914.471`)
+  - **`pp32768`:** **834.640 tok/s** (39372.78 ms; reps `789.977 / 879.303`)
+- Accepted packed stage profiles + full 6,646-dispatch per-kernel GPU census
+  (0 overflow, `raw_coverage=1.000000`) on 2048-token chunks at dense `0..2048`
+  and selected `6144..8192` (8K), `14336..16384` (16K), `30720..32768` (32K):
+  - Chunk warm GPU: **1505.2 → 2133.9 → 2262.8 → 2376.3 ms** (`prof/warm`
+    `0.9988 / 1.0039 / 1.0054 / 0.9953`). The 10 QSA layers grow from
+    **404.0 ms (26.9%)** dense to **1033.2 / 1114.6 / 1217.4 ms (48.2% /
+    49.0% / 51.5%)** of every selected chunk (L7 mixer `19.95 → 82.09 → 89.87
+    → 100.20 ms`).
+  - **Selected QSA dominates** (`755.8 / 818.4 / 913.3 ms` isolated = **34.0% /
+    35.0% / 37.7%** of chunk): (1) `softmax_value_packed_gqa4_f16` **412.2 /
+    415.5 / 413.3 ms** (flat with depth, ~18% of chunk), (2)
+    `logits_packed_gqa4_f16` **256.3 / 260.5 / 260.3 ms** (~11% of chunk),
+    (3) `index_scores_packed_4x128_f16` **40.7 → 85.6 → 170.8 ms** (66% of
+    8K→32K depth growth; existing bitwise `index_reuse8_f32` ran the final 32K
+    band 1.84× faster at `0.147` vs `0.271 ms/call` but is gated on
+    `end/ratio >= 8192`), (4) `select_scan_f32` **15.5 → 21.5 → 33.3 ms**.
+  - Out-of-scope buckets (flat with depth): Q8_0 mat-mats **559.8 / 583.8 /
+    580.2 ms** (L34 domain), routed experts **547.8 / 567.2 / 558.4 ms**, GDN
+    non-Q8 **146.9 / 151.5 / 152.1 ms**, HC/router/PLE/misc **212.5–217.3 ms**.
+  [All samples, stage tables and per-kernel depth scaling](bench/2026-12-06-qwen4-m4-long-prefill-census/README.md).
+
 ## 2026-12-06 - Qwen4 Exact-Order Routed Experts (Decode): Fused K-Quant Gate/Up And Paired Q5_K Down, Bitwise, +1-4%
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, main `0a23c9924` (HC decode and router

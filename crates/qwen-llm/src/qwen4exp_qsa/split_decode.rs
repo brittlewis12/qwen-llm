@@ -40,26 +40,10 @@ crate::env_flag!(
 #[cfg(test)]
 thread_local! {
     static SPLIT_MERGE_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static SPLIT_VEC_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn with_split_vec_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
-    struct Restore(Option<bool>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SPLIT_VEC_M5_OVERRIDE.with(|s| s.set(self.0));
-        }
-    }
-    let _restore = Restore(SPLIT_VEC_M5_OVERRIDE.with(|s| s.replace(Some(value))));
-    work()
 }
 
 fn split_vec_m5_active(ctx: &MetalContext, g: QwenSparseAttentionMetalGeometry) -> bool {
-    let active = split_vec_m5_enabled();
-    #[cfg(test)]
-    let active = SPLIT_VEC_M5_OVERRIDE.with(|s| s.get().unwrap_or(active));
-    active
+    split_vec_m5_enabled()
         && g.query_heads == 16
         && g.kv_heads == 2
         && g.head_dim == 256

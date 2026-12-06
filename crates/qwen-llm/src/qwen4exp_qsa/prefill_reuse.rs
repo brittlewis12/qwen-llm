@@ -79,14 +79,15 @@ fn wide_decode_selector_active(visible: usize) -> bool {
 /// register chunks measured slower on M5 at every row length they cover.
 pub(super) const WIDE_SELECTOR_KEYS: [usize; 2] = [16, 32];
 /// Keys per thread compiled for the M5 shallow selector (`512 <= visible < 4096`),
-/// capped at 512 threads so `decode4` covers `512..=2048` and `decode8` covers
-/// `2049..4096` without paying 1024-thread barrier overhead.
+/// capped at 768 threads so `decode4` covers `512..=3072` (including 8K decode
+/// with generation) and `decode8` covers `3073..4095` (<=512 threads) without
+/// paying 1024-thread barrier overhead.
 pub(super) const SHALLOW_SELECTOR_KEYS: [usize; 2] = [4, 8];
 const WIDE_SELECTOR_MAX_THREADS: usize = 1024;
-const SHALLOW_SELECTOR_MAX_THREADS: usize = 512;
+const SHALLOW_SELECTOR_MAX_THREADS: usize = 768;
 
 crate::env_flag!(
-    /// M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector for shallow rows (512 <= visible < 4096 blocks, 2K-16K context): uses register-resident `decode4` (<=2048 blocks) or `decode8` (2049..4095 blocks) capped at 512 threads (<=16 simdgroups), leaving >=4096 blocks on the incumbent wide selector (`decode16`/`decode32`). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched. Default off; set 1 to enable.
+    /// M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector for shallow rows (512 <= visible < 4096 blocks, 2K-16K context): uses register-resident `decode4` (<=3072 blocks) or `decode8` (3073..4095 blocks) capped at 768 threads (<=24 simdgroups), leaving >=4096 blocks on the incumbent wide selector (`decode16`/`decode32`). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched. Default off; set 1 to enable.
     default_off shallow_decode_selector_m5_enabled,
     "QWEN_FN_QSA_SELECT_SHALLOW_M5"
 );

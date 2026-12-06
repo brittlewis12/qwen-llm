@@ -6,6 +6,42 @@ crate::env_flag!(
     "QWEN_FN_HC_READ_FUSED"
 );
 
+crate::env_flag!(
+    /// Qwen4 Q8_0 HC decode at branches4/H2048/rank256: fuse Q8_0 down projection with SiLU (1 row/TG, exact LCPP split-K and SIMD reductions) and prepare F32 injection before the block when its incumbent uses 1024 lanes, unlocking the existing causal FFN-epilogue and copy+inject folds. Set 0 for the incumbent; QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
+    default_off qwen4_flag,
+    "QWEN_FN_QWEN4_HC_READ_FUSED"
+);
+
+#[cfg(test)]
+thread_local! {
+    static QWEN4_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static QWEN4_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_qwen4_override<R>(value: bool, work: impl FnOnce() -> R) -> (R, usize) {
+    struct Restore(Option<bool>, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QWEN4_OVERRIDE.with(|s| s.set(self.0));
+            QWEN4_COUNT.with(|s| s.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        QWEN4_OVERRIDE.with(|s| s.replace(Some(value))),
+        QWEN4_COUNT.with(|s| s.replace(0)),
+    );
+    let result = work();
+    (result, QWEN4_COUNT.with(|s| s.get()))
+}
+
+pub(super) fn qwen4_enabled() -> bool {
+    let flag = qwen4_flag();
+    #[cfg(test)]
+    let flag = QWEN4_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
 pub(super) fn route_enabled() -> bool {
     enabled()
 }
@@ -17,6 +53,8 @@ pub(super) fn incumbent_tg_enabled() -> bool {
 }
 
 const INJECT: &str = "kernel_qwen4exp_hc_down_silu_inject_bf16";
+const Q8_DOWN: &str = "kernel_qwen4exp_hc_down_silu_q8_k8192";
+const Q8_INJECT: &str = "kernel_qwen4exp_hc_down_silu_inject_q8_k8192";
 
 // All tensor/device/disjointness checks precede this private encoder in the
 // parent HC contract. None means incumbent; Some(true) also prepared injection.
@@ -27,22 +65,32 @@ pub(super) fn try_encode(
     inject: Option<&MetalTensor>,
     scratch: &GatedResidualMetalScratch,
 ) -> Result<Option<bool>, MetalError> {
-    if !enabled()
-        || !incumbent_tg_enabled()
-        || (scratch.branch_count, scratch.hidden_size, scratch.low_rank) != (4, 2560, 320)
-        || down.dtype != GgmlType::BF16
-        || !down.offset.is_multiple_of(16)
-        || !scratch.normalized.offset.is_multiple_of(16)
-    {
-        return Ok(None);
-    }
+    let geometry = (scratch.branch_count, scratch.hidden_size, scratch.low_rank);
+    let (down_kernel, inject_kernel, down_groups, is_qwen4) = match (geometry, down.dtype) {
+        ((4, 2560, 320), GgmlType::BF16)
+            if enabled()
+                && incumbent_tg_enabled()
+                && down.offset.is_multiple_of(16)
+                && scratch.normalized.offset.is_multiple_of(16) =>
+        {
+            (DOWN, INJECT, 320usize, false)
+        }
+        ((4, 2048, 256), GgmlType::Q8_0)
+            if qwen4_enabled()
+                && crate::metal::mat_vec_q8_0_lcpp_enabled()
+                && down.offset.is_multiple_of(2) =>
+        {
+            (Q8_DOWN, Q8_INJECT, 256usize, true)
+        }
+        _ => return Ok(None),
+    };
     let prepared = inject.is_some_and(|w| w.dtype == GgmlType::F32)
         && hc_combine_wide()
         && ctx
             .pipeline("kernel_qwen4exp_hc_combine_f32")?
             .maxTotalThreadsPerThreadgroup()
             >= 1024;
-    let pipeline = match ctx.pipeline(if prepared { INJECT } else { DOWN }) {
+    let pipeline = match ctx.pipeline(if prepared { inject_kernel } else { down_kernel }) {
         Ok(p)
             if p.threadExecutionWidth() == 32
                 && p.maxTotalThreadsPerThreadgroup() >= 128
@@ -64,7 +112,11 @@ pub(super) fn try_encode(
     enc.set_threadgroup_memory(0, 0);
     enc.dispatch(
         MTLSize {
-            width: if prepared { 324 } else { 320 },
+            width: if prepared {
+                down_groups + scratch.branch_count
+            } else {
+                down_groups
+            },
             height: 1,
             depth: 1,
         },
@@ -74,6 +126,11 @@ pub(super) fn try_encode(
             depth: 1,
         },
     );
+    #[cfg(test)]
+    if is_qwen4 {
+        QWEN4_COUNT.with(|s| s.set(s.get() + 1));
+    }
+    let _ = is_qwen4;
     Ok(Some(prepared))
 }
 

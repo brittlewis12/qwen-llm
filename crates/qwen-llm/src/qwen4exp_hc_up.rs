@@ -1,9 +1,54 @@
 use super::*;
 
+crate::env_flag!(
+    /// Qwen4 Q8_0 HC up-mix at branches4/H2048/rank256: fuse Q8_0 up projection and gated branch mean while preserving the exact incumbent LCPP lane dots and both 32-lane SIMD reductions. Set 0 for separate projection and gated mean; QWEN_FN_HC_UP_MIX=0 and QWEN_MATVEC_Q8_0_LCPP=0 retain priority.
+    default_off qwen4_flag,
+    "QWEN_FN_QWEN4_HC_UP_MIX"
+);
+
+#[cfg(test)]
+thread_local! {
+    static QWEN4_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static QWEN4_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_qwen4_override<R>(value: bool, work: impl FnOnce() -> R) -> (R, usize) {
+    struct Restore(Option<bool>, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QWEN4_OVERRIDE.with(|s| s.set(self.0));
+            QWEN4_COUNT.with(|s| s.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        QWEN4_OVERRIDE.with(|s| s.replace(Some(value))),
+        QWEN4_COUNT.with(|s| s.replace(0)),
+    );
+    let result = work();
+    (result, QWEN4_COUNT.with(|s| s.get()))
+}
+
+pub(super) fn qwen4_enabled() -> bool {
+    let flag = qwen4_flag();
+    #[cfg(test)]
+    let flag = QWEN4_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
 pub(super) fn eligible(scratch: &GatedResidualMetalScratch, dtype: GgmlType) -> bool {
-    (scratch.branch_count, scratch.hidden_size, scratch.low_rank) == (4, 2560, 320)
-        && (dtype == GgmlType::Q8_0
-            || (dtype == GgmlType::BF16 && bf16_enabled() && scratch.low.offset.is_multiple_of(16)))
+    match (scratch.branch_count, scratch.hidden_size, scratch.low_rank) {
+        (4, 2560, 320) => {
+            dtype == GgmlType::Q8_0
+                || (dtype == GgmlType::BF16
+                    && bf16_enabled()
+                    && scratch.low.offset.is_multiple_of(16))
+        }
+        (4, 2048, 256) => {
+            dtype == GgmlType::Q8_0 && qwen4_enabled() && crate::metal::mat_vec_q8_0_lcpp_enabled()
+        }
+        _ => false,
+    }
 }
 
 /// `0` keeps BF16 HC up projections (GSQ-RCO) on the separate mat-vec and
@@ -18,9 +63,10 @@ pub(super) fn bf16_enabled() -> bool {
 
 const Q8_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_q8_k320";
 const BF16_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_bf16_k320";
+const Q8_EXACT_K256_KERNEL: &str = "kernel_qwen4exp_hc_up_mix_q8_exact_k256";
 
 pub(crate) fn preflight(ctx: &MetalContext) -> Result<(), Qwen4ExpMetalError> {
-    for name in [Q8_KERNEL, BF16_KERNEL] {
+    for name in [Q8_KERNEL, BF16_KERNEL, Q8_EXACT_K256_KERNEL] {
         let pipeline = ctx.pipeline(name)?;
         if pipeline.threadExecutionWidth() != 32
             || pipeline.maxTotalThreadsPerThreadgroup() < 128
@@ -35,7 +81,7 @@ pub(crate) fn preflight(ctx: &MetalContext) -> Result<(), Qwen4ExpMetalError> {
 }
 
 pub(crate) fn supported(ctx: &MetalContext) -> Result<bool, Qwen4ExpMetalError> {
-    for name in [Q8_KERNEL, BF16_KERNEL] {
+    for name in [Q8_KERNEL, BF16_KERNEL, Q8_EXACT_K256_KERNEL] {
         let p = ctx.pipeline(name)?;
         if !(p.threadExecutionWidth() == 32
             && p.maxTotalThreadsPerThreadgroup() >= 128
@@ -53,7 +99,10 @@ pub(super) fn encode(
     up: &MetalTensor,
     scratch: &GatedResidualMetalScratch,
 ) -> Result<(), MetalError> {
-    let pipeline = ctx.pipeline(if up.dtype == GgmlType::BF16 {
+    let is_qwen4 = (scratch.branch_count, scratch.hidden_size, scratch.low_rank) == (4, 2048, 256);
+    let pipeline = ctx.pipeline(if is_qwen4 {
+        Q8_EXACT_K256_KERNEL
+    } else if up.dtype == GgmlType::BF16 {
         BF16_KERNEL
     } else {
         Q8_KERNEL
@@ -73,7 +122,7 @@ pub(super) fn encode(
     }
     enc.dispatch(
         MTLSize {
-            width: 640,
+            width: scratch.hidden_size / 4,
             height: 1,
             depth: 1,
         },
@@ -83,6 +132,10 @@ pub(super) fn encode(
             depth: 1,
         },
     );
+    #[cfg(test)]
+    if is_qwen4 {
+        QWEN4_COUNT.with(|s| s.set(s.get() + 1));
+    }
     Ok(())
 }
 

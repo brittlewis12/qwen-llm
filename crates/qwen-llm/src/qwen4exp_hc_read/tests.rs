@@ -315,3 +315,258 @@ fn native_hc_axis_matches_member_reductions_and_guards() {
         guard(t);
     }
 }
+
+fn q8_blocks(state: &mut u64, blocks: usize, amplitude: f32) -> Vec<u8> {
+    let next_u32 = |s: &mut u64| {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s >> 32) as u32
+    };
+    let mut out = Vec::with_capacity(blocks * 34);
+    for b in 0..blocks {
+        let scale = if b % 97 == 0 {
+            -0.0f32
+        } else {
+            ((next_u32(state) >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * amplitude
+        };
+        out.extend_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+        for _ in 0..32 {
+            out.push(next_u32(state) as u8);
+        }
+    }
+    out
+}
+
+fn guarded_q8(ctx: &MetalContext, bytes: &[u8], shape: Vec<u64>, offset: usize) -> MetalTensor {
+    let mut storage = vec![0xa5u8; offset + bytes.len() + 64];
+    storage[offset..offset + bytes.len()].copy_from_slice(bytes);
+    let len = storage.len();
+    assert!(len >= offset + bytes.len() + 64);
+    let buffer = ctx.buffer_from(&storage).unwrap();
+    MetalTensor {
+        buffer,
+        offset: offset as u64,
+        shape,
+        dtype: GgmlType::Q8_0,
+        provenance: crate::metal::MetalTensorProvenance::OwnedWritable,
+    }
+}
+
+fn guard_at(t: &MetalTensor, prefix: usize) {
+    let b = unsafe {
+        std::slice::from_raw_parts(t.buffer.contents().as_ptr().cast::<u8>(), t.buffer.length())
+    };
+    assert!(b[..prefix].iter().all(|&v| v == 0xa5));
+    assert!(
+        b[prefix + t.n_bytes() as usize..prefix + t.n_bytes() as usize + 64]
+            .iter()
+            .all(|&v| v == 0xa5)
+    );
+}
+
+#[test]
+fn qwen4_q8_hc_read_and_up_mix_match_incumbent_bits_with_offsets() {
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    if !crate::metal::mat_vec_q8_0_lcpp_enabled() || !hc_combine_wide() {
+        return;
+    }
+    let mut state = 0x510e527fade682d1u64;
+    let mut q8_state = 0x9b05688c2b3e6c1fu64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 20001) as f32 / 10000. - 1.
+    };
+    for mode in 0..3 {
+        let x: Vec<f32> = (0..8192)
+            .map(|i| match mode {
+                0 => next() * 3.0,
+                1 => {
+                    if i % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                _ => {
+                    if i % 4 == 0 {
+                        -0.0
+                    } else {
+                        next() * 0.25
+                    }
+                }
+            })
+            .collect();
+        let down_bytes = q8_blocks(&mut q8_state, 8192 * 256 / 32, 0.01);
+        let up_bytes = q8_blocks(&mut q8_state, 256 * 8192 / 32, 0.02);
+        let iw: Vec<f32> = (0..8192 * 4).map(|_| next() * 0.05).collect();
+        let nw: Vec<f32> = (0..8192).map(|_| 1.0 + next() * 0.2).collect();
+        let out: Vec<f32> = (0..2048).map(|_| next()).collect();
+        let f = |v: &[f32], s| guarded(&ctx, bytemuck::cast_slice(v), s, GgmlType::F32);
+        // Use a non-16-byte-aligned (2-byte aligned) offset for Q8_0 to verify
+        // no 16-byte alignment assumption exists in the Q8_0 kernels.
+        let down = guarded_q8(&ctx, &down_bytes, vec![8192, 256], 66);
+        let up = guarded_q8(&ctx, &up_bytes, vec![256, 8192], 66);
+        let norm_w = f(&nw, vec![8192]);
+        let inject = f(&iw, vec![8192, 4]);
+        let block = f(&out, vec![2048]);
+        let weights = GatedResidualMetalReadWeights {
+            norm: &norm_w,
+            down: &down,
+            up: &up,
+        };
+        let make_scratch = || {
+            let mut s = GatedResidualMetalScratch::new(&ctx, 4, 2048, 256).unwrap();
+            s.bind_hc_up_mix(true);
+            s.normalized = f(&vec![f32::NAN; 8192], vec![8192]);
+            s.low = f(&vec![f32::NAN; 256], vec![256]);
+            s.raw_gate = f(&vec![f32::NAN; 8192], vec![8192]);
+            s.mixed = f(&vec![f32::NAN; 2048], vec![2048]);
+            s.injection = f(&vec![f32::from_bits(0x7fc12345); 4], vec![4]);
+            s
+        };
+
+        // Incumbent baseline: both Qwen4 HC flags off.
+        let base_in = f(&x, vec![8192]);
+        let mut base_s = make_scratch();
+        let (((), base_up_calls), base_read_calls) = with_qwen4_override(false, || {
+            hc_up::with_qwen4_override(false, || {
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                encode_gated_residual_mix(
+                    &ctx,
+                    &enc,
+                    &base_in,
+                    &block,
+                    1e-6,
+                    weights,
+                    &inject,
+                    &mut base_s,
+                )
+                .unwrap()
+                .encode_combine()
+                .unwrap();
+                enc.end();
+                cmd.commit();
+                base_s.release_after().unwrap();
+            })
+        });
+        assert_eq!(base_read_calls, 0);
+        assert_eq!(base_up_calls, 0);
+
+        // Candidate: both Qwen4 HC read fusion and exact up-mix enabled.
+        let cand_in = f(&x, vec![8192]);
+        let mut cand_s = make_scratch();
+        let ((census, cand_up_calls), cand_read_calls) = with_qwen4_override(true, || {
+            hc_up::with_qwen4_override(true, || {
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                crate::metal::dispatch_census_begin();
+                encode_gated_residual_mix(
+                    &ctx,
+                    &enc,
+                    &cand_in,
+                    &block,
+                    1e-6,
+                    weights,
+                    &inject,
+                    &mut cand_s,
+                )
+                .unwrap()
+                .encode_combine()
+                .unwrap();
+                let census = crate::metal::dispatch_census_take();
+                enc.end();
+                cmd.commit();
+                cand_s.release_after().unwrap();
+                census
+            })
+        });
+        assert_eq!(cand_read_calls, 1);
+        assert_eq!(cand_up_calls, 1);
+        // norm + down_silu_inject + up_mix + inject = 4 dispatches (down from 6).
+        assert_eq!(census.len(), 4);
+        assert_eq!(census[1].grid_width, 260);
+        assert_eq!(census[2].grid_width, 512);
+        assert_eq!(bits(&cand_in), bits(&base_in));
+        assert_eq!(bits(&cand_s.normalized), bits(&base_s.normalized));
+        assert_eq!(bits(&cand_s.low), bits(&base_s.low));
+        assert_eq!(bits(&cand_s.raw_gate), bits(&base_s.raw_gate));
+        assert_eq!(bits(&cand_s.mixed), bits(&base_s.mixed));
+        assert_eq!(bits(&cand_s.injection), bits(&base_s.injection));
+
+        // Final read (no inject): injection scratch stays untouched, 3 dispatches.
+        let final_in = f(&x, vec![8192]);
+        let mut final_base = make_scratch();
+        let mut final_cand = make_scratch();
+        with_qwen4_override(false, || {
+            hc_up::with_qwen4_override(false, || {
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                encode_final_gated_residual_mix(
+                    &ctx,
+                    &enc,
+                    &final_in,
+                    1e-6,
+                    weights,
+                    &mut final_base,
+                )
+                .unwrap();
+                enc.end();
+                cmd.commit();
+                final_base.release_after().unwrap();
+            })
+        });
+        let ((final_census, _), _) = with_qwen4_override(true, || {
+            hc_up::with_qwen4_override(true, || {
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                crate::metal::dispatch_census_begin();
+                encode_final_gated_residual_mix(
+                    &ctx,
+                    &enc,
+                    &final_in,
+                    1e-6,
+                    weights,
+                    &mut final_cand,
+                )
+                .unwrap();
+                let census = crate::metal::dispatch_census_take();
+                enc.end();
+                cmd.commit();
+                final_cand.release_after().unwrap();
+                census
+            })
+        });
+        assert_eq!(final_census.len(), 3);
+        assert_eq!(final_census[1].grid_width, 256);
+        assert_eq!(final_census[2].grid_width, 512);
+        assert_eq!(bits(&final_cand.low), bits(&final_base.low));
+        assert_eq!(bits(&final_cand.raw_gate), bits(&final_base.raw_gate));
+        assert_eq!(bits(&final_cand.mixed), bits(&final_base.mixed));
+        assert_eq!(bits(&final_cand.injection), vec![0x7fc12345; 4]);
+
+        for t in [
+            &base_in,
+            &cand_in,
+            &final_in,
+            &norm_w,
+            &inject,
+            &block,
+            &cand_s.normalized,
+            &cand_s.low,
+            &cand_s.raw_gate,
+            &cand_s.mixed,
+            &cand_s.injection,
+            &final_cand.mixed,
+        ] {
+            guard(t);
+        }
+        guard_at(&down, 66);
+        guard_at(&up, 66);
+    }
+}

@@ -17,7 +17,7 @@ pub(crate) mod decode_projection;
 pub(crate) mod decode_structure;
 mod hc_device;
 #[path = "qwen4exp_hc_read.rs"]
-mod hc_read;
+pub(crate) mod hc_read;
 pub(crate) mod q8_decode;
 
 #[cfg(test)]

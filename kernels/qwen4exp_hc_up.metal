@@ -105,3 +105,66 @@ kernel void kernel_qwen4exp_hc_up_mix_bf16_batch(
     const uint seq = group.y;
     fn_hc_up_mix_bf16(weight, seq == 0 ? low0 : seq == 1 ? low1 : seq == 2 ? low2 : low3, seq == 0 ? normalized0 : seq == 1 ? normalized1 : seq == 2 ? normalized2 : normalized3, seq == 0 ? raw0 : seq == 1 ? raw1 : seq == 2 ? raw2 : raw3, seq == 0 ? mixed0 : seq == 1 ? mixed1 : seq == 2 ? mixed2 : mixed3, group.x, sg, lane);
 }
+
+// Exact-order Q8_0 HC up + gated-mean for rank 256 (8 Q8_0 blocks, 4 branches).
+// Each SIMDgroup owns one hidden index across all four branches, preserving the
+// exact incumbent LCPP lane dots and both 32-lane SIMD reductions, then applies
+// the exact hc_gated_mean_f32 epilogue without re-reading raw_gate.
+template <uint HIDDEN>
+inline void fn_hc_up_mix_q8_exact_k256(
+        device const uchar * weight,
+        device const float * low,
+        device const float * normalized,
+        device float * raw_gate,
+        device float * mixed,
+        uint group, ushort sg, ushort lane) {
+    const uint hidden = group * 4u + uint(sg);
+    if (hidden >= HIDDEN) return;
+    constexpr ushort NQ = 8;
+    constexpr uint NB = 8;
+    constexpr ulong ROW_STRIDE = ulong(NB) * 34ul;
+    constexpr ulong BRANCH_STRIDE = ulong(HIDDEN) * ROW_STRIDE;
+
+    const ushort ix = lane / 4;
+    const ushort il = lane % 4;
+    device const float * xb = low + ulong(ix) * 32ul + ulong(il) * NQ;
+    float xv[NQ];
+    for (ushort i = 0; i < NQ; ++i) xv[i] = xb[i];
+
+    device const uchar * base = weight + ulong(hidden) * ROW_STRIDE + ulong(ix) * 34ul;
+    float totals[4];
+    for (ushort b = 0; b < 4; ++b) {
+        device const uchar * blk = base + ulong(b) * BRANCH_STRIDE;
+        device const half * dh = (device const half *)blk;
+        device const int8_t * qs = (device const int8_t *)(blk + 2) + il * NQ;
+        float sumq = 0.0f;
+        for (ushort i = 0; i < NQ; ++i) sumq += (float)qs[i] * xv[i];
+        const float sumf = simd_sum(sumq * (float)dh[0]);
+        totals[b] = simd_sum(lane == 0 ? sumf : 0.0f);
+    }
+    if (lane == 0) {
+        float sum = 0.0f;
+#pragma clang loop unroll(disable)
+        for (uint b = 0; b < 4; ++b) {
+            const ulong index = ulong(b) * HIDDEN + hidden;
+            volatile float raw = totals[b];
+            raw_gate[index] = raw;
+            const float gate = 1.0f / (1.0f + exp(-raw));
+            sum += gate * normalized[index];
+        }
+        mixed[hidden] = sum / 4.0f;
+    }
+}
+
+kernel void kernel_qwen4exp_hc_up_mix_q8_exact_k256(
+        device const uchar * weight [[buffer(0)]],
+        device const float * low [[buffer(1)]],
+        device const float * normalized [[buffer(2)]],
+        device float * raw_gate [[buffer(3)]],
+        device float * mixed [[buffer(4)]],
+        uint group [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    fn_hc_up_mix_q8_exact_k256<2048u>(
+        weight, low, normalized, raw_gate, mixed, group, sg, lane);
+}

@@ -519,15 +519,16 @@ fn qwen4_decode_gate_corpus(lever: &str) {
     };
     let q8 = lever == "q8_tiles";
     let structure = lever == "structure";
+    let hc = lever == "hc";
     for candidate in [false, true] {
         runner.reset().unwrap();
         runner.workspace.restore_checkpoint_for_tests(&empty);
         runner
             .workspace
-            .configure_guarded_topk(&ctx, q8 || structure || lever == "split" || candidate)
+            .configure_guarded_topk(&ctx, q8 || structure || hc || lever == "split" || candidate)
             .unwrap();
-        runner.workspace.configure_hc_up_mix(&ctx, false).unwrap();
-        let split = q8 || structure || (lever != "topk" && candidate);
+        runner.workspace.configure_hc_up_mix(&ctx, hc).unwrap();
+        let split = q8 || structure || hc || (lever != "topk" && candidate);
         let mut replay = || {
             for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
                 let logits = runner.forward_token(token).unwrap();
@@ -567,6 +568,14 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                 assert_eq!(count > 0, candidate);
             } else if structure {
                 crate::qwen4exp_metal::decode_structure::with_override([candidate; 4], &mut replay);
+            } else if hc {
+                let (((), up_calls), read_calls) =
+                    crate::qwen4exp_metal::hc_read::with_qwen4_override(candidate, || {
+                        crate::qwen4exp_metal::hc_up::with_qwen4_override(candidate, &mut replay)
+                    });
+                eprintln!("hc candidate={candidate} read_calls={read_calls} up_calls={up_calls}");
+                assert_eq!(read_calls > 0, candidate);
+                assert_eq!(up_calls > 0, candidate);
             } else {
                 replay();
             }
@@ -586,7 +595,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
         delta / targets as f64,
         kl / targets as f64
     );
-    if lever == "topk" || q8 || structure {
+    if lever == "topk" || q8 || structure || hc {
         assert_eq!(exact, targets);
     } else {
         assert!((delta / targets as f64).abs() <= 0.005 && kl / targets as f64 <= 0.01);
@@ -621,4 +630,10 @@ fn qwen4_decode_gate_q8_tiles_corpus() {
 #[ignore = "real Qwen4 teacher-forced singleton decode structure witness"]
 fn qwen4_decode_structure_corpus() {
     qwen4_decode_gate_corpus("structure");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced singleton HC read/up-mix witness"]
+fn qwen4_decode_hc_corpus() {
+    qwen4_decode_gate_corpus("hc");
 }

@@ -87,10 +87,37 @@ const WIDE_SELECTOR_MAX_THREADS: usize = 1024;
 const SHALLOW_SELECTOR_MAX_THREADS: usize = 768;
 
 crate::env_flag!(
-    /// M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector for shallow rows (512 <= visible < 4096 blocks, 2K-16K context): uses register-resident `decode4` (<=3072 blocks) or `decode8` (3073..4095 blocks) capped at 768 threads (<=24 simdgroups), leaving >=4096 blocks on the incumbent wide selector (`decode16`/`decode32`). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched. Default off; set 1 to enable.
-    default_off shallow_decode_selector_m5_enabled,
+    /// Default-on M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector for shallow rows (512 <= visible < 4096 blocks, 2K-16K context): uses register-resident `decode4` (<=3072 blocks) or `decode8` (3073..4095 blocks) capped at 768 threads (<=24 simdgroups), leaving >=4096 blocks on the incumbent wide selector (`decode16`/`decode32`). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched. Set 0 for incumbent `qsa_select_scan_f32`; `QWEN_FN_QSA_DECODE_SELECT=0` retains priority.
+    default_on shallow_decode_selector_m5_enabled,
     "QWEN_FN_QSA_SELECT_SHALLOW_M5"
 );
+
+#[cfg(test)]
+thread_local! {
+    static SHALLOW_SELECTOR_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shallow_decode_selector_m5_override<R>(
+    value: bool,
+    work: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHALLOW_SELECTOR_M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SHALLOW_SELECTOR_M5_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn shallow_decode_selector_m5_active() -> bool {
+    let active = shallow_decode_selector_m5_enabled();
+    #[cfg(test)]
+    let active = SHALLOW_SELECTOR_M5_OVERRIDE.with(|s| s.get().unwrap_or(active));
+    active
+}
 
 /// Fewest whole SIMD groups whose `keys`-key chunks cover `visible` blocks.
 pub(super) fn wide_selector_threads(keys: usize, visible: usize) -> usize {
@@ -147,7 +174,7 @@ pub(super) fn wide_decode_selector(
     }
     if qwen4_geometry
         && (512..WIDE_SELECTOR_MIN_VISIBLE).contains(&visible)
-        && shallow_decode_selector_m5_enabled()
+        && shallow_decode_selector_m5_active()
     {
         return wide_selector_for_keys(
             ctx,

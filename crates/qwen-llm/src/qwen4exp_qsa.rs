@@ -34,6 +34,14 @@ pub(crate) fn with_split_merge_m5_override<R>(value: bool, work: impl FnOnce() -
     split_decode::with_split_merge_m5_override(value, work)
 }
 
+#[cfg(test)]
+pub(crate) fn with_shallow_decode_selector_m5_override<R>(
+    value: bool,
+    work: impl FnOnce() -> R,
+) -> R {
+    prefill_reuse::with_shallow_decode_selector_m5_override(value, work)
+}
+
 use crate::metal_forward::{
     MfError, encode_mat_mat_dispatch_without_fewrow, encode_mat_vec_dispatch,
     encode_qwen4exp_prefill_mat_mat,

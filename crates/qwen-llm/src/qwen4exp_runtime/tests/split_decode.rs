@@ -523,6 +523,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
     let m5_routes = lever == "m5_routes";
     let m5_round2 = lever == "m5_round2";
     let m5_round3 = lever == "m5_round3";
+    let m5_round4 = lever == "m5_round4";
     for candidate in [false, true] {
         runner.reset().unwrap();
         runner.workspace.restore_checkpoint_for_tests(&empty);
@@ -535,13 +536,14 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                     || m5_routes
                     || m5_round2
                     || m5_round3
+                    || m5_round4
                     || lever == "split"
                     || candidate,
             )
             .unwrap();
         runner
             .workspace
-            .configure_hc_up_mix(&ctx, hc || m5_routes || m5_round2 || m5_round3)
+            .configure_hc_up_mix(&ctx, hc || m5_routes || m5_round2 || m5_round3 || m5_round4)
             .unwrap();
         let split = q8
             || structure
@@ -549,6 +551,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
             || m5_routes
             || m5_round2
             || m5_round3
+            || m5_round4
             || (lever != "topk" && candidate);
         let mut replay = || {
             for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
@@ -619,6 +622,11 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                         crate::qwen4exp_qsa::with_split_merge_m5_override(candidate, &mut replay)
                     })
                 });
+            } else if m5_round4 {
+                crate::qwen4exp_qsa::with_shallow_decode_selector_m5_override(
+                    candidate,
+                    &mut replay,
+                );
             } else {
                 replay();
             }
@@ -638,7 +646,8 @@ fn qwen4_decode_gate_corpus(lever: &str) {
         delta / targets as f64,
         kl / targets as f64
     );
-    if lever == "topk" || q8 || structure || hc || m5_routes || m5_round2 || m5_round3 {
+    if lever == "topk" || q8 || structure || hc || m5_routes || m5_round2 || m5_round3 || m5_round4
+    {
         assert_eq!(exact, targets);
     } else {
         assert!((delta / targets as f64).abs() <= 0.005 && kl / targets as f64 <= 0.01);
@@ -697,4 +706,10 @@ fn qwen4_decode_m5_round2_corpus() {
 #[ignore = "real Qwen4 teacher-forced singleton M5 decode round-3 witness"]
 fn qwen4_decode_m5_round3_corpus() {
     qwen4_decode_gate_corpus("m5_round3");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced singleton M5 decode round-4 witness"]
+fn qwen4_decode_m5_round4_corpus() {
+    qwen4_decode_gate_corpus("m5_round4");
 }

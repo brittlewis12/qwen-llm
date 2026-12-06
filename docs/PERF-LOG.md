@@ -6,6 +6,21 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M4 Max Decode Round-2 Levers (Negative/Neutral — Reverted)
+
+- Follow-up experiments on M4 Max (`main` `90b16e4c6`, `76.8 tok/s` 8K baseline). Both
+  exact-order levers were A-B-B-A qualified and **reverted** (no net wall-time gain):
+- **`Q4_K` expert gate/up `k2048_r4` (`aab8d5029`, reverted `1287bb9ca`):**
+  Bitwise (`0/4096` diffs) and `-35.9%` in warm-bank microbench (`0.5553 -> 0.3560 ms`),
+  but **`0.836 -> 0.864 ms`** in 8K real-model census (`226 MB` cold DRAM: `512` vs `2048`
+  TGs hurt latency hiding); `tg128` A-B-B-A `d0/8K/32K` `-4.80% / -0.87% / +3.02%`.
+- **`QSA split_merge tg=256` (`ef2d143c1`, reverted `90d8d6e76`):**
+  `-39.9%` in 10x isolated microbench (`2.4090 -> 1.4485 ms`), but **`0.252 -> 0.222 ms`**
+  (`-0.030 ms/tok`) in 8K census; `tg128` A-B-B-A `d0/8K/32K` `+3.62% / -1.72% / -1.26%`.
+- **Screened only (not implemented):** `HC rms_norm` 84x (`tg=1024` `1.2014 ms` beats
+  `tg=256` `1.8762 ms` and `tg=128` `2.4583 ms`).
+  [All samples, census, and isolated screens](bench/2026-12-06-qwen4-m4-decode-round2-levers.md).
+
 ## 2026-12-06 - Qwen4 M4 Max Decode Round-2 Baseline & 8K Census (`76.8 tok/s`)
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, `main` `90b16e4c6`, clean release `qwen-bench`

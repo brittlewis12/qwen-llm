@@ -17,8 +17,8 @@ use crate::metal::{
     encode_moe_swiglu_iq3_s_f32_fast, encode_moe_swiglu_iq3_xxs_f32,
     encode_moe_swiglu_iq3_xxs_f32_fast, encode_moe_swiglu_iq3_xxs_f32_grouped_slots_n16,
     encode_moe_swiglu_iq4_xs_f32, encode_moe_swiglu_iq4_xs_f32_grouped_slots_n16,
-    encode_moe_weighted_sum_f32, encode_moe_weighted_sum_packed_f32, encode_shared_swiglu_q8_0_f32,
-    encode_silu_mul_f32, encode_topk_logits_softmax_dot_sigmoid_packed_f32,
+    encode_moe_weighted_sum_f32, encode_moe_weighted_sum_packed_f32, encode_silu_mul_f32,
+    encode_topk_logits_softmax_dot_sigmoid_packed_f32,
     encode_topk_logits_softmax_dot_sigmoid_packed_f32_status, encode_topk_logits_softmax_f32,
     encode_topk_logits_softmax_f32_status,
 };
@@ -2128,7 +2128,7 @@ fn encode_singleton_shared_gate_up(
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
     if weights.shared_gate.dtype == GgmlType::Q8_0 && weights.shared_up.dtype == GgmlType::Q8_0 {
-        encode_shared_swiglu_q8_0_f32(
+        crate::qwen4exp_metal::q8_decode::shared_swiglu(
             ctx,
             enc,
             weights.shared_gate,
@@ -2137,6 +2137,7 @@ fn encode_singleton_shared_gate_up(
             buffers.shared_inner,
             g.hidden_size,
             g.shared_intermediate_size,
+            g.hidden_size == 2048 && g.expert_count == 256 && g.experts_per_token == 8,
         )?;
     } else {
         // A causal FFN epilogue keeps routed outputs live until injection.

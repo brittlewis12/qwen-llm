@@ -676,7 +676,7 @@ fn encode_gated_delta_net_inner(
         geometry.hidden_size == 2048 && geometry.value_heads == 32,
     )?;
     encode_recurrence(ctx, enc, input, weights, workspace)?;
-    encode_mat_vec_dispatch(
+    crate::qwen4exp_metal::q8_decode::project(
         ctx,
         enc,
         weights.output,
@@ -684,6 +684,7 @@ fn encode_gated_delta_net_inner(
         destination.unwrap_or(&workspace.output),
         geometry.value_width(),
         geometry.hidden_size,
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
     )?;
 
     Ok(())

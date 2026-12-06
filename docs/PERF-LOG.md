@@ -6,6 +6,49 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M5 Ultra Packed Prefill: Five Bitwise-Exact Routes Enabled, +26.6% to +48.3% (`1,565 -> 2,320 tok/s` at `pp32K`, Strict Beat)
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 16Q/2KV, 256 experts
+  top-8), M5 Ultra (256 GB, 80 cores, Metal 4 TensorOps, AC power), based on
+  `085cb6b25`, shipped default-on at `7243ad0c5` (test fix `6c72aefab`).
+  Strictly Qwen4 on Apple10 / tensor tier; M5 TensorOps QSA index scoring
+  (`qsa_index_tensor_f32`) stays active; Flash-Next and M4 Max untouched; zero
+  new GPU buffers and zero operand narrowing.
+- **Five bitwise-exact routes promoted default-on (`7243ad0c5`, `=0` rollback each):**
+  1. **`QWEN_FN_QSA_PREFILL_Q16_M5`** (`5840259bc`): exact-order Q16 selected
+     QSA value (`d64_sg1_p4`, `347.1 -> 136.1 ms/chunk`, 2.55x) + logits
+     (`gqa8_s16_b4`, `109.3 -> 64.9 ms/chunk`, 1.68x); `-255.8 ms/chunk` total.
+  2. **`QWEN_FN_M5_SMALL_F32_PREFILL`** (`a579a8f5b`): linear K-order full-F32
+     SIMD MMA for router `(2048, 256)`, HC inject `(8192, 4)`, and GDN controls
+     `(2048, 32)` (`108.9 -> 29.1 ms/chunk`, 3.75x, `-79.9 ms/chunk`).
+  3. **`QWEN_FN_M5_PLE_MMA`** & **`QWEN_FN_M5_QSA_INDEX_MMA`** (`da6ec77d8`):
+     full-F32 BF16 MMA for Qwen4 `K=2048` PLE and QSA `idx_q`/`idx_k`
+     (`98.4 -> 17.9 ms/chunk`, 5.49x, `-80.4 ms/chunk`).
+  4. **`QWEN_FN_M5_PARALLEL_BUCKET`** (`38cdb248a`): integer-exact parallel MoE
+     route bucketing for `(2048, 256, 8)` (`45.3 -> 6.8 ms/chunk`, 6.68x,
+     `-38.5 ms/chunk`).
+- **Separate-process A-B-B-A (`qwen-bench pp`, all thermal/perf warnings `false`, `strict = True` at every length):**
+  - **`pp512`** (3v3, thermal `0`, load `13.2–13.7`): `1,808.19 -> 2,289.53 tok/s` (`283.2 -> 223.6 ms`, **`+26.62%`**).
+  - **`pp4096`** (3v3, thermal `0`, load `13.7–14.4`): `1,836.04 -> 2,518.17 tok/s` (`2,230.9 -> 1,626.6 ms`, **`+37.15%`**).
+  - **`pp16384`** (3v3, thermal `0->2->1`, load `9.8–14.4`): `1,611.19 -> 2,328.28 tok/s` (`10,168.9 -> 7,037.0 ms`, **`+44.51%`**, `-3.13 s`).
+  - **`pp32768`** (2v2, thermal `1`, load `9.8–11.8`): `1,564.53 -> 2,319.66 tok/s` (`20,944.3 -> 14,126.2 ms`, **`+48.27%`**, `-6.82 s`).
+- **Before vs After monotonic `MTLEvent`-isolated `prefill-nodes` (`0` non-monotonic pairs, `bitwise = true`):**
+  **`1,347.70 -> 893.68 ms` per 2,048-row chunk (`1,519.6 -> 2,291.6 tok/s`, `+50.80%`, `-454.02 ms/chunk`)**.
+  Remaining top bottlenecks: dense `Q8_0` mat-mat (`272.3 ms`, 30.5%), QSA (`265.1 ms`, 29.7%), generic MoE experts (`210.4 ms`, 23.5%).
+- **Rejected / reverted candidates:**
+  - `QWEN_FN_M5_Q8_PREFILL_TILES` (`5f895a9f8 -> fa56d2d01`): M4's `64x64x32_swz`
+    Q8_0 tiles regressed on 80 cores (`pp4096 -3.69%`, `pp16384 -2.94%`,
+    isolated `573.8 -> 578.2 ms` due to halved M-tiles / doubled shmem).
+  - `hc_dot` mode 2 for HC inject `(8192, 4)` (`a579a8f5b -> 7243ad0c5`): failed
+    v4 quality (`delta_nll = +0.007390`, `mean_kl = 0.186428`, `0/3,941` exact)
+    due to non-linear `simd_sum` reduction order.
+- **Bitwise & contracts:** `qwen4_prefill_m5_routes_quality` **4,308 / 4,308**
+  (v3) and **3,941 / 3,941** (v4) full-vocab rows exact (`dNLL = 0`, `mean_KL = 0`).
+  M5 unit tests `qwen4exp_qsa::` 53/53, `qwen4exp_moe::` 39/39,
+  `qwen4exp_prefill_tensor::` 13/13, `comparison_tripwire` 10/10; M4 Max unit
+  tests green; `fmt`, `env_knobs`, `acceptance_inventory` (196/196 CPU) pass.
+  [Full packet, all 22 A-B-B-A samples, load logs, and before/after stage table](bench/2026-12-06-qwen4-m5-prefill-routes.md).
+
 ## 2026-12-06 - Qwen4 M5 Ultra Packed Prefill Census (`pp512`–`pp32K` + Monotonic `MTLEvent` Stage Breakdown)
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 16Q/2KV, 256 experts

@@ -2086,37 +2086,24 @@ fn encode_singleton_down(
             if let Some(recipe) = a3b_experts::decode_down_recipe(g, dtype) {
                 return a3b_experts::encode_decode_down(ctx, enc, recipe, weights, buffers);
             }
-            let dispatched_m5_q5k = exact_route(g, expert_q5k_down_rows2())
-                && a3b_experts::try_encode_decode_down_q5k_m5(
-                    ctx,
-                    enc,
-                    weights.routed_down,
-                    buffers.routed_inner,
-                    buffers.topk_ids,
-                    buffers.route_status,
-                    buffers.routed_expert_output,
-                    g,
-                )?;
-            if !dispatched_m5_q5k {
-                let encode = if exact_route(g, expert_q5k_down_rows2()) {
-                    crate::metal::encode_all_slots_down_native_qwen4exp
-                } else {
-                    crate::metal::encode_all_slots_down_native
-                };
-                encode(
-                    ctx,
-                    enc,
-                    weights.routed_down,
-                    buffers.routed_inner,
-                    buffers.topk_ids,
-                    buffers.route_status,
-                    buffers.routed_expert_output,
-                    g.routed_intermediate_size,
-                    g.hidden_size,
-                    g.expert_count,
-                    g.experts_per_token,
-                )?;
-            }
+            let encode = if exact_route(g, expert_q5k_down_rows2()) {
+                crate::metal::encode_all_slots_down_native_qwen4exp
+            } else {
+                crate::metal::encode_all_slots_down_native
+            };
+            encode(
+                ctx,
+                enc,
+                weights.routed_down,
+                buffers.routed_inner,
+                buffers.topk_ids,
+                buffers.route_status,
+                buffers.routed_expert_output,
+                g.routed_intermediate_size,
+                g.hidden_size,
+                g.expert_count,
+                g.experts_per_token,
+            )?;
             encode_moe_weighted_sum_f32(
                 ctx,
                 enc,

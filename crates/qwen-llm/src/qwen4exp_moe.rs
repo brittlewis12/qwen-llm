@@ -1744,7 +1744,21 @@ fn encode_singleton_step(
     Ok(())
 }
 
+/// Router logits and the shared-expert gate for one member, router first.
+/// Batched decode encodes both before its member-wide top-k; the singleton
+/// route keeps its incumbent order (router, top-k, gate).
 fn encode_singleton_router_projections(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    input: &MetalTensor,
+    weights: Qwen4ExpMoeMetalWeights<'_>,
+    buffers: Qwen4ExpMoeSingletonBuffers<'_>,
+) -> Result<(), Qwen4ExpMoeError> {
+    encode_singleton_router_logits(ctx, enc, input, weights, buffers)?;
+    encode_singleton_shared_gate(ctx, enc, input, weights, buffers)
+}
+
+fn encode_singleton_router_logits(
     ctx: &MetalContext,
     enc: &KernelEncoder,
     input: &MetalTensor,
@@ -1761,6 +1775,17 @@ fn encode_singleton_router_projections(
         g.hidden_size,
         g.expert_count,
     )?;
+    Ok(())
+}
+
+fn encode_singleton_shared_gate(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    input: &MetalTensor,
+    weights: Qwen4ExpMoeMetalWeights<'_>,
+    buffers: Qwen4ExpMoeSingletonBuffers<'_>,
+) -> Result<(), Qwen4ExpMoeError> {
+    let g = weights.geometry;
     let gate = if gate_wide() {
         encode_dot_sigmoid_wide_f32
     } else {
@@ -1787,7 +1812,7 @@ fn encode_singleton_router(
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
     if !projections {
-        encode_singleton_router_projections(ctx, enc, input, weights, buffers)?;
+        encode_singleton_router_logits(ctx, enc, input, weights, buffers)?;
     }
     if buffers.guarded_topk && guarded_topk::eligible(g.expert_count, g.experts_per_token) {
         guarded_topk::encode_with_status(
@@ -1809,6 +1834,9 @@ fn encode_singleton_router(
             g.expert_count,
             g.experts_per_token,
         )?;
+    }
+    if !projections {
+        encode_singleton_shared_gate(ctx, enc, input, weights, buffers)?;
     }
     Ok(())
 }

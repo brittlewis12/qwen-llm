@@ -4694,55 +4694,55 @@ fn qwen4_parallel_bucket_matches_serial_slots_and_status() {
     };
     let g = Qwen4ExpMoeMetalGeometry::new(2048, 256, 8, 512, 512).unwrap();
     let (e, k) = (g.expert_count, g.experts_per_token);
-    if ctx.tensor_ops_status().is_available()
+    let apple10_or_tensor = ctx.tensor_ops_status().is_available()
         || ctx
             .device
-            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        || !parallel_bucket_enabled()
-        || !m4_parallel_bucket_enabled()
-    {
+            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
+    if !parallel_bucket_enabled() || (!apple10_or_tensor && !m4_parallel_bucket_enabled()) {
         return;
     }
-    for m in [512usize, 2045, 2048] {
-        assert_eq!(
-            parallel_bucket_qualified(&ctx, g, m),
-            crate::qwen4exp_prefill_tensor::rows_qualified(m)
-        );
-        for overflow in [false, true] {
-            // Empty experts, hot experts, stable nontrivial slot order, and
-            // intentionally duplicate slots to exercise bounded overflow.
-            let values: Vec<i32> = (0..m * k)
-                .map(|s| {
-                    if overflow {
-                        0
+    with_m5_parallel_bucket_override(true, || {
+        for m in [512usize, 2045, 2048] {
+            assert_eq!(
+                parallel_bucket_qualified(&ctx, g, m),
+                crate::qwen4exp_prefill_tensor::rows_qualified(m)
+            );
+            for overflow in [false, true] {
+                // Empty experts, hot experts, stable nontrivial slot order, and
+                // intentionally duplicate slots to exercise bounded overflow.
+                let values: Vec<i32> = (0..m * k)
+                    .map(|s| {
+                        if overflow {
+                            0
+                        } else {
+                            ((s / k * 13 + s % k * 17) % (e * 3 / 4)) as i32
+                        }
+                    })
+                    .collect();
+                let top = tensor_i32(&ctx, &values, vec![(m * k) as u64]);
+                let run = |parallel| {
+                    let counts = tensor_i32(&ctx, &vec![-7; e], vec![e as u64]);
+                    let ids = tensor_i32(&ctx, &vec![-9; e * m], vec![(e * m) as u64]);
+                    let status = MetalTensor::zeros_i32(&ctx, vec![m as u64]).unwrap();
+                    let command = ctx.queue.commandBuffer().unwrap();
+                    let enc = KernelEncoder::begin(&command);
+                    let encode = if parallel {
+                        encode_moe_route_bucket_slots_parallel_f32_status
                     } else {
-                        ((s / k * 13 + s % k * 17) % (e * 3 / 4)) as i32
-                    }
-                })
-                .collect();
-            let top = tensor_i32(&ctx, &values, vec![(m * k) as u64]);
-            let run = |parallel| {
-                let counts = tensor_i32(&ctx, &vec![-7; e], vec![e as u64]);
-                let ids = tensor_i32(&ctx, &vec![-9; e * m], vec![(e * m) as u64]);
-                let status = MetalTensor::zeros_i32(&ctx, vec![m as u64]).unwrap();
-                let command = ctx.queue.commandBuffer().unwrap();
-                let enc = KernelEncoder::begin(&command);
-                let encode = if parallel {
-                    encode_moe_route_bucket_slots_parallel_f32_status
-                } else {
-                    encode_moe_route_bucket_slots_f32_status
+                        encode_moe_route_bucket_slots_f32_status
+                    };
+                    encode(&ctx, &enc, &top, &counts, &ids, &status, e, m, k).unwrap();
+                    enc.end();
+                    command.commit();
+                    crate::metal::wait_completed(&command).unwrap();
+                    (read_i32(&counts), read_i32(&ids), read_i32(&status))
                 };
-                encode(&ctx, &enc, &top, &counts, &ids, &status, e, m, k).unwrap();
-                enc.end();
-                command.commit();
-                crate::metal::wait_completed(&command).unwrap();
-                (read_i32(&counts), read_i32(&ids), read_i32(&status))
-            };
-            let serial = run(false);
-            let parallel = run(true);
-            assert_eq!(serial, parallel);
-            assert_eq!(serial.0.iter().map(|&c| c as usize).sum::<usize>(), m * k);
-            assert_eq!(serial.2.iter().any(|&s| s != 0), overflow);
+                let serial = run(false);
+                let parallel = run(true);
+                assert_eq!(serial, parallel);
+                assert_eq!(serial.0.iter().map(|&c| c as usize).sum::<usize>(), m * k);
+                assert_eq!(serial.2.iter().any(|&s| s != 0), overflow);
+            }
         }
-    }
+    });
 }

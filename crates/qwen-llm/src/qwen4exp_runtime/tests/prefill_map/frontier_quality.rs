@@ -1079,6 +1079,66 @@ fn qwen4_prefill_selected_q16_quality() {
     });
 }
 
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native M5 exact-order prefill routes witness"]
+fn qwen4_prefill_m5_exact_routes_quality() {
+    qwen4_prefill_gate_quality("m5_exact_q16_q8_bucket", |candidate, work| {
+        crate::qwen4exp_qsa::with_selected_q16_m5_override(candidate, || {
+            crate::qwen4exp_prefill_tensor::q8_prefill::with_m5_override(candidate, || {
+                crate::qwen4exp_moe::with_m5_parallel_bucket_override(candidate, work)
+            })
+        })
+    });
+}
+
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native M5 all 5 prefill routes witness (MMA mode 1)"]
+fn qwen4_prefill_m5_all_routes_m1_quality() {
+    qwen4_prefill_gate_quality("m5_all_routes_m1", |candidate, work| {
+        crate::qwen4exp_qsa::with_selected_q16_m5_override(candidate, || {
+            crate::qwen4exp_prefill_tensor::q8_prefill::with_m5_override(candidate, || {
+                crate::qwen4exp_moe::with_m5_parallel_bucket_override(candidate, || {
+                    crate::qwen4exp_prefill_tensor::ple_mma::with_m5_override(candidate, || {
+                        crate::qwen4exp_prefill_tensor::qsa_index_mma::with_m5_override(
+                            candidate,
+                            || {
+                                crate::qwen4exp_prefill_tensor::small_f32_mma::with_m5_mode_override(
+                                    if candidate { 1 } else { 0 },
+                                    work,
+                                )
+                            },
+                        )
+                    })
+                })
+            })
+        })
+    });
+}
+
+#[test]
+#[ignore = "Qwen4 forced-ID corpus; native M5 all 5 prefill routes witness (hc_dot mode 2)"]
+fn qwen4_prefill_m5_all_routes_m2_quality() {
+    qwen4_prefill_gate_quality("m5_all_routes_m2", |candidate, work| {
+        crate::qwen4exp_qsa::with_selected_q16_m5_override(candidate, || {
+            crate::qwen4exp_prefill_tensor::q8_prefill::with_m5_override(candidate, || {
+                crate::qwen4exp_moe::with_m5_parallel_bucket_override(candidate, || {
+                    crate::qwen4exp_prefill_tensor::ple_mma::with_m5_override(candidate, || {
+                        crate::qwen4exp_prefill_tensor::qsa_index_mma::with_m5_override(
+                            candidate,
+                            || {
+                                crate::qwen4exp_prefill_tensor::small_f32_mma::with_m5_mode_override(
+                                    if candidate { 2 } else { 0 },
+                                    work,
+                                )
+                            },
+                        )
+                    })
+                })
+            })
+        })
+    });
+}
+
 fn qwen4_prefill_gate_quality(
     lever: &str,
     scope: impl Fn(bool, &mut dyn FnMut() -> PacketResult<()>) -> PacketResult<()>,

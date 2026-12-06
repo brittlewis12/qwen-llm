@@ -400,6 +400,36 @@ crate::env_flag!(
     "QWEN_FN_M4_PARALLEL_BUCKET"
 );
 
+crate::env_flag!(
+    /// Extend Flash-Next's stable parallel expert bucketing to Qwen4 (H2048/E256/top8) on Apple10 / tensor-capable GPUs for qualified 512..2048-row prefill widths. Same counts, ascending route-slot order, buffers and dispatch count (integer bitwise identical). Flash-Next (H2560/E512/top10) and M4 untouched. Default off; set 1 to enable. QWEN_FN_PREFILL_PARALLEL_BUCKET=0 retains priority.
+    default_off m5_parallel_bucket_flag,
+    "QWEN_FN_M5_PARALLEL_BUCKET"
+);
+
+#[cfg(test)]
+thread_local! {
+    static M5_PARALLEL_BUCKET_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_m5_parallel_bucket_override<R>(value: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            M5_PARALLEL_BUCKET_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(M5_PARALLEL_BUCKET_OVERRIDE.with(|s| s.replace(Some(value))));
+    f()
+}
+
+fn m5_parallel_bucket_enabled() -> bool {
+    let flag = m5_parallel_bucket_flag();
+    #[cfg(test)]
+    let flag = M5_PARALLEL_BUCKET_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
 fn parallel_bucket_qualified(
     ctx: &MetalContext,
     g: Qwen4ExpMoeMetalGeometry,
@@ -409,18 +439,18 @@ fn parallel_bucket_qualified(
     // activations. Keep the incumbent tensor-tier scope unchanged and price
     // the non-tensor route by the size of its serial scan.
     let tensor = ctx.tensor_ops_status().is_available();
+    let apple10 = ctx
+        .device
+        .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
     let tensor_shape = (g.hidden_size, g.expert_count, g.experts_per_token) == (2560, 512, 10);
+    let qwen4_m5_shape = (g.hidden_size, g.expert_count, g.experts_per_token) == (2048, 256, 8);
     let simd_shape = g.expert_count.saturating_mul(g.experts_per_token) >= 2048;
     parallel_bucket_enabled()
         && ((tensor && tensor_shape)
-            || (!tensor
-                && m4_parallel_bucket_enabled()
-                && !ctx
-                    .device
-                    .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-                && simd_shape))
+            || ((tensor || apple10) && m5_parallel_bucket_enabled() && qwen4_m5_shape)
+            || (!tensor && !apple10 && m4_parallel_bucket_enabled() && simd_shape))
         && crate::qwen4exp_prefill_tensor::rows_qualified(tokens)
-        && (tokens >= 512 || ctx.tensor_ops_status().is_available())
+        && (tokens >= 512 || (tensor && tensor_shape))
         && pipeline_supports(ctx, "kernel_moe_route_bucket_slots_parallel_f32", 256, 0)
 }
 crate::env_flag!(

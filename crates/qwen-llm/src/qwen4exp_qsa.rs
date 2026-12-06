@@ -94,6 +94,11 @@ pub(crate) fn with_selected_q16_overrides<R>(
     })
 }
 
+#[cfg(test)]
+pub(crate) fn with_selected_q16_m5_override<R>(enabled: bool, work: impl FnOnce() -> R) -> R {
+    selected_q16::with_m5_override(enabled, work)
+}
+
 #[cfg(feature = "perf-ablations")]
 thread_local! { static DECODE_PRICE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
 

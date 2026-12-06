@@ -1391,8 +1391,6 @@ EXPERT_NATIVE_RAGGED("q8_0", "640", "4", QT_Q8_0_BYTES, QT_Q8_0_NL, latent_dequa
 // reusing activation fragments for independent output channels.
 EXPERT_NATIVE_SPEC("iq2_s", "4096", "4", QT_IQ2_S_BYTES, QT_IQ2_S_NL, latent_dequantize_iq2_s, 4096, 4)
 EXPERT_NATIVE_SPEC("iq3_s", "2048", "4", QT_IQ3_S_BYTES, QT_IQ3_S_NL, latent_dequantize_iq3_s, 2048, 4)
-EXPERT_NATIVE_SPEC("q4_K", "2048", "2", QT_Q4_K_BYTES, QT_Q4_K_NL, latent_dequantize_q4_K, 2048, 2)
-EXPERT_NATIVE_SPEC("q4_K", "2048", "4", QT_Q4_K_BYTES, QT_Q4_K_NL, latent_dequantize_q4_K, 2048, 4)
 
 // GLM batch decode schedule: the shipped `_k4096_r4` / `_k2048_r4` kernels
 // run four simdgroups per threadgroup; the `_tg64` instances below keep the

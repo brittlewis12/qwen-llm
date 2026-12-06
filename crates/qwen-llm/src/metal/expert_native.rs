@@ -767,37 +767,16 @@ pub fn encode_all_slots_gate_up_swiglu_native_fused(
 /// (DeepSeek, GLM, batched Flash-Next) keep their two Q5_K dispatches, and only
 /// the Qwen4 entry points below select it.
 const Q5_K_FUSED_GATE_UP: &str = "kernel_expert_native_gate_up_q5_K_f32_split";
-const Q4_K_GATE_UP_K2048_R4: &str = "kernel_expert_native_gate_up_q4_K_f32_k2048_r4";
-
-crate::env_flag!(
-    /// Qwen4 singleton-decode Q4_K fused gate/up 4-row-per-simdgroup specialized K=2048 kernel; set to 0 for the generic 1-row kernel.
-    default_on q4_k_gate_up_r4_enabled,
-    "QWEN4EXP_EXPERT_Q4K_GATE_UP_R4"
-);
 
 fn q5_k_fused_applies(gate: &MetalTensor, up: &MetalTensor) -> bool {
     gate.dtype == GgmlType::Q5_K && up.dtype == GgmlType::Q5_K && q5_k_split()
 }
 
-fn q4_k_gate_up_r4_applies(
-    gate: &MetalTensor,
-    up: &MetalTensor,
-    input: &MetalTensor,
-    n_in: usize,
-    n_out: usize,
-) -> bool {
-    gate.dtype == GgmlType::Q4_K
-        && up.dtype == GgmlType::Q4_K
-        && n_in == 2048
-        && n_out.is_multiple_of(8)
-        && input.offset.is_multiple_of(16)
-        && q4_k_gate_up_r4_enabled()
-}
-
 /// `encode_all_slots_gate_up_swiglu_native_fused` for the Qwen4 routed experts:
-/// Q5_K gate/up banks take the Q5_K split kernel, and Q4_K at K=2048 takes
-/// the exact-order 4-row-per-simdgroup kernel (`kernel_expert_native_gate_up_q4_K_f32_k2048_r4`).
-/// Every other storage pair behaves as the generic fused entry point.
+/// Q5_K gate/up banks also take one dispatch (simdgroups 0-1 gate, 2-3 up,
+/// each row the Q5_K split kernel's arithmetic and reduction, so values are
+/// bitwise the two-pass dispatches'). Every other storage pair behaves exactly
+/// as the generic fused entry point.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_all_slots_gate_up_swiglu_native_fused_qwen4exp(
     ctx: &MetalContext,
@@ -815,43 +794,9 @@ pub fn encode_all_slots_gate_up_swiglu_native_fused_qwen4exp(
     clamp: f32,
 ) -> Result<(), MetalError> {
     if q5_k_fused_applies(gate_bank, up_bank) {
-        return encode_qwen4exp_fused_gate_up_variant(
-            ctx,
-            enc,
-            gate_bank,
-            up_bank,
-            input,
-            ids,
-            status,
-            output,
-            n_in,
-            n_out,
-            experts,
-            top_k,
-            clamp,
-            None,
-            Q5_K_FUSED_GATE_UP,
-            2,
-        );
-    }
-    if q4_k_gate_up_r4_applies(gate_bank, up_bank, input, n_in, n_out) {
-        return encode_qwen4exp_fused_gate_up_variant(
-            ctx,
-            enc,
-            gate_bank,
-            up_bank,
-            input,
-            ids,
-            status,
-            output,
-            n_in,
-            n_out,
-            experts,
-            top_k,
-            clamp,
-            None,
-            Q4_K_GATE_UP_K2048_R4,
-            8,
+        return encode_q5_k_fused_gate_up(
+            ctx, enc, gate_bank, up_bank, input, ids, status, output, n_in, n_out, experts, top_k,
+            clamp, None,
         );
     }
     encode_all_slots_gate_up_swiglu_native_fused(
@@ -861,7 +806,7 @@ pub fn encode_all_slots_gate_up_swiglu_native_fused_qwen4exp(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_qwen4exp_fused_gate_up_variant(
+fn encode_q5_k_fused_gate_up(
     ctx: &MetalContext,
     enc: &KernelEncoder,
     gate_bank: &MetalTensor,
@@ -876,8 +821,6 @@ fn encode_qwen4exp_fused_gate_up_variant(
     top_k: usize,
     clamp: f32,
     rows: Option<usize>,
-    pipeline_name: &str,
-    channels_per_tg: usize,
 ) -> Result<(), MetalError> {
     const K: &str = "all_slots_gate_up_swiglu_native";
     require_serial(K, enc)?;
@@ -896,11 +839,11 @@ fn encode_qwen4exp_fused_gate_up_variant(
     let (_, up_bytes) = bank_pipeline(ctx, K, up_bank, &args, "up bank")?;
     check_disjoint(K, output, &[(gate_bank, "gate bank"), (up_bank, "up bank")])?;
     debug_assert_eq!(gate_bytes, up_bytes);
-    let fused = ctx.pipeline(pipeline_name)?;
+    let fused = ctx.pipeline(Q5_K_FUSED_GATE_UP)?;
     if fused.threadExecutionWidth() != 32 || fused.maxTotalThreadsPerThreadgroup() < 128 {
         return Err(bad_shape(
             K,
-            "fused expert kernel needs SIMD width 32 and 128 threads",
+            "fused Q5_K expert kernel needs SIMD width 32 and 128 threads",
         ));
     }
     args.clamp = clamp;
@@ -916,7 +859,7 @@ fn encode_qwen4exp_fused_gate_up_variant(
     enc.set_tensor(6, up_bank);
     enc.dispatch(
         MTLSize {
-            width: n_out.div_ceil(channels_per_tg),
+            width: n_out.div_ceil(2),
             height: top_k,
             depth: rows.unwrap_or(1),
         },

@@ -71,6 +71,11 @@ pub(crate) const ROUTED_DOWN_DTYPES: &[GgmlType] = &[
     GgmlType::Q5_K,
     GgmlType::Q6_K,
 ];
+crate::env_flag!(
+    /// Singleton decode routed K-quant gate/up (Q4_K, and Q5_K where a fused kernel exists) as one `expert_native` dispatch with the SwiGLU epilogue, bitwise equal to the two-pass form; set to 0 for the two dispatches.
+    default_on expert_fused_gate_up,
+    "QWEN4EXP_EXPERT_FUSED_GATE_UP"
+);
 const K_QUANT_GATE_UP_DTYPES: &[GgmlType] = &[GgmlType::Q4_K, GgmlType::Q5_K];
 const K_QUANT_DOWN_DTYPES: &[GgmlType] = &[GgmlType::Q5_K, GgmlType::Q6_K];
 
@@ -1936,7 +1941,15 @@ fn encode_singleton_gate_up(
             g.experts_per_token,
         )?,
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
-            crate::metal::encode_all_slots_gate_up_swiglu_native(
+            // The fused kernel runs both projections and the SwiGLU in one
+            // dispatch with `expert_native`'s per-row arithmetic (bitwise);
+            // storage types without one take the two dispatches.
+            let encode = if expert_fused_gate_up() {
+                crate::metal::encode_all_slots_gate_up_swiglu_native_fused
+            } else {
+                crate::metal::encode_all_slots_gate_up_swiglu_native
+            };
+            encode(
                 ctx,
                 enc,
                 weights.routed_gate,

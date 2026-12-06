@@ -1,10 +1,12 @@
-//! Routed experts for the Qwen3.6-35B-A3B-shaped Qwen4 geometry (hidden 2048,
-//! expert width 512, 256 experts, top-8) through the kernels the ordinary
-//! Qwen MoE path already tunes for that shape. `expert_native` and the
-//! generic grouped kernels stay the parity reference and the rollback.
+//! Singleton-decode routed experts for the Qwen3.6-35B-A3B-shaped Qwen4
+//! geometry (hidden 2048, expert width 512, 256 experts, top-8) through the
+//! kernels the ordinary Qwen MoE path already tunes for that shape.
+//! `expert_native` stays the parity reference and the rollback.
 //!
 //! Every stage is its own switch, per expert dtype, so each can be measured
-//! and rolled back alone. Qualification is bound to the exact geometry: other
+//! and rolled back alone. Packed prefill has no stage: the ordinary grouped
+//! kernels are bitwise equal to the generic grouped ones Qwen4 already runs
+//! and were not faster end to end (docs/PERF-LOG.md). Qualification is bound to the exact geometry: other
 //! `qwen4exp` models (Flash-Next) never take these routes.
 
 use super::*;
@@ -14,12 +16,12 @@ use crate::metal_forward::{
 };
 
 crate::env_flag!(
-    /// Singleton decode routed gate/up for Q4_K banks through the ordinary Qwen MoE fused SwiGLU kernel; off keeps `expert_native`.
+    /// Opt-in singleton decode routed gate/up for Q4_K banks through the ordinary Qwen MoE fused SwiGLU kernel (faster, but not within the v4 teacher-forced KL bound; see docs/PERF-LOG.md); off keeps `expert_native`.
     default_off decode_gate_up_q4k_env,
     "QWEN4EXP_A3B_DECODE_GATE_UP_Q4K"
 );
 crate::env_flag!(
-    /// Singleton decode routed down for Q5_K banks through the ordinary Qwen MoE fused weighted-sum kernel; off keeps `expert_native`.
+    /// Opt-in singleton decode routed down for Q5_K banks through the ordinary Qwen MoE fused weighted-sum kernel (faster, but not within the v4 teacher-forced dNLL/KL bounds; see docs/PERF-LOG.md); off keeps `expert_native`.
     default_off decode_down_q5k_env,
     "QWEN4EXP_A3B_DECODE_DOWN_Q5K"
 );
@@ -28,47 +30,19 @@ crate::env_flag!(
     default_off decode_down_q6k_env,
     "QWEN4EXP_A3B_DECODE_DOWN_Q6K"
 );
-crate::env_flag!(
-    /// Packed prefill routed gate/up for Q4_K banks through the ordinary Qwen MoE grouped n16/n32 kernels; off keeps the generic grouped kernel.
-    default_off prefill_gate_up_q4k_env,
-    "QWEN4EXP_A3B_PREFILL_GATE_UP_Q4K"
-);
-crate::env_flag!(
-    /// Packed prefill routed gate/up for Q5_K banks through the ordinary Qwen MoE grouped n16 kernel; off keeps the generic grouped kernel.
-    default_off prefill_gate_up_q5k_env,
-    "QWEN4EXP_A3B_PREFILL_GATE_UP_Q5K"
-);
-crate::env_flag!(
-    /// Packed prefill routed down for Q5_K banks through the ordinary Qwen MoE grouped kernels; off keeps the generic grouped kernel.
-    default_off prefill_down_q5k_env,
-    "QWEN4EXP_A3B_PREFILL_DOWN_Q5K"
-);
-crate::env_flag!(
-    /// Packed prefill routed down for Q6_K banks through the ordinary Qwen MoE grouped kernel; off keeps the generic grouped kernel.
-    default_off prefill_down_q6k_env,
-    "QWEN4EXP_A3B_PREFILL_DOWN_Q6K"
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     DecodeGateUpQ4k,
     DecodeDownQ5k,
     DecodeDownQ6k,
-    PrefillGateUpQ4k,
-    PrefillGateUpQ5k,
-    PrefillDownQ5k,
-    PrefillDownQ6k,
 }
 
 impl Stage {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 3] = [
         Self::DecodeGateUpQ4k,
         Self::DecodeDownQ5k,
         Self::DecodeDownQ6k,
-        Self::PrefillGateUpQ4k,
-        Self::PrefillGateUpQ5k,
-        Self::PrefillDownQ5k,
-        Self::PrefillDownQ6k,
     ];
 
     const fn bit(self) -> u8 {
@@ -80,10 +54,6 @@ impl Stage {
             Self::DecodeGateUpQ4k => decode_gate_up_q4k_env(),
             Self::DecodeDownQ5k => decode_down_q5k_env(),
             Self::DecodeDownQ6k => decode_down_q6k_env(),
-            Self::PrefillGateUpQ4k => prefill_gate_up_q4k_env(),
-            Self::PrefillGateUpQ5k => prefill_gate_up_q5k_env(),
-            Self::PrefillDownQ5k => prefill_down_q5k_env(),
-            Self::PrefillDownQ6k => prefill_down_q6k_env(),
         }
     }
 }
@@ -155,28 +125,6 @@ pub(super) fn decode_down_recipe(
         _ => return None,
     };
     enabled(stage).then_some(recipe)
-}
-
-pub(super) fn prefill_gate_up_selected(
-    g: Qwen4ExpMoeMetalGeometry,
-    gate: GgmlType,
-    up: GgmlType,
-) -> bool {
-    geometry_qualified(g)
-        && match (gate, up) {
-            (GgmlType::Q4_K, GgmlType::Q4_K) => enabled(Stage::PrefillGateUpQ4k),
-            (GgmlType::Q5_K, GgmlType::Q5_K) => enabled(Stage::PrefillGateUpQ5k),
-            _ => false,
-        }
-}
-
-pub(super) fn prefill_down_selected(g: Qwen4ExpMoeMetalGeometry, down: GgmlType) -> bool {
-    geometry_qualified(g)
-        && match down {
-            GgmlType::Q5_K => enabled(Stage::PrefillDownQ5k),
-            GgmlType::Q6_K => enabled(Stage::PrefillDownQ6k),
-            _ => false,
-        }
 }
 
 /// Singleton gate/up through the shared decode recipe. `scratch` is the

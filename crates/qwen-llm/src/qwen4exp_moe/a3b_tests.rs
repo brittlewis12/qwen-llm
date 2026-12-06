@@ -1,4 +1,4 @@
-//! Route equivalence for the A3B-kernel stages at the released Qwen4
+//! Route equivalence for the A3B-kernel decode stages at the released Qwen4
 //! geometry (hidden 2048, expert width 512, 256 experts, top-8).
 //!
 //! Precision class (declared before measurement): the routed products are
@@ -22,11 +22,6 @@ const E: usize = 256;
 const TOP_K: usize = 8;
 const PATTERN: usize = 8;
 const REL_L2_BOUND: f64 = 1e-4;
-/// Packed prefill kernels (generic and A3B alike) stage weights and
-/// activations as half tiles with F32 accumulation, so against an F64
-/// reference of the same quantized weights the class is a few half epsilons
-/// (2^-11 each), not F32's. Declared as 2e-3 before measurement.
-const PREFILL_VS_F64_BOUND: f64 = 2e-3;
 
 fn geometry() -> Qwen4ExpMoeMetalGeometry {
     Qwen4ExpMoeMetalGeometry::new(H, E, TOP_K, F, F).unwrap()
@@ -376,140 +371,6 @@ fn a3b_decode_stages_match_expert_native_and_f64_reference() {
     }
 }
 
-/// Spread routing over all experts, plus one expert every token selects (so
-/// the hot-expert n32 path runs) and one expert selected by exactly a few.
-fn packed_inputs(tokens: usize) -> (Vec<f32>, Vec<f32>) {
-    let common: Vec<f32> = (0..H).map(|k| unit(11, k as u64)).collect();
-    let mut x = Vec::with_capacity(tokens * H);
-    for t in 0..tokens {
-        for k in 0..H {
-            x.push(common[k] + 0.6 * unit(13 + t as u64, k as u64));
-        }
-    }
-    let norm: f64 = common.iter().map(|&v| f64::from(v).powi(2)).sum();
-    let mut router = vec![0.0f32; E * H];
-    for e in 0..E {
-        for k in 0..H {
-            router[e * H + k] = unit(17 + e as u64, k as u64) * 0.04;
-        }
-    }
-    for k in 0..H {
-        // Expert 5 is hot for every token; expert 250 is strongly negative.
-        router[5 * H + k] += (12.0 * f64::from(common[k]) / norm) as f32;
-        router[250 * H + k] -= (12.0 * f64::from(common[k]) / norm) as f32;
-    }
-    (x, router)
-}
-
-fn run_packed(
-    fixture: &Fixture,
-    weights: Qwen4ExpMoeMetalWeights<'_>,
-    x: &MetalTensor,
-    tokens: usize,
-) -> (Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>) {
-    let ctx = &fixture.ctx;
-    let scratch = Qwen4ExpMoePackedMotorScratch::new(ctx, geometry(), tokens).unwrap();
-    let command = ctx.queue.commandBuffer().unwrap();
-    let enc = KernelEncoder::begin(&command);
-    let output =
-        unsafe { encode_qwen4exp_moe_packed_motor(ctx, &enc, x, weights, &scratch, tokens) }
-            .unwrap();
-    enc.end();
-    command.commit();
-    crate::metal::wait_completed(&command).unwrap();
-    let views = scratch.views(tokens).unwrap();
-    (
-        read_i32(&views.topk_ids),
-        read_f32(&views.topk_weights),
-        read_f32(&views.routed_inner),
-        read_f32(&output),
-    )
-}
-
-#[test]
-fn a3b_prefill_stages_match_generic_and_f64_reference() {
-    use GgmlType::{Q4_K, Q5_K, Q6_K};
-    const TOKENS: usize = 512;
-    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
-        return;
-    };
-    let (x, router) = packed_inputs(TOKENS);
-    let fixture = Fixture::new(ctx, &router);
-    let x_gpu = tensor_f32(&fixture.ctx, &x, vec![H as u64, TOKENS as u64]);
-    let q4 = (
-        Bank::new(&fixture.ctx, Q4_K, H, F, 100),
-        Bank::new(&fixture.ctx, Q4_K, H, F, 200),
-    );
-    let q5 = (
-        Bank::new(&fixture.ctx, Q5_K, H, F, 300),
-        Bank::new(&fixture.ctx, Q5_K, H, F, 400),
-    );
-    let down5 = Bank::new(&fixture.ctx, Q5_K, F, H, 500);
-    let down6 = Bank::new(&fixture.ctx, Q6_K, F, H, 600);
-    let cases: [(&str, &Bank, &Bank, &Bank, &[Stage]); 4] = [
-        (
-            "Q4_K gate/up",
-            &q4.0,
-            &q4.1,
-            &down5,
-            &[Stage::PrefillGateUpQ4k],
-        ),
-        (
-            "Q5_K gate/up",
-            &q5.0,
-            &q5.1,
-            &down6,
-            &[Stage::PrefillGateUpQ5k],
-        ),
-        ("Q5_K down", &q4.0, &q4.1, &down5, &[Stage::PrefillDownQ5k]),
-        ("Q6_K down", &q5.0, &q5.1, &down6, &[Stage::PrefillDownQ6k]),
-    ];
-    for (label, gate, up, down, stages) in cases {
-        let weights = fixture.weights(gate, up, down);
-        let (generic_kernels, (ids, w, _, generic_out)) =
-            census(|| with_stages(&[], || run_packed(&fixture, weights, &x_gpu, TOKENS)));
-        let (kernels, (ids2, w2, inner, out)) =
-            census(|| with_stages(stages, || run_packed(&fixture, weights, &x_gpu, TOKENS)));
-        assert_ne!(
-            kernels, generic_kernels,
-            "{label}: the stage must change the dispatched kernels"
-        );
-        assert_eq!(ids, ids2);
-        assert_eq!(
-            bytemuck::cast_slice::<f32, u8>(&w),
-            bytemuck::cast_slice::<f32, u8>(&w2)
-        );
-        let hot_tokens = ids.chunks(TOP_K).filter(|row| row.contains(&5)).count();
-        assert_eq!(hot_tokens, TOKENS, "expert 5 selected by every token");
-        let out_vs_generic = rel_l2_f32("candidate vs generic output", &out, &generic_out);
-        let max_abs = crate::compare::report_max_abs_diff_f32(&out, &generic_out);
-        assert!(max_abs.is_finite());
-        let (mut worst_inner, mut worst_out) = (0.0_f64, 0.0_f64);
-        for t in [0, 1, 255, 256, 511] {
-            let row = &ids[t * TOP_K..(t + 1) * TOP_K];
-            let rw = &w[t * TOP_K..(t + 1) * TOP_K];
-            let (cpu_inner, cpu_out) = cpu_token(&x[t * H..(t + 1) * H], row, rw, gate, up, down);
-            worst_inner = worst_inner.max(rel_l2(
-                "packed inner",
-                &inner[t * TOP_K * F..(t + 1) * TOP_K * F],
-                &cpu_inner,
-            ));
-            worst_out = worst_out.max(rel_l2("packed output", &out[t * H..(t + 1) * H], &cpu_out));
-        }
-        eprintln!(
-            "a3b prefill {label}: kernels {:?}; vs generic {out_vs_generic:.3e} max_abs {max_abs:.3e}; sampled rows vs f64 inner {worst_inner:.3e} output {worst_out:.3e}",
-            kernels.difference(&generic_kernels).collect::<Vec<_>>()
-        );
-        for (what, value, bound) in [
-            ("output vs generic", out_vs_generic, REL_L2_BOUND),
-            ("inner vs f64", worst_inner, PREFILL_VS_F64_BOUND),
-            ("output vs f64", worst_out, PREFILL_VS_F64_BOUND),
-        ] {
-            assert!(value <= bound, "{label}: {what} {value:.3e} > {bound:.0e}");
-        }
-    }
-}
-
 #[test]
 fn a3b_stages_are_inert_outside_the_released_geometry() {
     use super::a3b_experts::{decode_down_recipe, decode_gate_up_recipe};
@@ -517,12 +378,9 @@ fn a3b_stages_are_inert_outside_the_released_geometry() {
     with_stages(&Stage::ALL, || {
         assert!(decode_gate_up_recipe(other, GgmlType::Q4_K, GgmlType::Q4_K).is_none());
         assert!(decode_down_recipe(other, GgmlType::Q6_K).is_none());
-        assert!(!super::a3b_experts::prefill_down_selected(
-            other,
-            GgmlType::Q5_K
-        ));
         assert!(decode_gate_up_recipe(geometry(), GgmlType::Q4_K, GgmlType::Q4_K).is_some());
-        // Mixed gate/up dtypes have no recipe.
+        // Q5_K gate/up is not routed (neutral), nor are mixed gate/up dtypes.
+        assert!(decode_gate_up_recipe(geometry(), GgmlType::Q5_K, GgmlType::Q5_K).is_none());
         assert!(decode_gate_up_recipe(geometry(), GgmlType::Q4_K, GgmlType::Q5_K).is_none());
     });
 }

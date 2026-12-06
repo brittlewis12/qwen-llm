@@ -792,25 +792,6 @@ fn qwen4_prefill_f32_mma_quality() {
 
 #[test]
 #[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
-fn qwen4_prefill_a3b_experts_quality() {
-    use crate::qwen4exp_moe::a3b_experts::{Stage, with_stages};
-    qwen4_prefill_gate_quality("a3b_experts", |candidate, work| {
-        let stages: &[Stage] = if candidate {
-            &[
-                Stage::PrefillGateUpQ4k,
-                Stage::PrefillGateUpQ5k,
-                Stage::PrefillDownQ5k,
-                Stage::PrefillDownQ6k,
-            ]
-        } else {
-            &[]
-        };
-        with_stages(stages, work)
-    });
-}
-
-#[test]
-#[ignore = "Qwen4 forced-ID corpus; native model and production Metal lease"]
 fn qwen4_prefill_ple_mma_quality() {
     qwen4_prefill_gate_quality("ple_mma", |candidate, work| {
         if candidate {

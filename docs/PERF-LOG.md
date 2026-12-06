@@ -80,6 +80,41 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
     580.2 ms** (L34 domain), routed experts **547.8 / 567.2 / 558.4 ms**, GDN
     non-Q8 **146.9 / 151.5 / 152.1 ms**, HC/router/PLE/misc **212.5–217.3 ms**.
   [All samples, stage tables and per-kernel depth scaling](bench/2026-12-06-qwen4-m4-long-prefill-census/README.md).
+## 2026-12-06 - Qwen4 Agent Session Through `qwen serve`: Decode Is Two Thirds, Reuse Is Exact, Host Overhead Is 1%
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, main `1f2f25f7a`, release `qwen serve`
+  (single-flight, `--max-context-tokens 98304`), shared host (load average 2 to
+  12, thermal 0 to 2). Scripted coding-agent session over real read-only tools:
+  **13,337-token** system prompt plus 12 tool schemas, 12 streaming requests,
+  reasoning `high`, release sampling preset, context growing to 41.6K. Three
+  identical sessions: r1 cold, r2 warm (same server), r3 cold on a fresh server.
+- Wall time (12 requests): **140.0 / 125.3 / 133.3 s**. Decode **92.5 / 90.0 /
+  89.1 s (66 to 72%)** for 7,296 generated tokens at 78.8 / 81.1 / 81.9 tok/s;
+  prefill **46.0 / 33.8 / 42.9 s (27 to 33%)**; snapshot capture, enqueue and
+  everything else together **1.1 to 1.2%** (0.4 to 5.5 ms client-to-server
+  difference per request). Two long-reasoning turns (1,286 and 3,000 tokens)
+  are 39 to 42% of the wall.
+- Reuse is exact: on all 33 follow-up turns `matched_tokens` is the previous
+  input plus output minus one, so only tool results and template tokens are
+  prefilled (361,078 prompt tokens, 25,009 to 37,300 prefilled; a no-reuse run
+  would cost at least 375 s at the cold rate). A new session with the same
+  system prompt restores the 12,291-token snapshot: turn 1 **4.75 s against
+  16.75 / 16.81 s**, TTFT 1.78 s against 13.95 / 13.97 s.
+- Prefill at agent depth is slower than the kernel runs: cold 13.3K from empty
+  **961 to 976 tok/s**; appends at 18 to 41K context fit
+  **244 ms + 1.19 ms/token** (843 tok/s), so a 22-token append costs 317 ms,
+  about 25 decode steps. TTFT is prefill plus 28 to 339 ms (median 81) when the
+  model reasons; a tool-call-only turn shows nothing until its call is complete.
+- A client that drops reasoning items re-prefills only that turn's reasoning
+  (240 to 249 tokens, about 0.3 s, restored from the transcript-boundary
+  snapshot); no conversation re-prefill. Under memory pressure from other
+  lanes, earlier pilot runs had 28 snapshot captures denied by host-availability
+  headroom and 14 relief events that freed cache entries without admitting the
+  capture; none in the five reported runs (58 to 68% free).
+- No bug found, no engine change. Opportunities, not implemented: the fixed
+  ~0.25 s per request in layer-sliced prefill (about 3 s of a 130 s session),
+  and prefill throughput at depth (843 vs 1,100 to 1,400 tok/s).
+  [Session shape, every per-turn number, load samples](bench/2026-12-06-qwen4-agent-trace.md).
 
 ## 2026-12-06 - Qwen4 Exact-Order Routed Experts (Decode): Fused K-Quant Gate/Up And Paired Q5_K Down, Bitwise, +1-4%
 

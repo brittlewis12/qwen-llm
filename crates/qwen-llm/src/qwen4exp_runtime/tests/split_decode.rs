@@ -584,19 +584,14 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                 assert_eq!(read_calls > 0, candidate);
                 assert_eq!(up_calls > 0, candidate);
             } else if m5_routes {
-                let ((), q8_calls) =
-                    crate::qwen4exp_metal::q8_decode::with_enabled_override(candidate, || {
-                        crate::qwen4exp_gdn::with_controls_qwen4_m5_override(candidate, || {
-                            crate::qwen4exp_qsa::with_decode_prepare_m5_override(candidate, || {
-                                crate::qwen4exp_qsa::with_decode_reuse_q16_m5_override(
-                                    candidate,
-                                    &mut replay,
-                                )
-                            })
-                        })
-                    });
-                eprintln!("m5_routes candidate={candidate} q8_calls={q8_calls}");
-                assert_eq!(q8_calls > 0, candidate);
+                crate::qwen4exp_gdn::with_controls_qwen4_m5_override(candidate, || {
+                    crate::qwen4exp_qsa::with_decode_prepare_m5_override(candidate, || {
+                        crate::qwen4exp_qsa::with_decode_reuse_q16_m5_override(
+                            candidate,
+                            &mut replay,
+                        )
+                    })
+                });
             } else {
                 replay();
             }

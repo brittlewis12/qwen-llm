@@ -9,12 +9,6 @@ crate::env_flag!(
     "QWEN_FN_Q8_0_EXACT_TILES"
 );
 
-crate::env_flag!(
-    /// Qwen4 singleton Q8_0 projections on Apple10 / tensor-capable devices: exact LCPP row tiling (R4/G1, R4/G2, R4/G4). Retains the same F32 lane-local dots and both SIMD reductions, with no new buffers. Set 0 for the original LCPP grid; QWEN_FN_Q8_0_EXACT_TILES=0 and QWEN_MATVEC_Q8_0_LCPP=0 retain priority.
-    default_off m5_enabled,
-    "QWEN_FN_Q8_0_EXACT_TILES_M5"
-);
-
 #[cfg(test)]
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -56,11 +50,7 @@ pub(crate) fn project(
     n: usize,
     qwen4_geometry: bool,
 ) -> Result<(), MfError> {
-    let is_tensor_tier = ctx
-        .device
-        .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        || ctx.tensor_ops_status().is_available();
-    let active = enabled() && (!is_tensor_tier || m5_enabled());
+    let active = enabled();
     #[cfg(test)]
     let active = OVERRIDE.with(|s| s.get().unwrap_or(active));
     if active
@@ -68,6 +58,10 @@ pub(crate) fn project(
         && weight.dtype == GgmlType::Q8_0
         && crate::metal::mat_vec_q8_0_lcpp_enabled()
         && ctx.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
+        && !ctx
+            .device
+            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        && !ctx.tensor_ops_status().is_available()
         && row_tile_qualified(k, n)
         && crate::metal::try_encode_mat_vec_q8_0_exact_tile(ctx, enc, weight, input, output, k, n)?
     {

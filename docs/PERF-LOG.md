@@ -28,6 +28,51 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   work due to <25 GB free disk on both machines.
   [All samples, load, stage profiles and quality](bench/2026-12-05-qwen4-router-tail.md).
 
+## 2026-12-05 - Qwen4 HC Decode: Singleton Q8 Read/Up-Mix Fusion & M5 Member-Axis Batching PASS
+
+- Qwen4-35B-A3B UD-Q4_K_XL, base `4e0cd44cd`. Three exact-order Q8_0 HC
+  decode levers at Qwen4 geometry (4×2048, low-rank 256); Flash-Next
+  (`4×2560/320`, BF16/Q8_0) routes and arithmetic unchanged, zero new buffers:
+  1. **Singleton Q8_0 HC read fusion** (`QWEN_FN_QWEN4_HC_READ_FUSED`,
+     `c51538319`/`e49e07940`): 1-row/TG Q8_0 `down` + SiLU (exact LCPP
+     split-K and SIMD sums) + shared `fn_hc_inject_dot_1024<8192>` (exact
+     1024-lane `hc_combine_f32` order). Switches combine to `hc_inject_f32`,
+     automatically unlocking the causal executor's existing 38 post-PLE FFN
+     epilogue folds and 10 QSA copy+inject folds (-205 dispatches). M4 tg128
+     ABBA d0/8K/32K **1.0272x / 1.0511x / 1.0640x**.
+  2. **Singleton exact Q8_0 HC up-mix** (`QWEN_FN_QWEN4_HC_UP_MIX`,
+     `c51538319`/`e49e07940`): 1 hidden × 4 branches per SIMDgroup (grid 512),
+     exact LCPP reductions + exact `gated_mean` epilogue (-81 dispatches).
+     M4 tg128 ABBA d0/8K/32K **1.0090x / 1.0278x / 1.0134x**.
+  3. **M4 combined singleton ABBA** (`c51538319`, separate processes, both
+     locks, all power/thermal warnings false): d0 **70.22→75.52**, 8K
+     **66.50→71.25**, 32K **65.56→70.23 tok/s** (**1.0755x / 1.0715x /
+     1.0714x**, ~-1.00 ms/tok); every B beats both A. 8K census **1,402→1,116
+     dispatches (-286)**, 14.036→13.251 ms isolated. Full-vocab teacher-forced
+     replay bitwise on v3 (**4,308/4,308**) and v4 (**3,941/3,941**) with
+     dNLL/KL/max_abs all zero.
+  4. **M5 batched Q8_0 HC decode** (`QWEN_FN_QWEN4_HC_BATCH`,
+     `1d4b47732`/`ea77489c0`): generalized `hc_rms_norm_batch` and
+     `kernel_fn_batch_hc_inject` plus member-axis (`grid.y=B`) Q8_0 down/up
+     wrappers and batched final HC read. Screened runtime weight-shared
+     (3.69 ms down spill) and compile-time weight-shared (3.03 ms HC) against
+     member-axis (2.78 ms HC, 0.919 ms down+inject, 0.959 ms up-mix); removed
+     both weight-shared variants. Separate-process M5 ABBA (`fn_native_batch_check`,
+     bitwise `stream_hash` across all arms/widths, `batch-loop-check` 32/48/64
+     exact, worst `|dNLL|<=1.65e-5`, `KL<=5.82e-7`):
+     - 8K full (`0/0/0→1/1/1`): B=1 **13.79→12.65 ms (1.090x)**, B=2
+       **18.93→15.70 ms (1.206x)**, B=3 **24.31→19.63 ms (1.238x)**, B=4
+       **30.42→23.25 ms (1.308x, 131.5→172.0 tok/s, agg 1.888→2.297x)**.
+     - 8K batch-only (`1/1/0→1/1/1`): B=4 **25.05→20.94 ms (1.196x,
+       159.7→191.0 tok/s, agg 1.910→2.408x)**.
+     - Short 253 full (`0/0/0→1/1/1`): B=4 **28.82→20.01 ms (1.440x,
+       138.8→199.9 tok/s)**.
+     - 8K census B=4: **3,743→2,126 dispatches (-1,617)**, HC **12.41–15.35→2.78–3.24 ms**
+       (42%→14–15%).
+- Rollback: `QWEN_FN_QWEN4_HC_READ_FUSED=0`, `QWEN_FN_QWEN4_HC_UP_MIX=0`,
+  `QWEN_FN_QWEN4_HC_BATCH=0`.
+  [All samples, census, screen and exactness](bench/2026-12-05-qwen4-hc-decode.md).
+
 ## 2026-12-05 - Qwen4 M4 Singleton Decode Structure: QSA Prepare/Reuse and Direct GDN
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, six independent exact candidates,

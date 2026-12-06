@@ -28,6 +28,11 @@ const REQUIRED_CONV_KERNEL: usize = 4;
 mod controls;
 
 #[cfg(test)]
+pub(crate) fn with_controls_qwen4_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    controls::with_qwen4_m5_override(value, work)
+}
+
+#[cfg(test)]
 pub(crate) mod frontier_capture;
 
 #[derive(Debug, thiserror::Error)]

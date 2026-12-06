@@ -520,15 +520,22 @@ fn qwen4_decode_gate_corpus(lever: &str) {
     let q8 = lever == "q8_tiles";
     let structure = lever == "structure";
     let hc = lever == "hc";
+    let m5_routes = lever == "m5_routes";
     for candidate in [false, true] {
         runner.reset().unwrap();
         runner.workspace.restore_checkpoint_for_tests(&empty);
         runner
             .workspace
-            .configure_guarded_topk(&ctx, q8 || structure || hc || lever == "split" || candidate)
+            .configure_guarded_topk(
+                &ctx,
+                q8 || structure || hc || m5_routes || lever == "split" || candidate,
+            )
             .unwrap();
-        runner.workspace.configure_hc_up_mix(&ctx, hc).unwrap();
-        let split = q8 || structure || hc || (lever != "topk" && candidate);
+        runner
+            .workspace
+            .configure_hc_up_mix(&ctx, hc || m5_routes)
+            .unwrap();
+        let split = q8 || structure || hc || m5_routes || (lever != "topk" && candidate);
         let mut replay = || {
             for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
                 let logits = runner.forward_token(token).unwrap();
@@ -576,6 +583,20 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                 eprintln!("hc candidate={candidate} read_calls={read_calls} up_calls={up_calls}");
                 assert_eq!(read_calls > 0, candidate);
                 assert_eq!(up_calls > 0, candidate);
+            } else if m5_routes {
+                let ((), q8_calls) =
+                    crate::qwen4exp_metal::q8_decode::with_enabled_override(candidate, || {
+                        crate::qwen4exp_gdn::with_controls_qwen4_m5_override(candidate, || {
+                            crate::qwen4exp_qsa::with_decode_prepare_m5_override(candidate, || {
+                                crate::qwen4exp_qsa::with_decode_reuse_q16_m5_override(
+                                    candidate,
+                                    &mut replay,
+                                )
+                            })
+                        })
+                    });
+                eprintln!("m5_routes candidate={candidate} q8_calls={q8_calls}");
+                assert_eq!(q8_calls > 0, candidate);
             } else {
                 replay();
             }
@@ -595,7 +616,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
         delta / targets as f64,
         kl / targets as f64
     );
-    if lever == "topk" || q8 || structure || hc {
+    if lever == "topk" || q8 || structure || hc || m5_routes {
         assert_eq!(exact, targets);
     } else {
         assert!((delta / targets as f64).abs() <= 0.005 && kl / targets as f64 <= 0.01);
@@ -636,4 +657,10 @@ fn qwen4_decode_structure_corpus() {
 #[ignore = "real Qwen4 teacher-forced singleton HC read/up-mix witness"]
 fn qwen4_decode_hc_corpus() {
     qwen4_decode_gate_corpus("hc");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced singleton M5 decode routes witness"]
+fn qwen4_decode_m5_routes_corpus() {
+    qwen4_decode_gate_corpus("m5_routes");
 }

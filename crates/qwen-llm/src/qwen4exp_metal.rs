@@ -649,6 +649,32 @@ impl GatedResidualPackedRead<'_, '_, '_> {
     }
 
     pub(crate) fn encode_combine(self, enc: &KernelEncoder) -> Result<(), Qwen4ExpMetalError> {
+        let block_output = self.block_output;
+        self.encode_combine_from(enc, block_output)
+    }
+
+    /// Combine from `block_output`, a view of the same `[hidden, tokens]` F32
+    /// shape as the tensor given to the mix, without first copying the block
+    /// output into it. Same dispatches and arithmetic as [`Self::encode_combine`].
+    pub(crate) fn encode_combine_from(
+        self,
+        enc: &KernelEncoder,
+        block_output: &MetalTensor,
+    ) -> Result<(), Qwen4ExpMetalError> {
+        if !std::ptr::eq(block_output, self.block_output) {
+            require_f32_shape(
+                "packed HC direct block output",
+                block_output,
+                &[self.scratch.hidden_size as u64, self.tokens as u64],
+                false,
+            )?;
+            require_disjoint(&[
+                ("packed HC direct block output", block_output),
+                ("hyper input", self.hyper_input),
+                ("packed HC injection", &self.scratch.injection),
+                ("packed HC normalized", &self.normalized),
+            ])?;
+        }
         validate_encoder(self.ctx, enc)?;
         let command = enc.parent_command_buffer();
         if !std::ptr::addr_eq(Retained::as_ptr(&command), Retained::as_ptr(&self.command)) {
@@ -703,7 +729,7 @@ impl GatedResidualPackedRead<'_, '_, '_> {
         encode_hc_injection_packed(
             self.ctx,
             enc,
-            self.block_output,
+            block_output,
             &injection,
             self.hyper_input,
             self.scratch.branch_count,

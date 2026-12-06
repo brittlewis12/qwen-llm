@@ -945,6 +945,12 @@ pub(crate) fn validate_and_preflight_packed(
     Ok(())
 }
 
+crate::env_flag!(
+    /// Default-on direct packed block output: the packed HC combine after the mixer and after the MoE reads the block's own output tensor instead of first copying it into the bridge scratch (two copy dispatches per layer). Data movement only; bitwise the same arithmetic. Set 0 to restore the copies.
+    default_on direct_block_output_enabled,
+    "QWEN4EXP_PACKED_DIRECT_BLOCK_OUTPUT"
+);
+
 /// Encode a packed post-PLE block into its scalar mixer-state owner.
 ///
 /// # Safety
@@ -1183,14 +1189,23 @@ unsafe fn encode_qwen4exp_post_ple_block_packed_inner(
             enc,
             Qwen4ExpPackedProfileLabel::detail("block.mixer_bridge", layer, mixer),
         )?;
-        encode_copy_offset_f32(ctx, enc, &mixer_output, 0, bridge, g.hidden_size * tokens)?;
+        let direct = direct_block_output_enabled();
+        if !direct {
+            encode_copy_offset_f32(ctx, enc, &mixer_output, 0, bridge, g.hidden_size * tokens)?;
+        }
         end_optional(&mut profile, enc, marker)?;
         let marker = begin_optional(
             &mut profile,
             enc,
             Qwen4ExpPackedProfileLabel::detail("block.attention_combine", layer, mixer),
         )?;
-        attention.encode_combine(enc)?;
+        if direct {
+            let block_output =
+                mixer_output.view_subrange(0, vec![g.hidden_size as u64, tokens as u64]);
+            attention.encode_combine_from(enc, &block_output)?;
+        } else {
+            attention.encode_combine(enc)?;
+        }
         #[cfg(test)]
         capture_composition_stage(
             ctx,
@@ -1278,14 +1293,23 @@ unsafe fn encode_qwen4exp_post_ple_block_packed_inner(
             enc,
             Qwen4ExpPackedProfileLabel::detail("block.moe_bridge", layer, mixer),
         )?;
-        encode_copy_offset_f32(ctx, enc, &moe_output, 0, bridge, g.hidden_size * tokens)?;
+        let direct = direct_block_output_enabled();
+        if !direct {
+            encode_copy_offset_f32(ctx, enc, &moe_output, 0, bridge, g.hidden_size * tokens)?;
+        }
         end_optional(&mut profile, enc, marker)?;
         let marker = begin_optional(
             &mut profile,
             enc,
             Qwen4ExpPackedProfileLabel::detail("block.ffn_combine", layer, mixer),
         )?;
-        ffn.encode_combine(enc)?;
+        if direct {
+            let block_output =
+                moe_output.view_subrange(0, vec![g.hidden_size as u64, tokens as u64]);
+            ffn.encode_combine_from(enc, &block_output)?;
+        } else {
+            ffn.encode_combine(enc)?;
+        }
         #[cfg(test)]
         capture_composition_stage(
             ctx,

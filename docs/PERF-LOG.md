@@ -6,6 +6,80 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M5 Ultra Packed Prefill Census (`pp512`–`pp32K` + Monotonic `MTLEvent` Stage Breakdown)
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 16Q/2KV, 256 experts
+  top-8), M5 Ultra (256 GB, 80 cores, Metal 4 TensorOps, AC power), `a05d33c32`
+  (packed prefill unchanged from `eb59122df`). Separate-process `qwen-bench pp`
+  (3 reps each, all `thermal_warning = false`, `performance_warning = false`):
+  - **`pp512`:** median **`1,652.01 tok/s`** (`309.9 ms`; reps `1687.94 / 1634.04 / 1652.01`, thermal `0`, load `22.0–22.7`).
+  - **`pp4096`:** median **`1,633.79 tok/s`** (`2,507.1 ms`; reps `1633.79 / 1672.28 / 1614.36`, thermal `0`, load `20.3–22.0`).
+  - **`pp16384`:** median **`1,424.05 tok/s`** (`11,505.2 ms`; reps `1468.53 / 1424.05 / 1421.30`, thermal `0->1`, load `16.6–21.5`).
+  - **`pp32768`:** median **`1,356.62 tok/s`** (`24,154.2 ms`; reps `1356.62 / 1253.61 / 1360.57`, thermal `1->2`, load `21.5–26.4`).
+- **Working monotonic profile method:** `fn_solo_bounds <MODEL> 0 1 prefill-nodes`
+  (`causal_node_graph_begin`, same-queue `MTLEvent` signal/wait between every
+  sampled encoder) captured two full 2,048-row selected-QSA chunks (`4,096`
+  tokens at `d=47,104..51,200`, `13,352` nodes, **`0` non-monotonic pairs**,
+  **`0` zero/negative spans**, **`bitwise = true`**): `2,874.29 ms` total =
+  **`1,437.15 ms` / 2,048-row chunk** (`1,425.0 tok/s`, matching uninstrumented
+  `pp16384` within `0.07%`).
+- **Stage breakdown (per 2,048-row chunk):** QSA attention/index/select
+  **`558.9 ms` (38.9%)** (`softmax_value_gqa4` `374.2 ms`, `logits_gqa4`
+  `115.3 ms`, `select_scan` `31.0 ms`, `index_tensor` `19.5 ms`), dense `Q8_0`
+  mat-mat **`288.6 ms` (20.1%)**, generic MoE routed experts **`226.1 ms`
+  (15.7%)**, dense `F32` mat-mat **`118.6 ms` (8.25%: router `58.9`, HC inject
+  `47.7`, GDN controls `15.3`)**, dense `BF16` mat-mat **`91.6 ms` (6.37%: 2 PLE
+  dispatches `55.1`!, QSA index `36.1`)**, GDN **`56.2 ms` (3.9%)**, MoE
+  routing/bucketing/reduce **`52.2 ms` (3.6%: serial `route_bucket_slots`
+  `41.9`)**, HC **`23.0 ms` (1.6%)**, PLE/other **`22.0 ms` (1.5%)**.
+- **Key finding & ranked exact-order / full-F32 levers:** Only `1.36%` of M5
+  Qwen4 prefill (`qsa_index_tensor_f32`) uses Metal 4 TensorOps, and every M4
+  exact-order / full-F32 prefill route (`L32` Q16 selected QSA, `L34` Q8_0
+  tiles, `small_f32_mma`, `qsa_index_mma`, `ple_mma`, `parallel_bucket_slots`)
+  is currently gated off on Apple10 or hardcoded to Flash-Next geometry. Ranks
+  1–5 alone project **`~540–700 ms/chunk` (`+60%` to `+95%`, `1,425 -> 2,300–2,800+ tok/s`)**
+  with zero operand narrowing (avoiding the F16-narrowed expert TensorOp path
+  that failed v4 `mean_kl = 0.183`).
+  [Full census, all 12 samples, load logs, and ranked levers](bench/2026-12-06-qwen4-m5-prefill-census.md).
+
+## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode (Round 4): Shallow Register-Resident QSA Selector (+7.10% Strict at `d8K`, Bitwise) and Routed-Expert Architectural Findings
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`), M5 Ultra (256 GB, 80 cores, Metal 4
+  TensorOps), based on `eb59122df`, shipped at `a05d33c32`. Strictly Qwen4
+  singleton on Apple10 / tensor tier (`512 <= visible < 4096`); Flash-Next, M4,
+  and `>= 16K` context untouched; zero new GPU buffers.
+- **Shipped default-on (`a05d33c32`):** **`QWEN_FN_QSA_SELECT_SHALLOW_M5`**
+  (`=0` rollback), register-resident `QSA_SELECT_DECODE(4)` (`512..=3072`
+  blocks, 544 threads at `d8192`) and `QSA_SELECT_DECODE(8)` (`3073..4095`,
+  `<= 768` threads), replacing multi-pass `qsa_select_scan_f32` while leaving
+  `visible >= 4096` on incumbent `decode16`/`decode32` (`decode8` @ 1024 threads
+  regressed `d32768` `262 -> 285 us`).
+  - **Production GPU loop A-B-B-A (`fn_solo_bounds`, `d8192`, `thermal = 0`,
+    load `32.7–33.5`):** **`+7.10%` strict beat** (`8.191 -> 7.648 ms/t`,
+    `122.08 -> 130.75 tok/s`, `-0.543 ms/t`; `QSA_sel(10)` **`218–256 -> 151–152 us`**,
+    `-31%` to `-41%`). Earlier `decode8` cap window (`thermal = 0`, load
+    `24.7–27.5`): `+1.92%` (`7.605 -> 7.462 ms/t`, `sel 222 -> 165 us`).
+  - **Secondary `qwen-bench suite --tg 128 -d 8192` A-B-B-A** (load `20.8–22.8`,
+    warnings `false`): `86.10 -> 83.27 tok/s` (`-3.28%`, `strict = False`; host
+    sync overhead ~4 ms/t under busy load).
+- **Bitwise & contracts (M5):** `qwen4_decode_m5_round4_corpus` **4,308 / 4,308**
+  (v3) and **3,941 / 3,941** (v4) full-vocab F32 rows exact (`dNLL = 0`,
+  `mean_KL = 0`, `max_abs = 0`). `qwen4exp_qsa::` **53/53** (including KPT
+  `4/8/16/32` bitwise tests), `comparison_tripwire` **10/10**, local `fmt`,
+  `env_knobs`, `acceptance_inventory` (**196/196**) pass.
+- **Reverted negative/neutral candidates (preserved in git history):**
+  - `8c11733a2 -> c3c47e0a0`: 1-SG zero-barrier vectorized `Q4_K`/`Q5_K` routed
+    gate/up (`GU_Q4 +2.3–6.7%`, `GU_Q5 +26.3–31.2%` slower; halved active SGs
+    `8,192 -> 4,096`).
+  - `63f16c2b4 -> 5f06029a0`: vectorized `Q5_K` routed down `split_rows2`
+    (`DN_Q5 +17.2–17.6%` slower; `8 x float4` + `yl/yh` register pressure).
+  - `f25913e6d -> 98f9b2139`: 2-SG multi-row `Q4_K`/`Q5_K` gate/up `k2048 r2/r4`
+    (`GU_Q4 +2–16%`, `GU_Q5 +2–11%` slower; cutting SGs `8,192 -> 4,096 / 2,048`
+    hurts DRAM latency hiding for random top-8 expert pointers across 80 cores).
+  - `b6dd88330 -> 050bb6014`: `QWEN_FN_QSA_SPLIT_VEC_M5` (neutral in A-B-B-A:
+    `d8K -4.34%`, `d32K -1.82%`).
+  [Full decode packet, all samples, loads, and reverted-candidate analysis](bench/2026-12-06-qwen4-m5-round4-decode.md).
+
 ## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode (Round 3): Concurrency-Preserving NR1 Q8_0 Mat-Vec, Fused HC-Inject Epilogues, and D8 QSA Split-Merge, Bitwise, +2.5% to +4.1% GPU-Loop (+3.3% to +15.9% `qwen-bench`)
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV,

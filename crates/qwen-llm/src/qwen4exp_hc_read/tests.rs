@@ -507,7 +507,7 @@ fn qwen4_q8_hc_read_and_up_mix_match_incumbent_bits_with_offsets() {
             hc_up::with_qwen4_override(false, || {
                 let cmd = ctx.queue.commandBuffer().unwrap();
                 let enc = KernelEncoder::begin(&cmd);
-                encode_final_gated_residual_mix(
+                let _ = encode_final_gated_residual_mix(
                     &ctx,
                     &enc,
                     &final_in,
@@ -526,7 +526,7 @@ fn qwen4_q8_hc_read_and_up_mix_match_incumbent_bits_with_offsets() {
                 let cmd = ctx.queue.commandBuffer().unwrap();
                 let enc = KernelEncoder::begin(&cmd);
                 crate::metal::dispatch_census_begin();
-                encode_final_gated_residual_mix(
+                let _ = encode_final_gated_residual_mix(
                     &ctx,
                     &enc,
                     &final_in,
@@ -667,7 +667,7 @@ fn qwen4_q8_native_hc_batch_matches_singleton_bits_and_guards() {
                 .unwrap()
                 .encode_combine()
                 .unwrap();
-                encode_final_gated_residual_mix(
+                let _ = encode_final_gated_residual_mix(
                     &ctx,
                     &enc,
                     &baseline_final_in[i],
@@ -748,13 +748,14 @@ fn qwen4_q8_native_hc_batch_matches_singleton_bits_and_guards() {
         });
         // norm_batch + down_silu_inject_batch + up_mix_batch + fn_batch_hc_inject = 4 dispatches
         assert_eq!(census.len(), 4);
-        assert_eq!(census[0].grid_height, width as u64);
+        assert!(census[..3].iter().all(|d| d.grid_height == width as u64));
         assert_eq!(census[1].grid_width, 260);
         assert_eq!(census[2].grid_width, 512);
         assert_eq!(census[3].grid_width, 8);
         assert_eq!(census[3].grid_depth, width as u64);
         // final: norm_batch + down_silu_batch + up_mix_batch = 3 dispatches
         assert_eq!(final_census.len(), 3);
+        assert!(final_census.iter().all(|d| d.grid_height == width as u64));
         assert_eq!(final_census[1].grid_width, 256);
         assert_eq!(final_census[2].grid_width, 512);
         for i in 0..width {

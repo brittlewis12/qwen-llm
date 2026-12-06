@@ -6,7 +6,7 @@ crate::env_flag!(
     default_on enabled, "QWEN_FN_NATIVE_HC_BATCH"
 );
 crate::env_flag!(
-    /// Batch Qwen4 Q8_0 HC reads (norm, weight-shared down+SiLU+inject, weight-shared exact up-mix) and residual injection across 2..=4 independent native-decode members, bitwise against singleton. Set 0 for per-member launches; QWEN_FN_NATIVE_HC_BATCH=0, QWEN_FN_BATCH_HC_INJECTION=0, QWEN_FN_QWEN4_HC_READ_FUSED=0, QWEN_FN_QWEN4_HC_UP_MIX=0, QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
+    /// Batch Qwen4 Q8_0 HC reads (member-axis norm, exact down+SiLU+inject, exact up-mix) and residual injection across 2..=4 independent native-decode members, bitwise against singleton. Set 0 for per-member launches; QWEN_FN_NATIVE_HC_BATCH=0, QWEN_FN_BATCH_HC_INJECTION=0, QWEN_FN_QWEN4_HC_READ_FUSED=0, QWEN_FN_QWEN4_HC_UP_MIX=0, QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
     default_off qwen4_batch_flag, "QWEN_FN_QWEN4_HC_BATCH"
 );
 #[cfg(test)]
@@ -176,17 +176,17 @@ pub(crate) fn encode<'s, 'r, 'p>(
         .pipeline("kernel_qwen4exp_hc_combine_f32")?
         .maxTotalThreadsPerThreadgroup()
         >= 1024;
-    let bf16_capable = use_bf16
+    let (down_kernel, up_kernel, down_width, up_width) = if use_q8 {
+        (Q8_DOWN_INJECT, Q8_UP, 260usize, 512usize)
+    } else {
+        (DOWN, UP, 324usize, 640usize)
+    };
+    let capable = (use_bf16 || use_q8)
         && combine_wide_ok
         && pipeline_ready(ctx, NORM, incumbent_threads)
-        && pipeline_ready(ctx, DOWN, 128)
-        && pipeline_ready(ctx, UP, 128);
-    let q8_capable = use_q8
-        && combine_wide_ok
-        && pipeline_ready(ctx, NORM, incumbent_threads)
-        && pipeline_ready(ctx, Q8_DOWN_INJECT, 128)
-        && pipeline_ready(ctx, Q8_UP, 128);
-    if !bf16_capable && !q8_capable {
+        && pipeline_ready(ctx, down_kernel, 128)
+        && pipeline_ready(ctx, up_kernel, 128);
+    if !capable {
         return members
             .into_iter()
             .map(|m| {
@@ -214,6 +214,20 @@ pub(crate) fn encode<'s, 'r, 'p>(
             enc.set_tensor(first + i, t);
         }
     };
+    let dispatch = |width, threads| {
+        enc.dispatch(
+            MTLSize {
+                width,
+                height: members.len(),
+                depth: 1,
+            },
+            MTLSize {
+                width: threads,
+                height: 1,
+                depth: 1,
+            },
+        )
+    };
     let (branches, hidden) = (
         members[0].scratch.branch_count,
         members[0].scratch.hidden_size,
@@ -231,90 +245,22 @@ pub(crate) fn encode<'s, 'r, 'p>(
     enc.set_tensor(5, weights.norm);
     bind_four(6, 1);
     enc.set_threadgroup_memory(0, (incumbent_threads.div_ceil(32) * 4).max(32));
-    enc.dispatch(
-        MTLSize {
-            width: branches,
-            height: members.len(),
-            depth: 1,
-        },
-        MTLSize {
-            width: incumbent_threads,
-            height: 1,
-            depth: 1,
-        },
-    );
-    if q8_capable {
-        let batch = members.len() as u32;
-        enc.set_pipeline(&ctx.pipeline(Q8_DOWN_INJECT)?);
-        enc.set_bytes(0, &batch);
-        enc.set_tensor(1, weights.down);
-        bind_four(2, 1);
-        bind_four(6, 2);
-        enc.set_tensor(10, inject);
-        bind_four(11, 3);
-        enc.set_threadgroup_memory(0, 0);
-        enc.dispatch(
-            MTLSize {
-                width: 260,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 128,
-                height: 1,
-                depth: 1,
-            },
-        );
-        enc.set_pipeline(&ctx.pipeline(Q8_UP)?);
-        enc.set_bytes(0, &batch);
-        enc.set_tensor(1, weights.up);
-        bind_four(2, 2);
-        bind_four(6, 1);
-        bind_four(10, 4);
-        bind_four(14, 5);
-        enc.dispatch(
-            MTLSize {
-                width: hidden / 4,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 128,
-                height: 1,
-                depth: 1,
-            },
-        );
-    } else {
-        let dispatch = |width, threads| {
-            enc.dispatch(
-                MTLSize {
-                    width,
-                    height: members.len(),
-                    depth: 1,
-                },
-                MTLSize {
-                    width: threads,
-                    height: 1,
-                    depth: 1,
-                },
-            )
-        };
-        enc.set_pipeline(&ctx.pipeline(DOWN)?);
-        enc.set_tensor(0, weights.down);
-        bind_four(1, 1);
-        bind_four(5, 2);
-        enc.set_tensor(9, inject);
-        bind_four(10, 3);
-        enc.set_threadgroup_memory(0, 0);
-        dispatch(324, 128);
-        enc.set_pipeline(&ctx.pipeline(UP)?);
-        enc.set_tensor(0, weights.up);
-        bind_four(1, 2);
-        bind_four(5, 1);
-        bind_four(9, 4);
-        bind_four(13, 5);
-        dispatch(640, 128);
-    }
+    dispatch(branches, incumbent_threads);
+    enc.set_pipeline(&ctx.pipeline(down_kernel)?);
+    enc.set_tensor(0, weights.down);
+    bind_four(1, 1);
+    bind_four(5, 2);
+    enc.set_tensor(9, inject);
+    bind_four(10, 3);
+    enc.set_threadgroup_memory(0, 0);
+    dispatch(down_width, 128);
+    enc.set_pipeline(&ctx.pipeline(up_kernel)?);
+    enc.set_tensor(0, weights.up);
+    bind_four(1, 2);
+    bind_four(5, 1);
+    bind_four(9, 4);
+    bind_four(13, 5);
+    dispatch(up_width, 128);
     Ok(members
         .into_iter()
         .map(|m| GatedResidualMetalRead {
@@ -391,7 +337,20 @@ pub(crate) fn encode_final<'s, 'r>(
             enc.set_tensor(first + i, t);
         }
     };
-    let batch = members.len() as u32;
+    let dispatch = |width, threads| {
+        enc.dispatch(
+            MTLSize {
+                width,
+                height: members.len(),
+                depth: 1,
+            },
+            MTLSize {
+                width: threads,
+                height: 1,
+                depth: 1,
+            },
+        )
+    };
     enc.set_pipeline(&ctx.pipeline(NORM)?);
     enc.set_bytes(
         0,
@@ -405,55 +364,20 @@ pub(crate) fn encode_final<'s, 'r>(
     enc.set_tensor(5, weights.norm);
     bind_four(6, 1);
     enc.set_threadgroup_memory(0, (incumbent_threads.div_ceil(32) * 4).max(32));
-    enc.dispatch(
-        MTLSize {
-            width: 4,
-            height: members.len(),
-            depth: 1,
-        },
-        MTLSize {
-            width: incumbent_threads,
-            height: 1,
-            depth: 1,
-        },
-    );
+    dispatch(4, incumbent_threads);
     enc.set_pipeline(&ctx.pipeline(Q8_DOWN)?);
-    enc.set_bytes(0, &batch);
-    enc.set_tensor(1, weights.down);
-    bind_four(2, 1);
-    bind_four(6, 2);
+    enc.set_tensor(0, weights.down);
+    bind_four(1, 1);
+    bind_four(5, 2);
     enc.set_threadgroup_memory(0, 0);
-    enc.dispatch(
-        MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-        MTLSize {
-            width: 128,
-            height: 1,
-            depth: 1,
-        },
-    );
+    dispatch(256, 128);
     enc.set_pipeline(&ctx.pipeline(Q8_UP)?);
-    enc.set_bytes(0, &batch);
-    enc.set_tensor(1, weights.up);
-    bind_four(2, 2);
-    bind_four(6, 1);
-    bind_four(10, 4);
-    bind_four(14, 5);
-    enc.dispatch(
-        MTLSize {
-            width: 512,
-            height: 1,
-            depth: 1,
-        },
-        MTLSize {
-            width: 128,
-            height: 1,
-            depth: 1,
-        },
-    );
+    enc.set_tensor(0, weights.up);
+    bind_four(1, 2);
+    bind_four(5, 1);
+    bind_four(9, 4);
+    bind_four(13, 5);
+    dispatch(512, 128);
     Ok(members
         .into_iter()
         .map(|m| GatedResidualMetalFinalRead { scratch: m.scratch })

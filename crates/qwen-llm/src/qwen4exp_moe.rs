@@ -90,8 +90,13 @@ pub(crate) fn with_exact_experts<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The configured state of an exact-order expert route (a test can override).
-fn exact_route(configured: bool) -> bool {
+/// Whether an exact-order expert route applies: only at the released Qwen4
+/// geometry (other `qwen4exp` models keep the generic dispatches), and as
+/// configured (a test can override the configuration).
+fn exact_route(g: Qwen4ExpMoeMetalGeometry, configured: bool) -> bool {
+    if !a3b_experts::geometry_qualified(g) {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = EXACT_EXPERTS.with(|slot| slot.get()) {
         return on;
@@ -1981,9 +1986,9 @@ fn encode_singleton_gate_up(
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
             // The fused kernels run both projections and the SwiGLU in one
             // dispatch with `expert_native`'s per-row arithmetic (bitwise).
-            let encode = if !exact_route(expert_fused_gate_up()) {
+            let encode = if !exact_route(g, expert_fused_gate_up()) {
                 crate::metal::encode_all_slots_gate_up_swiglu_native
-            } else if dtype == GgmlType::Q5_K && !exact_route(expert_fused_gate_up_q5k()) {
+            } else if dtype == GgmlType::Q5_K && !exact_route(g, expert_fused_gate_up_q5k()) {
                 crate::metal::encode_all_slots_gate_up_swiglu_native_fused
             } else {
                 crate::metal::encode_all_slots_gate_up_swiglu_native_fused_qwen4exp
@@ -2064,7 +2069,7 @@ fn encode_singleton_down(
             if let Some(recipe) = a3b_experts::decode_down_recipe(g, dtype) {
                 return a3b_experts::encode_decode_down(ctx, enc, recipe, weights, buffers);
             }
-            let encode = if exact_route(expert_q5k_down_rows2()) {
+            let encode = if exact_route(g, expert_q5k_down_rows2()) {
                 crate::metal::encode_all_slots_down_native_qwen4exp
             } else {
                 crate::metal::encode_all_slots_down_native

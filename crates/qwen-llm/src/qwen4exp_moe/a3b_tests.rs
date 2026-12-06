@@ -389,3 +389,13 @@ fn a3b_stage_is_inert_outside_the_released_geometry_and_other_dtypes() {
         assert!(decode_down_recipe(geometry(), GgmlType::Q6_K).is_none());
     });
 }
+
+#[test]
+fn exact_expert_routes_are_inert_outside_the_released_geometry() {
+    let other = Qwen4ExpMoeMetalGeometry::new(2560, 512, 10, 512, 512).unwrap();
+    for on in [true, false] {
+        assert!(!with_exact_experts(on, || exact_route(other, true)));
+    }
+    assert!(with_exact_experts(true, || exact_route(geometry(), false)));
+    assert!(!with_exact_experts(false, || exact_route(geometry(), true)));
+}

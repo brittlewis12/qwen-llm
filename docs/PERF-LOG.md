@@ -74,6 +74,33 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 - Default on with `QWEN_FN_Q8_0_EXACT_TILES=0`; global LCPP rollback
   retains priority. No M5, batched, or routed-expert change.
   [All samples, kernel census, screen and correctness](bench/2026-12-05-qwen4-m4-q8-projections.md).
+## 2026-12-05 - Qwen4 M4 GDN/HC Prefill: F32 Controls & Ragged HC MMA Qualified, Dot4 Rejected
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, base `02ebe78a5`, single release binary
+  `eff8b6a4c`, separate ABBA processes under both locks. Per-kernel GDN/HC
+  census at M=2048 puts 93.2% of GDN (30L: Q8_0 projections 302.7 ms, serial
+  recurrence 108.2 ms, conv/norms 34.1 ms) and 100% of HC read (80x: 154.7 ms,
+  Q8_0 `mat_mat_q8_0_f32` + norm/mean) as structural on M4 (`hc_device` and
+  chunked GDN require TensorOps). Two missed F32 gates remain: GDN controls
+  (`2048→32`, gated on `(2560,48)`) and ragged-M HC injection (`8192→4`,
+  gated on `m%128==0`, hitting scalar on `pp4096` Chunk 3 M=2045).
+- Rejected `hc_dot` (`c0119e473`, removed `9bd434e91`): pure-SIMD dot4 passed
+  F64/guard checks (5.5x lower RMS error than scalar) and v3 (+0.001587 / KL
+  0.008510), but 32-lane strided reduction failed v4 (**+0.037586 / KL
+  0.181158**, 0/3941 exact); removed with no timing claim.
+- Qualified GDN controls MMA (`fe6df8f2f`, `kernel_qwen4exp_small_f32_mma_k128_s4`
+  + partial-M `_tail`) and ragged HC injection MMA (`eff8b6a4c`): linear
+  K-order F32 MMA is **bitwise exact on all 4,308 v3 and 3,941 v4 rows**
+  (dNLL/KL zero); 10/10 focused unit and 10/10 tripwire pass; Flash-Next
+  routes unchanged.
+- Quiet combined ABBA (`A1` vs `A4` within 0.5/3.5/0.9 ms, every B beats
+  both A): pp512 **1202.86→1218.15** (`1.0127x`, -5.3 ms), pp2048
+  **1335.62→1360.33** (`1.0185x`, -27.8 ms), pp4096 **1065.26→1088.74**
+  (`1.0220x`, -82.9 ms). Accepted stage profiles: 512 total **436.91→430.23**,
+  L5 GDN **3.977→3.742 ms**; 2048 L5 GDN **16.136→15.143 ms** (B accepted);
+  2045 L5 HC combine **1.156/1.166→0.743/0.764 ms**. Default on; rollbacks
+  `QWEN_FN_M4_GDN_CONTROLS_MMA=0`, `QWEN_FN_M4_HC_INJECT_TAIL=0`.
+  [Per-kernel census, all 5 ABBA windows, stage profiles and quality](bench/2026-12-05-qwen4-gdn-hc-prefill.md).
 
 ## 2026-12-05 - Qwen4 Selected QSA Q16: Value And Logits Experiments Rejected
 

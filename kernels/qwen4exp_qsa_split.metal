@@ -159,6 +159,32 @@ kernel void kernel_qwen4exp_qsa_split_merge_f32(constant qwen4exp_split_args &ar
     fn_qsa_merge_body(args, partials, gate, output, head, lane);
 }
 
+// Exact-order M5 (80-core) QSA split-merge: spreads 16 heads x 8 dim slices
+// across 128 threadgroups (1 simdgroup each) instead of 16, preserving the
+// identical split summation order and F32 gate multiplication.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void kernel_qwen4exp_qsa_split_merge_d8_m5_f32(
+        constant qwen4exp_split_args &args [[buffer(0)]],
+        device const float *partials [[buffer(1)]],
+        device const float *gate [[buffer(2)]],
+        device float *output [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint head = gid.x;
+    const uint d = gid.y;
+    if (head >= args.heads_per_kv * 2u || d >= 8u) return;
+    device const float * row = partials + (ulong)head * args.splits * 258u;
+    const float denominator = row[0];
+    float numerator = 0.0f;
+    const uint off = 2u + uint(lane) + d * 32u;
+    for (uint split = 0u; split < args.splits; ++split) {
+        numerator += row[(ulong)split * 258ul + off];
+    }
+    const uint index = head * 256u + uint(lane) + d * 32u;
+    const float activation = 1.0f / (1.0f + exp(-gate[index]));
+    output[index] = denominator > 0.0f ? numerator / denominator * activation : 0.0f;
+}
+
 kernel void kernel_fn_batch_qsa_softmax(
         constant qwen4exp_split_args *args [[buffer(0)]], device float *logits0 [[buffer(1)]],
         device float *logits1 [[buffer(2)]], device float *logits2 [[buffer(3)]],

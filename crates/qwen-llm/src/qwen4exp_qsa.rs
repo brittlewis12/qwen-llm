@@ -29,6 +29,11 @@ pub(crate) fn with_decode_reuse_q16_m5_override<R>(value: bool, work: impl FnOnc
     decode_reuse::with_m5_q16_override(value, work)
 }
 
+#[cfg(test)]
+pub(crate) fn with_split_merge_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    split_decode::with_split_merge_m5_override(value, work)
+}
+
 use crate::metal_forward::{
     MfError, encode_mat_mat_dispatch_without_fewrow, encode_mat_vec_dispatch,
     encode_qwen4exp_prefill_mat_mat,

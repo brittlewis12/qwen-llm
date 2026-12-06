@@ -25,6 +25,43 @@ crate::env_flag!(
     "QWEN_FN_QSA_SPLIT_DECODE"
 );
 
+crate::env_flag!(
+    /// Qwen4 singleton QSA split-merge on Apple10 / tensor-capable devices: spread 16 heads x 8 dim-slices across 128 threadgroups (1 simdgroup each) instead of 16, preserving identical F32 split summation order and gate math with no new buffers. Default off; set 1 to enable.
+    default_off split_merge_m5_enabled,
+    "QWEN_FN_QSA_SPLIT_MERGE_M5"
+);
+
+#[cfg(test)]
+thread_local! {
+    static SPLIT_MERGE_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_split_merge_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPLIT_MERGE_M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SPLIT_MERGE_M5_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn split_merge_m5_active(ctx: &MetalContext, g: QwenSparseAttentionMetalGeometry) -> bool {
+    let active = split_merge_m5_enabled();
+    #[cfg(test)]
+    let active = SPLIT_MERGE_M5_OVERRIDE.with(|s| s.get().unwrap_or(active));
+    active
+        && g.query_heads == 16
+        && g.kv_heads == 2
+        && g.head_dim == 256
+        && (ctx
+            .device
+            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+            || ctx.tensor_ops_status().is_available())
+}
+
 pub(crate) fn eligible(g: QwenSparseAttentionMetalGeometry, ids: usize) -> bool {
     enabled() && g.supports_split_decode() && ids >= MIN_IDS
 }
@@ -156,23 +193,173 @@ fn encode_to_inner(
             depth: 1,
         },
     );
-    let pso = ctx.pipeline("kernel_qwen4exp_qsa_split_merge_f32")?;
-    enc.set_pipeline(&pso);
-    enc.set_bytes(0, &args);
-    enc.set_tensor(1, scratch);
-    enc.set_tensor(2, &workspace.raw_gate);
-    enc.set_tensor(3, output);
-    enc.dispatch(
-        MTLSize {
-            width: workspace.geometry.query_heads,
-            height: 1,
-            depth: 1,
-        },
-        MTLSize {
-            width: 32,
-            height: 1,
-            depth: 1,
-        },
-    );
+    let use_d8_m5 = split_merge_m5_active(ctx, workspace.geometry);
+    let pso = if use_d8_m5 {
+        match ctx.pipeline("kernel_qwen4exp_qsa_split_merge_d8_m5_f32") {
+            Ok(p) => Some(p),
+            Err(MetalError::NoFunction(_) | MetalError::Pipeline(_, _)) => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+    if let Some(pso) = pso {
+        enc.set_pipeline(&pso);
+        enc.set_bytes(0, &args);
+        enc.set_tensor(1, scratch);
+        enc.set_tensor(2, &workspace.raw_gate);
+        enc.set_tensor(3, output);
+        enc.dispatch(
+            MTLSize {
+                width: workspace.geometry.query_heads,
+                height: 8,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    } else {
+        let pso = ctx.pipeline("kernel_qwen4exp_qsa_split_merge_f32")?;
+        enc.set_pipeline(&pso);
+        enc.set_bytes(0, &args);
+        enc.set_tensor(1, scratch);
+        enc.set_tensor(2, &workspace.raw_gate);
+        enc.set_tensor(3, output);
+        enc.dispatch(
+            MTLSize {
+                width: workspace.geometry.query_heads,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+
+    #[test]
+    fn m5_qsa_split_merge_d8_matches_incumbent_bits() {
+        let ctx = MetalContext::new().unwrap();
+        let Ok(d8_pso) = ctx.pipeline("kernel_qwen4exp_qsa_split_merge_d8_m5_f32") else {
+            return;
+        };
+        let inc_pso = ctx.pipeline("kernel_qwen4exp_qsa_split_merge_f32").unwrap();
+        let heads = 16usize;
+        let splits = 64usize;
+        let mut s = 0xfeed_face_cafe_beefu64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s
+        };
+        let mut partials = vec![0.0f32; heads * splits * 258];
+        for h in 0..heads {
+            // Test both positive denominator and zero denominator edge case (head 15).
+            partials[h * splits * 258] = if h == 15 { 0.0 } else { 1.5 + h as f32 * 0.25 };
+            for sp in 0..splits {
+                for d in 0..256 {
+                    let v = (((next() >> 48) as i32 % 2001) - 1000) as f32 / 1024.0;
+                    partials[(h * splits + sp) * 258 + 2 + d] = v;
+                }
+            }
+        }
+        let gate: Vec<f32> = (0..heads * 256)
+            .map(|_| (((next() >> 48) as i32 % 2001) - 1000) as f32 / 512.0)
+            .collect();
+        let partials_t = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&partials),
+            vec![partials.len() as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let gate_t = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&gate),
+            vec![gate.len() as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let out_inc = MetalTensor::zeros_f32(&ctx, vec![(heads * 256) as u64]).unwrap();
+        let out_d8 = MetalTensor::zeros_f32(&ctx, vec![(heads * 256) as u64]).unwrap();
+        let args = Args {
+            ids: 2048,
+            capacity: 8192,
+            head_dim: 256,
+            heads_per_kv: 8,
+            splits: splits as u32,
+            keys_per_split: 32,
+            scale: 1.0 / 16.0,
+            pad: 0,
+        };
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        enc.set_pipeline(&inc_pso);
+        enc.set_bytes(0, &args);
+        enc.set_tensor(1, &partials_t);
+        enc.set_tensor(2, &gate_t);
+        enc.set_tensor(3, &out_inc);
+        enc.dispatch(
+            MTLSize {
+                width: heads,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.set_pipeline(&d8_pso);
+        enc.set_bytes(0, &args);
+        enc.set_tensor(1, &partials_t);
+        enc.set_tensor(2, &gate_t);
+        enc.set_tensor(3, &out_d8);
+        enc.dispatch(
+            MTLSize {
+                width: heads,
+                height: 8,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.end();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        let read_f32 = |t: &MetalTensor, len: usize| unsafe {
+            std::slice::from_raw_parts(
+                t.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(t.offset as usize)
+                    .cast::<f32>(),
+                len,
+            )
+            .to_vec()
+        };
+        let a = read_f32(&out_d8, heads * 256);
+        let b = read_f32(&out_inc, heads * 256);
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "split_merge mismatch at {i}");
+        }
+    }
 }

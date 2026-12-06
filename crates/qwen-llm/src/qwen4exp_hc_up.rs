@@ -102,7 +102,7 @@ pub(super) fn encode(
 ) -> Result<(), MetalError> {
     let is_qwen4 = (scratch.branch_count, scratch.hidden_size, scratch.low_rank) == (4, 2048, 256);
     let use_m5_vec = is_qwen4
-        && q8_decode_m5::is_m5_tier(ctx)
+        && hc_read::is_m5_tier(ctx)
         && hc_read::vec_m5_enabled()
         && up.offset.is_multiple_of(2)
         && scratch.low.offset.is_multiple_of(16);

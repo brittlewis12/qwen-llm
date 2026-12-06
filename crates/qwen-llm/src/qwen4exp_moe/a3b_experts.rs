@@ -24,7 +24,7 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Exact-order one-row-per-SIMDgroup (NR0=1, NSG=2) Q6_K MoE down weighted-sum kernel for Qwen4 A3B (2048/512/256/top-8) on Apple10 / tensor-capable GPUs. Doubles threadgroups across 80 cores while preserving exact incumbent Q6_K lane dot, SIMD sum, and top-k accumulation order (bitwise identical); M4 and Flash-Next untouched. Set 0 for incumbent NR0=2 kernel; QWEN4EXP_A3B_DECODE_DOWN_Q6K=0 retains priority.
-    default_off decode_down_q6k_r1_m5_flag,
+    default_on decode_down_q6k_r1_m5_flag,
     "QWEN_FN_MOE_DOWN_Q6K_R1_M5"
 );
 
@@ -131,8 +131,12 @@ pub(super) fn encode_decode_down(
     buffers: Qwen4ExpMoeSingletonBuffers<'_>,
 ) -> Result<(), Qwen4ExpMoeError> {
     let g = weights.geometry;
+    let is_m5_tier = ctx
+        .device
+        .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        || ctx.tensor_ops_status().is_available();
     if recipe == RoutedDownRecipe::Q6K
-        && crate::qwen4exp_metal::q8_decode_m5::is_m5_tier(ctx)
+        && is_m5_tier
         && q6k_r1_m5_enabled()
         && try_encode_q6k_r1(
             ctx,

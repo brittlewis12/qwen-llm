@@ -655,8 +655,7 @@ fn encode_gated_delta_net_inner(
     reserve_command(workspace, enc)?;
 
     let geometry = workspace.geometry;
-    let qwen4_geometry = geometry.hidden_size == 2048 && geometry.value_heads == 32;
-    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
+    crate::qwen4exp_metal::q8_decode::project(
         ctx,
         enc,
         weights.qkv,
@@ -664,20 +663,9 @@ fn encode_gated_delta_net_inner(
         &workspace.qkv,
         geometry.hidden_size,
         geometry.conv_width(),
-        qwen4_geometry,
-    )? {
-        crate::qwen4exp_metal::q8_decode::project(
-            ctx,
-            enc,
-            weights.qkv,
-            input,
-            &workspace.qkv,
-            geometry.hidden_size,
-            geometry.conv_width(),
-            qwen4_geometry,
-        )?;
-    }
-    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
+    )?;
+    crate::qwen4exp_metal::q8_decode::project(
         ctx,
         enc,
         weights.gate,
@@ -685,41 +673,18 @@ fn encode_gated_delta_net_inner(
         &workspace.gate,
         geometry.hidden_size,
         geometry.value_width(),
-        qwen4_geometry,
-    )? {
-        crate::qwen4exp_metal::q8_decode::project(
-            ctx,
-            enc,
-            weights.gate,
-            input,
-            &workspace.gate,
-            geometry.hidden_size,
-            geometry.value_width(),
-            qwen4_geometry,
-        )?;
-    }
+        geometry.hidden_size == 2048 && geometry.value_heads == 32,
+    )?;
     encode_recurrence(ctx, enc, input, weights, workspace)?;
-    let out_dst = destination.unwrap_or(&workspace.output);
-    if !crate::qwen4exp_metal::q8_decode_m5::try_encode_single(
+    encode_mat_vec_dispatch(
         ctx,
         enc,
         weights.output,
         &workspace.normalized,
-        out_dst,
+        destination.unwrap_or(&workspace.output),
         geometry.value_width(),
         geometry.hidden_size,
-        qwen4_geometry,
-    )? {
-        encode_mat_vec_dispatch(
-            ctx,
-            enc,
-            weights.output,
-            &workspace.normalized,
-            out_dst,
-            geometry.value_width(),
-            geometry.hidden_size,
-        )?;
-    }
+    )?;
 
     Ok(())
 }

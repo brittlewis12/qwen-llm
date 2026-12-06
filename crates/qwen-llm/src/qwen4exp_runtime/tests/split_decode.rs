@@ -595,13 +595,11 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                     })
                 });
             } else if m5_round2 {
-                crate::qwen4exp_metal::q8_decode_m5::with_override(candidate, || {
-                    crate::qwen4exp_metal::hc_read::with_vec_m5_override(candidate, || {
-                        crate::qwen4exp_moe::a3b_experts::with_q6k_r1_m5_override(
-                            candidate,
-                            &mut replay,
-                        )
-                    })
+                crate::qwen4exp_metal::hc_read::with_vec_m5_override(candidate, || {
+                    crate::qwen4exp_moe::a3b_experts::with_q6k_r1_m5_override(
+                        candidate,
+                        &mut replay,
+                    )
                 });
             } else {
                 replay();

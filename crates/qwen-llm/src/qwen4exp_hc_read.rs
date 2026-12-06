@@ -14,7 +14,7 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Vectorized packed_ushort4/float4 Q8_0 HC down(+inject) and up-mix kernels for Qwen4 (branches4/H2048/rank256) on Apple10 / tensor-capable GPUs. Exact incumbent F32 dot, SIMD reduction, and epilogue order (bitwise identical); M4 and Flash-Next untouched. Set 0 for incumbent scalar-load HC kernels; QWEN_FN_QWEN4_HC_READ_FUSED=0 and QWEN_FN_QWEN4_HC_UP_MIX=0 retain priority.
-    default_off vec_m5_flag,
+    default_on vec_m5_flag,
     "QWEN_FN_QWEN4_HC_VEC_M5"
 );
 
@@ -35,6 +35,12 @@ pub(crate) fn with_vec_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> 
     }
     let _restore = Restore(VEC_M5_OVERRIDE.with(|s| s.replace(Some(value))));
     work()
+}
+
+pub(super) fn is_m5_tier(ctx: &MetalContext) -> bool {
+    ctx.device
+        .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        || ctx.tensor_ops_status().is_available()
 }
 
 pub(super) fn vec_m5_enabled() -> bool {
@@ -108,10 +114,7 @@ pub(super) fn try_encode(
                 && crate::metal::mat_vec_q8_0_lcpp_enabled()
                 && down.offset.is_multiple_of(2) =>
         {
-            if q8_decode_m5::is_m5_tier(ctx)
-                && vec_m5_enabled()
-                && scratch.normalized.offset.is_multiple_of(16)
-            {
+            if is_m5_tier(ctx) && vec_m5_enabled() && scratch.normalized.offset.is_multiple_of(16) {
                 (Q8_DOWN_M5, Q8_INJECT_M5, 256usize, true)
             } else {
                 (Q8_DOWN, Q8_INJECT, 256usize, true)

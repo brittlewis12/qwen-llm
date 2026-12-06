@@ -101,6 +101,34 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   2045 L5 HC combine **1.156/1.166→0.743/0.764 ms**. Default on; rollbacks
   `QWEN_FN_M4_GDN_CONTROLS_MMA=0`, `QWEN_FN_M4_HC_INJECT_TAIL=0`.
   [Per-kernel census, all 5 ABBA windows, stage profiles and quality](bench/2026-12-05-qwen4-gdn-hc-prefill.md).
+## 2026-12-05 - Qwen4 Routed Experts On The A3B Kernels: Q6_K Down Default, Two Decode Stages Opt-In, Prefill Neutral
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, base `02ebe78a5`, separate-process ABBA
+  under both locks. The ordinary Qwen MoE decode recipes and grouped prefill
+  entry are lifted (`2070b6da9`) so qwen4exp calls them at exactly
+  H2048/F512/E256/top8; `expert_native` stays the reference and rollback.
+  Ordinary A3B (Qwen3.6 Q4_K_S) is unchanged: same greedy text after a
+  2,048-token prefill, base vs candidate pp/tg within 0.3% (cold first-A
+  pp2048 excepted), 221 `moe` lib tests pass.
+- Decode 8K census, experts 2.906 ms/token: Q6_K down fused 2.746
+  (**default on**, `QWEN4EXP_A3B_DECODE_DOWN_Q6K=0`), plus Q4_K gate/up and
+  Q5_K down **2.258** (opt-in). tg128 mean A to B, d0/8K: Q6_K down
+  **60.47 to 62.28 / 57.32 to 57.95** (+3.0%/+1.1%), all three
+  **61.93 to 64.73 / 57.18 to 60.02** (+4.5%/+5.0%); per stage at 8K Q4_K
+  gate/up +0.4/+0.5/+1.8%, Q5_K down +2.1%, Q6_K down +1.2%. Q5_K gate/up
+  (three dispatches) is neutral, +0.04%: removed (`dee774211`).
+- Quality vs `expert_native`, v3/v4 teacher-forced decode: Q6_K down dNLL
+  +0.000053/-0.001150, KL 0.000005/0.001352 (passes). Q4_K gate/up and Q5_K
+  down pass v3 (KL 0.00065/0.0026) but v4 is dNLL +0.0084/+0.0125 (se
+  0.007/0.008) and **KL 0.039/0.044 fail**; all three together v4 dNLL
+  -0.0026, KL 0.024. Unit kernels agree with F64 to ~3e-7, so these are
+  near-tie router flips, not a kernel defect; opt-in pending a lead call.
+- Packed prefill: the ordinary grouped Q4_K/Q5_K gate/up and Q5_K/Q6_K down
+  are bitwise equal to the generic grouped kernels, and end to end neutral
+  (all four, pp512/2048/4096 1.0055/0.9949/1.0129; per stage 0.985-1.027,
+  drift both ways; L5 gate/up 8.31/8.87 to 7.60/7.75 ms). Stages removed
+  (`db27ecbc9`). Prefill gains must come from the M5 tensor tile.
+  [Every sample, census, witnesses](bench/2026-12-05-qwen4-a3b-experts/README.md).
 
 ## 2026-12-05 - Qwen4 Selected QSA Q16: Value And Logits Experiments Rejected
 

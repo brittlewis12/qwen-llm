@@ -6,8 +6,8 @@ crate::env_flag!(
     default_on enabled, "QWEN_FN_NATIVE_HC_BATCH"
 );
 crate::env_flag!(
-    /// Batch Qwen4 Q8_0 HC reads (member-axis norm, exact down+SiLU+inject, exact up-mix) and residual injection across 2..=4 independent native-decode members, bitwise against singleton. Set 0 for per-member launches; QWEN_FN_NATIVE_HC_BATCH=0, QWEN_FN_BATCH_HC_INJECTION=0, QWEN_FN_QWEN4_HC_READ_FUSED=0, QWEN_FN_QWEN4_HC_UP_MIX=0, QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
-    default_off qwen4_batch_flag, "QWEN_FN_QWEN4_HC_BATCH"
+    /// Batch Qwen4 Q8_0 HC reads (member-axis norm, exact down+SiLU+inject, exact up-mix) and residual injection across 2..=4 independent native-decode members, bitwise against singleton. Default on; set 0 for per-member launches; QWEN_FN_NATIVE_HC_BATCH=0, QWEN_FN_BATCH_HC_INJECTION=0, QWEN_FN_QWEN4_HC_READ_FUSED=0, QWEN_FN_QWEN4_HC_UP_MIX=0, QWEN_MATVEC_Q8_0_LCPP=0 and QWEN_FN_HC_WIDE=0 retain priority.
+    default_on qwen4_batch_flag, "QWEN_FN_QWEN4_HC_BATCH"
 );
 #[cfg(test)]
 thread_local! {

@@ -80,6 +80,7 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
     580.2 ms** (L34 domain), routed experts **547.8 / 567.2 / 558.4 ms**, GDN
     non-Q8 **146.9 / 151.5 / 152.1 ms**, HC/router/PLE/misc **212.5–217.3 ms**.
   [All samples, stage tables and per-kernel depth scaling](bench/2026-12-06-qwen4-m4-long-prefill-census/README.md).
+
 ## 2026-12-06 - Qwen4 Agent Session Through `qwen serve`: Decode Is Two Thirds, Reuse Is Exact, Host Overhead Is 1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, main `1f2f25f7a`, release `qwen serve`
@@ -115,6 +116,34 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   ~0.25 s per request in layer-sliced prefill (about 3 s of a 130 s session),
   and prefill throughput at depth (843 vs 1,100 to 1,400 tok/s).
   [Session shape, every per-turn number, load samples](bench/2026-12-06-qwen4-agent-trace.md).
+
+## 2026-12-06 - Qwen4 Prefill Q8_0 Projection Mat-Mat Tiles (M4 Max), Bitwise, -0.5% to -1.1%
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, `7a0d95d8b` off `main` `1f2f25f7a`, separate-process
+  A-B-B-A (`qwen-bench suite --pp 512,2048,4096`) under build lock + Metal lease
+  with 15s cooldowns, thermal/power warnings all `false`, load `2.20`->`2.52`.
+  Incumbent `kernel_mat_mat_q8_0_f32` (`64x32x32`) already runs at ~13.1-13.7 TF/s
+  (~50% of M4 Max's ~27 TF/s F16 peak) on large shapes.
+- Four exact-order `Q8_0` variants in `kernels/qwen4exp_q8_prefill.metal` gated
+  exclusively to `qwen4exp` callers via `q8_prefill.rs`: `64x64x32_swz` (large
+  shapes `2048->8192`, `2048->4096`, and `4096->2048`/`512->2048` at `M>=1024`),
+  `32x32x32_2sg` (`8192->256` at `M>=1024`), `32x16x32` (`8192->256` at `M<1024`),
+  and `32x32x32` (`2048->512` at `M<1024`). Rejected: non-swizzled `64x64x32`,
+  non-swizzled `64x32x64`, `64x32x32_fast`, `64x16x32_swz`, `64x64x32_pipe`.
+- **Bitwise:** kernel test `0/32768` mismatches; real model **v3 4,308/4,308 and
+  v4 3,941/3,941 exact rows** (`dNLL=0.0`, `mean_kl=0.0`). `comparison_tripwire`
+  10/10, `qwen4exp_prefill_tensor` 12/12, `metal_forward::prefill_gemm` 12/12 (1 ignored).
+- Isolated GPU microbench Q8_0 reduction: `~4.8 ms` at `M=512`, `~14.7 ms` at
+  `M=2048`. Stage profile (`QWEN4EXP_PACKED_PREFILL_PROFILE=1`, 2,048 tokens,
+  `observer_accepted=true`): `command_gpu_ms` `1425.80 -> 1413.58 ms` (**`-12.21 ms`**,
+  `L5 block.mixer` `-0.497 ms`, `L7 block.mixer` `-0.247 ms`).
+- Separate-process A-B-B-A (`0` vs `1`): `pp512` `416.55 -> 412.15 ms`
+  (**`-4.40 ms` / `-1.06%`**, `1229.15 -> 1242.28 tok/s`), `pp2048`
+  `1466.07 -> 1454.61 ms` (**`-11.46 ms` / `-0.78%`**, `1396.93 -> 1407.94 tok/s`),
+  `pp4096` `3556.65 -> 3540.17 ms` (**`-16.48 ms` / `-0.46%`**,
+  `1151.65 -> 1157.01 tok/s`).
+- Default on; rollback `QWEN_FN_M4_Q8_PREFILL_TILES=0`.
+  [Shape census, stage profile and A-B-B-A packet](bench/2026-12-06-qwen4-q8-prefill-tiles.md).
 
 ## 2026-12-06 - Qwen4 Exact-Order Routed Experts (Decode): Fused K-Quant Gate/Up And Paired Q5_K Down, Bitwise, +1-4%
 

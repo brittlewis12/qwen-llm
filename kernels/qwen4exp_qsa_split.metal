@@ -159,6 +159,24 @@ kernel void kernel_qwen4exp_qsa_split_merge_f32(constant qwen4exp_split_args &ar
     fn_qsa_merge_body(args, partials, gate, output, head, lane);
 }
 
+kernel void kernel_qwen4exp_qsa_split_merge_tg256_f32(constant qwen4exp_split_args &args [[buffer(0)]],
+                                                      device const float *partials [[buffer(1)]],
+                                                      device const float *gate [[buffer(2)]],
+                                                      device float *output [[buffer(3)]],
+                                                      uint head [[threadgroup_position_in_grid]],
+                                                      uint tid [[thread_position_in_threadgroup]]) {
+    if (head >= args.heads_per_kv * 2u || tid >= 256u) return;
+    device const float * row = partials + (ulong)head * args.splits * 258u;
+    const float denominator = row[0];
+    float numerator = 0.0f;
+    for (uint split = 0u; split < args.splits; ++split) {
+        numerator += row[split * 258u + 2u + tid];
+    }
+    const uint index = head * 256u + tid;
+    const float activation = 1.0f / (1.0f + exp(-gate[index]));
+    output[index] = denominator > 0.0f ? numerator / denominator * activation : 0.0f;
+}
+
 kernel void kernel_fn_batch_qsa_softmax(
         constant qwen4exp_split_args *args [[buffer(0)]], device float *logits0 [[buffer(1)]],
         device float *logits1 [[buffer(2)]], device float *logits2 [[buffer(3)]],

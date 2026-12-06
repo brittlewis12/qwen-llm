@@ -25,6 +25,20 @@ crate::env_flag!(
     "QWEN_FN_QSA_SPLIT_DECODE"
 );
 
+crate::env_flag!(
+    /// Flash-Next QSA split decode merge with 256 threads per head (1 thread per head dim, exact-order bitwise with tg=32). Set to 0 for the tg=32 merge kernel.
+    default_on merge_tg256_enabled,
+    "QWEN_FN_QSA_SPLIT_MERGE_TG256"
+);
+
+fn merge_kernel_and_threads(head_dim: usize) -> (&'static str, usize) {
+    if head_dim == 256 && merge_tg256_enabled() {
+        ("kernel_qwen4exp_qsa_split_merge_tg256_f32", 256)
+    } else {
+        ("kernel_qwen4exp_qsa_split_merge_f32", 32)
+    }
+}
+
 pub(crate) fn eligible(g: QwenSparseAttentionMetalGeometry, ids: usize) -> bool {
     enabled() && g.supports_split_decode() && ids >= MIN_IDS
 }
@@ -34,11 +48,12 @@ pub(crate) fn splits_for(ids: usize) -> usize {
 }
 
 pub(crate) fn preflight(ctx: &MetalContext) -> Result<(), Qwen4ExpQsaError> {
+    let (merge_name, merge_threads) = merge_kernel_and_threads(256);
     for (name, threads) in [
         ("kernel_qwen4exp_qsa_attention_logits_f16", 256),
         ("kernel_qwen4exp_qsa_split_softmax_f32", 256),
         ("kernel_qwen4exp_qsa_split_f16", 128),
-        ("kernel_qwen4exp_qsa_split_merge_f32", 32),
+        (merge_name, merge_threads),
     ] {
         let pso = ctx.pipeline(name)?;
         validate_cooperative_pipeline_threads(
@@ -156,7 +171,8 @@ fn encode_to_inner(
             depth: 1,
         },
     );
-    let pso = ctx.pipeline("kernel_qwen4exp_qsa_split_merge_f32")?;
+    let (merge_name, merge_threads) = merge_kernel_and_threads(workspace.geometry.head_dim);
+    let pso = ctx.pipeline(merge_name)?;
     enc.set_pipeline(&pso);
     enc.set_bytes(0, &args);
     enc.set_tensor(1, scratch);
@@ -169,7 +185,7 @@ fn encode_to_inner(
             depth: 1,
         },
         MTLSize {
-            width: 32,
+            width: merge_threads,
             height: 1,
             depth: 1,
         },

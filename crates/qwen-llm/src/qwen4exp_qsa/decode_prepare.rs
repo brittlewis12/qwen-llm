@@ -1,8 +1,39 @@
 use super::*;
 use crate::qwen4exp_metal::decode_structure::{Lever, selected};
 
+crate::env_flag!(
+    /// Qwen4 M5 (tensor-capable tier) singleton QSA preparation packets: serial-order norm shared per head, pending index write and optional parallel pool publication, main Q/K normalization and F16 KV publication. Exact bitwise outputs; no new buffers. Set 0 for separate dispatches; QWEN_FN_QSA_POOL_PAR=0 retains priority for pool publication.
+    default_off m5_qsa_prep_flag,
+    "QWEN_FN_QWEN4_QSA_PREP_M5"
+);
+
+#[cfg(test)]
+thread_local! {
+    static M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(M5_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn m5_qsa_prep_enabled() -> bool {
+    let flag = m5_qsa_prep_flag();
+    #[cfg(test)]
+    let flag = M5_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
 fn eligible(ctx: &MetalContext, g: QwenSparseAttentionMetalGeometry) -> bool {
-    selected(Lever::QsaPrep, ctx)
+    let m5 = ctx.tensor_ops_status().is_available() && m5_qsa_prep_enabled();
+    (selected(Lever::QsaPrep, ctx) || m5)
         && (
             g.hidden_size,
             g.query_heads,
@@ -67,7 +98,7 @@ pub(super) fn index(
         return Ok(None);
     };
     let publish = sequence.is_multiple_of(4)
-        && selected(Lever::Pool, ctx)
+        && (ctx.tensor_ops_status().is_available() || selected(Lever::Pool, ctx))
         && crate::env_flag::read_default_on(PARALLEL_POOL);
     enc.note_read(&w.index_query_raw);
     enc.note_read(query_norm);
@@ -224,100 +255,106 @@ mod tests {
             theta: 1_000_000.,
             eps: 1e-6,
         };
-        if !eligible(&ctx, g) {
-            return;
+        if ctx.tensor_ops_status().is_available() {
+            with_m5_override(false, || assert!(!eligible(&ctx, g)));
         }
-        let mut seed = 0x83ef1a341u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % 20001) as f32 / 10000. - 1.
-        };
-        let mut a = QwenSparseAttentionMetalWorkspace::new(&ctx, g).unwrap();
-        let mut b = QwenSparseAttentionMetalWorkspace::new(&ctx, g).unwrap();
-        let mut fill = |shape: Vec<u64>| {
-            let v: Vec<f32> = (0..shape.iter().product::<u64>())
-                .map(|_| next() * 3.)
-                .collect();
-            MetalTensor::from_bytes(&ctx, bytemuck::cast_slice(&v), shape, GgmlType::F32).unwrap()
-        };
-        for (x, y) in [
-            (&mut a.index_query_raw, &mut b.index_query_raw),
-            (&mut a.index_key_raw, &mut b.index_key_raw),
-            (&mut a.query_gate_projection, &mut b.query_gate_projection),
-            (&mut a.key_raw, &mut b.key_raw),
-            (&mut a.value, &mut b.value),
-        ] {
-            *x = fill(x.shape.clone());
-            *y = x.clone();
-        }
-        // Pending's independent buffers start from the same bytes.
-        a.pending_index_keys = fill(a.pending_index_keys.shape.clone());
-        b.pending_index_keys = MetalTensor::from_bytes(
-            &ctx,
-            &bytes(&a.pending_index_keys),
-            a.pending_index_keys.shape.clone(),
-            GgmlType::F32,
-        )
-        .unwrap();
-        let iq = fill(vec![128]);
-        let ik = fill(vec![128]);
-        let q = fill(vec![256]);
-        let k = fill(vec![256]);
-        for position in [0usize, 1, 2, 3, 4, 2047, 2050, 2051] {
-            let cmd = ctx.queue.commandBuffer().unwrap();
-            let enc = KernelEncoder::begin(&cmd);
-            encode_norm_rope(
-                &ctx,
-                &enc,
-                &a.index_query_raw,
-                &iq,
-                &a.index_query,
-                4,
-                128,
-                64,
-                position,
-                g.theta,
-                g.eps,
-            )
-            .unwrap();
-            encode_write_pending(&ctx, &enc, &a, position % 4).unwrap();
-            if (position + 1) % 4 == 0 {
-                encode_pool_publish(&ctx, &enc, &a, &ik, position / 4, false).unwrap();
+        with_m5_override(true, || {
+            if !eligible(&ctx, g) {
+                return;
             }
-            encode_qgate_norm_rope(&ctx, &enc, &a, &q, position).unwrap();
-            encode_norm_rope(
-                &ctx, &enc, &a.key_raw, &k, &a.key, 2, 256, 64, position, g.theta, g.eps,
-            )
-            .unwrap();
-            encode_publish_kv(&ctx, &enc, &a, position).unwrap();
-            let published = index(&ctx, &enc, &b, &iq, &ik, position, position + 1)
-                .unwrap()
-                .unwrap();
-            if (position + 1) % 4 == 0 && !published {
-                encode_pool_publish(&ctx, &enc, &b, &ik, position / 4, false).unwrap();
-            }
-            assert!(main(&ctx, &enc, &b, &q, &k, position).unwrap());
-            enc.end();
-            cmd.commit();
-            crate::metal::wait_completed(&cmd).unwrap();
+            let mut seed = 0x83ef1a341u64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % 20001) as f32 / 10000. - 1.
+            };
+            let mut a = QwenSparseAttentionMetalWorkspace::new(&ctx, g).unwrap();
+            let mut b = QwenSparseAttentionMetalWorkspace::new(&ctx, g).unwrap();
+            let mut fill = |shape: Vec<u64>| {
+                let v: Vec<f32> = (0..shape.iter().product::<u64>())
+                    .map(|_| next() * 3.)
+                    .collect();
+                MetalTensor::from_bytes(&ctx, bytemuck::cast_slice(&v), shape, GgmlType::F32)
+                    .unwrap()
+            };
             for (x, y) in [
-                (&a.index_query, &b.index_query),
-                (&a.pending_index_keys, &b.pending_index_keys),
-                (&a.compressed_index_keys, &b.compressed_index_keys),
-                (&a.query, &b.query),
-                (&a.raw_gate, &b.raw_gate),
-                (&a.key, &b.key),
-                (&a.key_cache, &b.key_cache),
-                (&a.value_cache, &b.value_cache),
+                (&mut a.index_query_raw, &mut b.index_query_raw),
+                (&mut a.index_key_raw, &mut b.index_key_raw),
+                (&mut a.query_gate_projection, &mut b.query_gate_projection),
+                (&mut a.key_raw, &mut b.key_raw),
+                (&mut a.value, &mut b.value),
             ] {
-                assert!(
-                    bytes(x) == bytes(y),
-                    "position={position}, shape={:?}",
-                    x.shape
-                );
+                *x = fill(x.shape.clone());
+                *y = x.clone();
             }
-        }
+            // Pending's independent buffers start from the same bytes.
+            a.pending_index_keys = fill(a.pending_index_keys.shape.clone());
+            b.pending_index_keys = MetalTensor::from_bytes(
+                &ctx,
+                &bytes(&a.pending_index_keys),
+                a.pending_index_keys.shape.clone(),
+                GgmlType::F32,
+            )
+            .unwrap();
+            let iq = fill(vec![128]);
+            let ik = fill(vec![128]);
+            let q = fill(vec![256]);
+            let k = fill(vec![256]);
+            for position in [0usize, 1, 2, 3, 4, 2047, 2050, 2051] {
+                let cmd = ctx.queue.commandBuffer().unwrap();
+                let enc = KernelEncoder::begin(&cmd);
+                encode_norm_rope(
+                    &ctx,
+                    &enc,
+                    &a.index_query_raw,
+                    &iq,
+                    &a.index_query,
+                    4,
+                    128,
+                    64,
+                    position,
+                    g.theta,
+                    g.eps,
+                )
+                .unwrap();
+                encode_write_pending(&ctx, &enc, &a, position % 4).unwrap();
+                if (position + 1) % 4 == 0 {
+                    encode_pool_publish(&ctx, &enc, &a, &ik, position / 4, false).unwrap();
+                }
+                encode_qgate_norm_rope(&ctx, &enc, &a, &q, position).unwrap();
+                encode_norm_rope(
+                    &ctx, &enc, &a.key_raw, &k, &a.key, 2, 256, 64, position, g.theta, g.eps,
+                )
+                .unwrap();
+                encode_publish_kv(&ctx, &enc, &a, position).unwrap();
+                let published = index(&ctx, &enc, &b, &iq, &ik, position, position + 1)
+                    .unwrap()
+                    .unwrap();
+                if (position + 1) % 4 == 0 && !published {
+                    encode_pool_publish(&ctx, &enc, &b, &ik, position / 4, false).unwrap();
+                }
+                assert!(main(&ctx, &enc, &b, &q, &k, position).unwrap());
+                enc.end();
+                cmd.commit();
+                crate::metal::wait_completed(&cmd).unwrap();
+                for (x, y) in [
+                    (&a.index_query, &b.index_query),
+                    (&a.pending_index_keys, &b.pending_index_keys),
+                    (&a.compressed_index_keys, &b.compressed_index_keys),
+                    (&a.query, &b.query),
+                    (&a.raw_gate, &b.raw_gate),
+                    (&a.key, &b.key),
+                    (&a.key_cache, &b.key_cache),
+                    (&a.value_cache, &b.value_cache),
+                ] {
+                    assert!(
+                        bytes(x) == bytes(y),
+                        "position={position}, shape={:?}",
+                        x.shape
+                    );
+                }
+            }
+        });
     }
 }

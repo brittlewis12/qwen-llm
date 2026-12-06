@@ -231,11 +231,15 @@ pub(super) fn try_encode_pipeline(
     storage: WeightStorage,
 ) -> Result<bool, MfError> {
     let (name, dtype) = match storage {
+        WeightStorage::F32 if m < 8 => (
+            "kernel_qwen4exp_small_f32_mma_k128_s4_rows_tiny",
+            GgmlType::F32,
+        ),
+        WeightStorage::F32 if m < 512 => {
+            ("kernel_qwen4exp_small_f32_mma_k128_s4_rows", GgmlType::F32)
+        }
         WeightStorage::F32 if m.is_multiple_of(32) => {
             ("kernel_qwen4exp_small_f32_mma_k128_s4", GgmlType::F32)
-        }
-        WeightStorage::F32 if m < 8 => {
-            ("kernel_qwen4exp_small_f32_mma_k128_s4_tiny", GgmlType::F32)
         }
         WeightStorage::F32 => ("kernel_qwen4exp_small_f32_mma_k128_s4_tail", GgmlType::F32),
         WeightStorage::Bf16 => ("kernel_qwen4exp_qsa_index_bf16_f32_mma", GgmlType::BF16),
@@ -900,12 +904,10 @@ mod tests {
                 assert_eq!(census.len(), 1);
                 assert_eq!(
                     census[0].kernel,
-                    if m.is_multiple_of(32) {
-                        "kernel_qwen4exp_small_f32_mma_k128_s4"
-                    } else if m < 8 {
-                        "kernel_qwen4exp_small_f32_mma_k128_s4_tiny"
+                    if m < 8 {
+                        "kernel_qwen4exp_small_f32_mma_k128_s4_rows_tiny"
                     } else {
-                        "kernel_qwen4exp_small_f32_mma_k128_s4_tail"
+                        "kernel_qwen4exp_small_f32_mma_k128_s4_rows"
                     },
                     "K{k} N{n} M{m}"
                 );

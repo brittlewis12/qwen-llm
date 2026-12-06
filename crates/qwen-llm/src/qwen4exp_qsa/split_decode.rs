@@ -31,9 +31,42 @@ crate::env_flag!(
     "QWEN_FN_QSA_SPLIT_MERGE_M5"
 );
 
+crate::env_flag!(
+    /// Qwen4 singleton QSA split value accumulation on Apple10 / tensor-capable devices: contiguous 2x half4 value loads and 4x float2 partial stores per lane for Q16/KV2/D256, preserving exact chronological slot FMA order (bitwise equal) with no new buffers. Default off; set 1 to enable.
+    default_off split_vec_m5_enabled,
+    "QWEN_FN_QSA_SPLIT_VEC_M5"
+);
+
 #[cfg(test)]
 thread_local! {
     static SPLIT_MERGE_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SPLIT_VEC_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_split_vec_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPLIT_VEC_M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SPLIT_VEC_M5_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn split_vec_m5_active(ctx: &MetalContext, g: QwenSparseAttentionMetalGeometry) -> bool {
+    let active = split_vec_m5_enabled();
+    #[cfg(test)]
+    let active = SPLIT_VEC_M5_OVERRIDE.with(|s| s.get().unwrap_or(active));
+    active
+        && g.query_heads == 16
+        && g.kv_heads == 2
+        && g.head_dim == 256
+        && (ctx
+            .device
+            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+            || ctx.tensor_ops_status().is_available())
 }
 
 #[cfg(test)]
@@ -174,8 +207,18 @@ fn encode_to_inner(
             depth: 1,
         },
     );
-    let pso = ctx.pipeline("kernel_qwen4exp_qsa_split_f16")?;
-    enc.set_pipeline(&pso);
+    let split_pso = if split_vec_m5_active(ctx, workspace.geometry) {
+        match ctx.pipeline("kernel_qwen4exp_qsa_split_vec_m5_f16") {
+            Ok(p) => p,
+            Err(MetalError::NoFunction(_) | MetalError::Pipeline(_, _)) => {
+                ctx.pipeline("kernel_qwen4exp_qsa_split_f16")?
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        ctx.pipeline("kernel_qwen4exp_qsa_split_f16")?
+    };
+    enc.set_pipeline(&split_pso);
     enc.set_bytes(0, &args);
     enc.set_tensor(1, &workspace.attention_logits);
     enc.set_tensor(3, &workspace.value_cache);
@@ -358,6 +401,118 @@ mod tests {
         let b = read_f32(&out_inc, heads * 256);
         for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
             assert_eq!(x.to_bits(), y.to_bits(), "split_merge mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn m5_qsa_split_vec_matches_incumbent_bits() {
+        let ctx = MetalContext::new().unwrap();
+        let Ok(vec_pso) = ctx.pipeline("kernel_qwen4exp_qsa_split_vec_m5_f16") else {
+            return;
+        };
+        let inc_pso = ctx.pipeline("kernel_qwen4exp_qsa_split_f16").unwrap();
+        let heads = 16usize;
+        let kv_heads = 2usize;
+        let capacity = 128usize;
+        let id_count = 95usize;
+        let splits = splits_for(id_count);
+        let row_stride = 128usize;
+        let mut s = 0xabcd_ef01_2345_6789u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s
+        };
+        let masses: Vec<f32> = (0..heads * row_stride)
+            .map(|_| ((next() >> 40) as f32 / (1u32 << 24) as f32) * 0.25)
+            .collect();
+        let values: Vec<half::f16> = (0..capacity * kv_heads * 256)
+            .map(|_| half::f16::from_f32(((next() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 4.0))
+            .collect();
+        let ids: Vec<i32> = (0..id_count)
+            .map(|i| {
+                if i % 17 == 0 {
+                    -1
+                } else if i % 29 == 0 {
+                    capacity as i32 + 5
+                } else {
+                    (next() as usize % capacity) as i32
+                }
+            })
+            .collect();
+        let masses_t = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&masses),
+            vec![masses.len() as u64],
+            GgmlType::F32,
+        )
+        .unwrap();
+        let values_t = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&values),
+            vec![values.len() as u64],
+            GgmlType::F16,
+        )
+        .unwrap();
+        let ids_t = MetalTensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&ids),
+            vec![ids.len() as u64],
+            GgmlType::I32,
+        )
+        .unwrap();
+        let p_inc = MetalTensor::zeros_f32(&ctx, vec![(heads * splits * 258) as u64]).unwrap();
+        let p_vec = MetalTensor::zeros_f32(&ctx, vec![(heads * splits * 258) as u64]).unwrap();
+        let args = Args {
+            ids: id_count as u32,
+            capacity: capacity as u32,
+            splits: splits as u32,
+            keys_per_split: KEYS_PER_SPLIT as u32,
+            row_stride: row_stride as u32,
+            heads_per_kv: 8,
+        };
+        let cmd = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&cmd);
+        for (pso, dst) in [(&inc_pso, &p_inc), (&vec_pso, &p_vec)] {
+            enc.set_pipeline(pso);
+            enc.set_bytes(0, &args);
+            enc.set_tensor(1, &masses_t);
+            enc.set_tensor(3, &values_t);
+            enc.set_tensor(4, &ids_t);
+            enc.set_tensor(5, dst);
+            enc.dispatch(
+                MTLSize {
+                    width: splits,
+                    height: kv_heads,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        enc.end();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        let read_f32 = |t: &MetalTensor, len: usize| unsafe {
+            std::slice::from_raw_parts(
+                t.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(t.offset as usize)
+                    .cast::<f32>(),
+                len,
+            )
+            .to_vec()
+        };
+        let a = read_f32(&p_vec, heads * splits * 258);
+        let b = read_f32(&p_inc, heads * splits * 258);
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "split_vec mismatch at {i}");
         }
     }
 }

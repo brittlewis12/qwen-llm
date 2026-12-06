@@ -132,6 +132,53 @@ kernel void kernel_qwen4exp_qsa_split_f16(
     fn_qsa_value_body(args, masses, values, ids, partials, group, sg, lane);
 }
 
+// Exact-order M5 (80-core) QSA split value kernel for Qwen4 Q16/KV2/D256
+// (HeadsPerSIMD=2): each lane owns 8 contiguous dimensions (2x half4 loads
+// instead of 8 strided scalar half loads, and 4x float2 stores into partials),
+// keeping identical chronological slot-order FMA accumulation (bitwise equal).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_qwen4exp_qsa_split_vec_m5_f16(
+        constant qwen4exp_split_args &args [[buffer(0)]],
+        device const float *masses [[buffer(1)]],
+        device const half *values [[buffer(3)]],
+        device const int *ids [[buffer(4)]],
+        device float *partials [[buffer(5)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (group.x >= args.splits || group.y >= 2u) return;
+    const uint first_head = group.y * 8u + uint(sg) * 2u;
+    const uint d0 = uint(lane) * 8u;
+    float4 num0a = 0.0f, num0b = 0.0f;
+    float4 num1a = 0.0f, num1b = 0.0f;
+    const uint end = min(args.id_count, (group.x + 1u) * args.keys_per_split);
+    device const float * m0_row = masses + (ulong)(first_head + 0u) * args.row_stride;
+    device const float * m1_row = masses + (ulong)(first_head + 1u) * args.row_stride;
+    for (uint slot = group.x * args.keys_per_split; slot < end; ++slot) {
+        const int position = ids[slot];
+        if (position < 0 || uint(position) >= args.cache_capacity) continue;
+        device const half * vptr = values + ((ulong)uint(position) * 2u + group.y) * 256u + d0;
+        const float4 va = float4(*(device const half4 *)(vptr + 0));
+        const float4 vb = float4(*(device const half4 *)(vptr + 4));
+        const float m0 = m0_row[slot];
+        const float m1 = m1_row[slot];
+        num0a += va * m0;
+        num0b += vb * m0;
+        num1a += va * m1;
+        num1b += vb * m1;
+    }
+    const ulong base0 = ((ulong)(first_head + 0u) * args.splits + group.x) * 258u + 2u + d0;
+    const ulong base1 = ((ulong)(first_head + 1u) * args.splits + group.x) * 258u + 2u + d0;
+    *(device float2 *)(partials + base0 + 0u) = num0a.xy;
+    *(device float2 *)(partials + base0 + 2u) = num0a.zw;
+    *(device float2 *)(partials + base0 + 4u) = num0b.xy;
+    *(device float2 *)(partials + base0 + 6u) = num0b.zw;
+    *(device float2 *)(partials + base1 + 0u) = num1a.xy;
+    *(device float2 *)(partials + base1 + 2u) = num1a.zw;
+    *(device float2 *)(partials + base1 + 4u) = num1b.xy;
+    *(device float2 *)(partials + base1 + 6u) = num1b.zw;
+}
+
 inline void fn_qsa_merge_body(constant qwen4exp_split_args &args, device const float *partials,
                               device const float *gate, device float *output, uint head, ushort lane) {
     if (head >= args.heads_per_kv * 2u) return;

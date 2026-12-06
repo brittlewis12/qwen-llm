@@ -5543,9 +5543,14 @@ fn encode_select_blocks(
         return Ok(());
     }
     let g = workspace.geometry;
-    if let Some((pso, threads)) =
-        prefill_reuse::wide_decode_selector(ctx, g.block_capacity(), g.block_budget(), visible)?
-    {
+    let qwen4_geom = g.query_heads == 16 && g.kv_heads == 2 && g.head_dim == 256;
+    if let Some((pso, threads)) = prefill_reuse::wide_decode_selector(
+        ctx,
+        g.block_capacity(),
+        g.block_budget(),
+        visible,
+        qwen4_geom,
+    )? {
         enc.set_pipeline(&pso);
         enc.set_bytes(
             0,

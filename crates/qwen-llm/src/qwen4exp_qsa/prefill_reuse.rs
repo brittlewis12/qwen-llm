@@ -80,6 +80,16 @@ fn wide_decode_selector_active(visible: usize) -> bool {
 pub(super) const WIDE_SELECTOR_KEYS: [usize; 2] = [16, 32];
 const WIDE_SELECTOR_MAX_THREADS: usize = 1024;
 
+/// M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector KPT mode for visible >= 512 blocks (default 0 = incumbent >= 4096 with KPT [16, 32]; 1 = KPT [8, 16, 32]; 2 = KPT [4, 8, 16, 32]). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched.
+const QSA_SELECT_K8_M5_MODE_ENV: &str = "QWEN_FN_QSA_SELECT_K8_M5";
+
+fn qsa_select_k8_m5_mode() -> u8 {
+    std::env::var(QSA_SELECT_K8_M5_MODE_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(0)
+}
+
 /// Fewest whole SIMD groups whose `keys`-key chunks cover `visible` blocks.
 pub(super) fn wide_selector_threads(keys: usize, visible: usize) -> usize {
     visible.div_ceil(keys).div_ceil(32).max(1) * 32
@@ -90,7 +100,15 @@ pub(super) fn wide_selector_for(
     ctx: &MetalContext,
     visible: usize,
 ) -> Result<Option<(Pipeline, usize)>, MetalError> {
-    for keys in WIDE_SELECTOR_KEYS {
+    wide_selector_for_keys(ctx, visible, &WIDE_SELECTOR_KEYS)
+}
+
+fn wide_selector_for_keys(
+    ctx: &MetalContext,
+    visible: usize,
+    key_choices: &[usize],
+) -> Result<Option<(Pipeline, usize)>, MetalError> {
+    for &keys in key_choices {
         let threads = wide_selector_threads(keys, visible);
         if threads > WIDE_SELECTOR_MAX_THREADS {
             continue;
@@ -116,12 +134,23 @@ pub(super) fn wide_decode_selector(
     capacity: usize,
     budget: usize,
     visible: usize,
+    qwen4_geometry: bool,
 ) -> Result<Option<(Pipeline, usize)>, MetalError> {
     if !decode_selector_shape(true, capacity, budget, 1)
         || !ctx.tensor_ops_status().is_available()
         || !decode_selector_enabled()
-        || !wide_decode_selector_active(visible)
     {
+        return Ok(None);
+    }
+    if qwen4_geometry && visible >= 512 {
+        let mode = qsa_select_k8_m5_mode();
+        if mode == 1 {
+            return wide_selector_for_keys(ctx, visible, &[8, 16, 32]);
+        } else if mode == 2 {
+            return wide_selector_for_keys(ctx, visible, &[4, 8, 16, 32]);
+        }
+    }
+    if !wide_decode_selector_active(visible) {
         return Ok(None);
     }
     wide_selector_for(ctx, visible)

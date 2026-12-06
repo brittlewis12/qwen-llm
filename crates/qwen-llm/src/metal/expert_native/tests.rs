@@ -922,3 +922,99 @@ fn native_fused_gate_up_equals_two_passes_bitwise() {
         }
     }
 }
+
+/// The Qwen4 entry point fuses Q5_K gate/up into one dispatch that equals the
+/// two dispatches bitwise (ready and rejected routes, invalid IDs, an odd
+/// channel count), while the generic fused entry point keeps two dispatches for
+/// Q5_K so other families' dispatch order does not change.
+#[test]
+fn native_q5_k_fused_gate_up_is_qwen4_only_and_bitwise() {
+    let _lease = test_lease();
+    let Some(ctx) = metal_test_context() else {
+        return;
+    };
+    assert!(q5_k_split());
+    assert_eq!(fused_gate_up_name(GgmlType::Q5_K), None);
+    let dtype = GgmlType::Q5_K;
+    for (k, m) in [(768usize, 7usize), (2048, 16), (2048, 513)] {
+        let gate = bank(&ctx, &bank_bytes(dtype, k, m, 3), dtype, k, m);
+        let up = bank(&ctx, &bank_bytes(dtype, k, m, 4), dtype, k, m);
+        let input = f32_view(&ctx, &values(k, 7), &[k], 0);
+        let ids = i32_view(&ctx, &IDS);
+        for status_value in [ROUTE_STATUS_READY, ROUTE_STATUS_PENDING] {
+            let status = i32_view(&ctx, &[status_value]);
+            let slots = IDS.len();
+            let mut outputs = Vec::new();
+            for arm in ["two_pass", "generic_fused", "qwen4"] {
+                let out = f32_view(&ctx, &vec![f32::NAN; m * slots], &[m, slots], 0);
+                dispatch_census_begin();
+                one_shot(&ctx, |enc| match arm {
+                    "two_pass" => encode_all_slots_gate_up_swiglu_native(
+                        &ctx,
+                        enc,
+                        &gate,
+                        &up,
+                        &input,
+                        &ids,
+                        &status,
+                        &out,
+                        k,
+                        m,
+                        EXPERTS,
+                        IDS.len(),
+                        0.37,
+                    ),
+                    "generic_fused" => encode_all_slots_gate_up_swiglu_native_fused(
+                        &ctx,
+                        enc,
+                        &gate,
+                        &up,
+                        &input,
+                        &ids,
+                        &status,
+                        &out,
+                        k,
+                        m,
+                        EXPERTS,
+                        IDS.len(),
+                        0.37,
+                    ),
+                    _ => encode_all_slots_gate_up_swiglu_native_fused_qwen4exp(
+                        &ctx,
+                        enc,
+                        &gate,
+                        &up,
+                        &input,
+                        &ids,
+                        &status,
+                        &out,
+                        k,
+                        m,
+                        EXPERTS,
+                        IDS.len(),
+                        0.37,
+                    ),
+                })
+                .unwrap();
+                let census = dispatch_census_take();
+                let kernels: Vec<_> = census.iter().map(|r| r.kernel.as_str()).collect();
+                if arm == "qwen4" {
+                    assert_eq!(kernels, [Q5_K_FUSED_GATE_UP]);
+                } else {
+                    assert_eq!(kernels.len(), 2, "{arm}");
+                }
+                outputs.push(
+                    tensor_f32_at_offset(&out)
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if status_value == ROUTE_STATUS_READY {
+                assert!(outputs[0].iter().any(|&b| f32::from_bits(b) != 0.0));
+            }
+            assert_eq!(outputs[0], outputs[1], "k={k} m={m}");
+            assert_eq!(outputs[0], outputs[2], "k={k} m={m} status={status_value}");
+        }
+    }
+}

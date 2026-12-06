@@ -762,6 +762,116 @@ pub fn encode_all_slots_gate_up_swiglu_native_fused(
     )
 }
 
+/// Fused kernel for Q5_K gate/up banks: `kernel_expert_native_gate_up_q5_K_f32_split`.
+/// Deliberately not in `fused_gate_up_name`: the generic fused entry points
+/// (DeepSeek, GLM, batched Flash-Next) keep their two Q5_K dispatches, and only
+/// the Qwen4 entry points below select it.
+const Q5_K_FUSED_GATE_UP: &str = "kernel_expert_native_gate_up_q5_K_f32_split";
+
+fn q5_k_fused_applies(gate: &MetalTensor, up: &MetalTensor) -> bool {
+    gate.dtype == GgmlType::Q5_K && up.dtype == GgmlType::Q5_K && q5_k_split()
+}
+
+/// `encode_all_slots_gate_up_swiglu_native_fused` for the Qwen4 routed experts:
+/// Q5_K gate/up banks also take one dispatch (simdgroups 0-1 gate, 2-3 up,
+/// each row the Q5_K split kernel's arithmetic and reduction, so values are
+/// bitwise the two-pass dispatches'). Every other storage pair behaves exactly
+/// as the generic fused entry point.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_all_slots_gate_up_swiglu_native_fused_qwen4exp(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    gate_bank: &MetalTensor,
+    up_bank: &MetalTensor,
+    input: &MetalTensor,
+    ids: &MetalTensor,
+    status: &MetalTensor,
+    output: &MetalTensor,
+    n_in: usize,
+    n_out: usize,
+    experts: usize,
+    top_k: usize,
+    clamp: f32,
+) -> Result<(), MetalError> {
+    if q5_k_fused_applies(gate_bank, up_bank) {
+        return encode_q5_k_fused_gate_up(
+            ctx, enc, gate_bank, up_bank, input, ids, status, output, n_in, n_out, experts, top_k,
+            clamp, None,
+        );
+    }
+    encode_all_slots_gate_up_swiglu_native_fused(
+        ctx, enc, gate_bank, up_bank, input, ids, status, output, n_in, n_out, experts, top_k,
+        clamp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_q5_k_fused_gate_up(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    gate_bank: &MetalTensor,
+    up_bank: &MetalTensor,
+    input: &MetalTensor,
+    ids: &MetalTensor,
+    status: &MetalTensor,
+    output: &MetalTensor,
+    n_in: usize,
+    n_out: usize,
+    experts: usize,
+    top_k: usize,
+    clamp: f32,
+    rows: Option<usize>,
+) -> Result<(), MetalError> {
+    const K: &str = "all_slots_gate_up_swiglu_native";
+    require_serial(K, enc)?;
+    if !clamp.is_finite() || clamp <= 0.0 {
+        return Err(bad_shape(K, "clamp must be finite and positive"));
+    }
+    let mut args = dimensions(K, n_in, n_out, experts, top_k)?;
+    check_views(K, input, ids, status, output, &args, false, rows)?;
+    check_device(
+        ctx,
+        enc,
+        K,
+        &[gate_bank, up_bank, input, ids, status, output],
+    )?;
+    let (_, gate_bytes) = bank_pipeline(ctx, K, gate_bank, &args, "gate bank")?;
+    let (_, up_bytes) = bank_pipeline(ctx, K, up_bank, &args, "up bank")?;
+    check_disjoint(K, output, &[(gate_bank, "gate bank"), (up_bank, "up bank")])?;
+    debug_assert_eq!(gate_bytes, up_bytes);
+    let fused = ctx.pipeline(Q5_K_FUSED_GATE_UP)?;
+    if fused.threadExecutionWidth() != 32 || fused.maxTotalThreadsPerThreadgroup() < 128 {
+        return Err(bad_shape(
+            K,
+            "fused Q5_K expert kernel needs SIMD width 32 and 128 threads",
+        ));
+    }
+    args.clamp = clamp;
+    args.mode = NativeOperands::F32.mode(1);
+    args.row_bytes = gate_bytes;
+    enc.set_pipeline(&fused);
+    enc.set_bytes(0, &args);
+    enc.set_tensor(1, gate_bank);
+    enc.set_tensor(2, input);
+    enc.set_tensor(3, ids);
+    enc.set_tensor(4, status);
+    enc.set_tensor(5, output);
+    enc.set_tensor(6, up_bank);
+    enc.dispatch(
+        MTLSize {
+            width: n_out.div_ceil(2),
+            height: top_k,
+            depth: rows.unwrap_or(1),
+        },
+        MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
 /// `encode_all_slots_gate_up_swiglu_native_fused` for `rows` independent
 /// tokens in one dispatch (grid z = token): input `[K, rows]`, IDs `[top_k,
 /// rows]`, status `[rows]`, output `[M, top_k * rows]`. Every storage the

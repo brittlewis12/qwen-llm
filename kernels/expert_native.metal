@@ -424,6 +424,124 @@ kernel void kernel_expert_native_q5_K_f32_split(
     }
 }
 
+// One row of the Q5_K work split above, including the SIMD reduction. Every
+// statement of the loop body is `kernel_expert_native_q5_K_f32_split`'s, so
+// the result is bitwise the one-row dispatch's; shared by the fused kernel.
+inline float expert_q5_K_split_row(device const uchar * row,
+                                   device const float * x,
+                                   uint n_in, ushort lane) {
+    const uint nb = n_in / 256u;
+    constexpr ushort kmask1 = 0x3f3f;
+    constexpr ushort kmask2 = 0x0f0f;
+    constexpr ushort kmask3 = 0xc0c0;
+    const ushort tid = lane / 4;
+    const ushort ix = lane % 4;
+    const ushort iq = tid / 4;
+    const ushort ir = tid % 4;
+    const ushort l0 = 8 * ir;
+    const ushort q_offset = 32 * iq + l0;
+    const ushort y_offset = 64 * iq + l0;
+    const uchar hm1 = 1u << (2 * iq);
+    const uchar hm2 = hm1 << 1;
+    const uchar hm3 = hm1 << 4;
+    const uchar hm4 = hm2 << 4;
+    float yl[16], yh[16];
+    ushort sc16[4];
+    thread const uchar * sc8 = (thread const uchar *)sc16;
+    device const float * y1 = x + uint(ix) * 256u + y_offset;
+    float sum = 0.0f;
+    for (uint i = ix; i < nb; i += 4) {
+        device const uchar * block = row + ulong(i) * QT_Q5_K_BYTES;
+        device const uchar * q1 = block + 48 + q_offset;
+        device const uchar * q2 = q1 + 64;
+        device const uchar * qh = block + 16 + l0;
+        device const half * dh = (device const half *)block;
+        device const ushort * a = (device const ushort *)(block + 4) + iq;
+        device const float * y2 = y1 + 128;
+        float4 sumy = 0.0f;
+        QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
+            yl[l + 0] = y1[l + 0]; sumy[0] += yl[l + 0];
+            yl[l + 8] = y1[l + 32]; sumy[1] += yl[l + 8];
+            yh[l + 0] = y2[l + 0]; sumy[2] += yh[l + 0];
+            yh[l + 8] = y2[l + 32]; sumy[3] += yh[l + 8];
+        }
+        sc16[0] = a[0] & kmask1;
+        sc16[1] = a[2] & kmask1;
+        sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
+        sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
+        float4 acc1 = 0.0f;
+        float4 acc2 = 0.0f;
+        QT_FOR_UNROLL (ushort l = 0; l < 8; ++l) {
+            const uchar h = qh[l];
+            acc1[0] += yl[l + 0] * float(q1[l] & 0x0F);
+            acc1[1] += yl[l + 8] * float(q1[l] & 0xF0);
+            acc1[2] += yh[l + 0] * float(q2[l] & 0x0F);
+            acc1[3] += yh[l + 8] * float(q2[l] & 0xF0);
+            acc2[0] += h & hm1 ? yl[l + 0] : 0.0f;
+            acc2[1] += h & hm2 ? yl[l + 8] : 0.0f;
+            acc2[2] += h & hm3 ? yh[l + 0] : 0.0f;
+            acc2[3] += h & hm4 ? yh[l + 8] : 0.0f;
+        }
+        sum += float(dh[0]) * (float(sc8[0]) * (acc1[0] + 16.0f * acc2[0]) +
+                               float(sc8[1]) * (acc1[1] / 16.0f + 16.0f * acc2[1]) +
+                               float(sc8[4]) * (acc1[2] + 16.0f * acc2[2]) +
+                               float(sc8[5]) * (acc1[3] / 16.0f + 16.0f * acc2[3])) -
+               float(dh[1]) * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +
+                               sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
+        y1 += 4 * 256;
+    }
+    return simd_sum(sum);
+}
+
+// Fused gate/up + SwiGLU for the Q5_K split: the structure of
+// kernel_expert_native_gate_up_f32 (simdgroups 0-1 gate, 2-3 up, two adjacent
+// channels per threadgroup, epilogue on 0-1) around the split dot above. Each
+// row's lane mapping, scale chain and SIMD reduction are the split
+// kernel's, and the epilogue consumes the F32 values the two-pass form stores
+// and reloads, so outputs are bitwise those of the two dispatches.
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_expert_native_gate_up_q5_K_f32_split(
+        constant expert_native_args & args [[buffer(0)]],
+        device const uchar * gate_bank [[buffer(1)]],
+        device const float * input [[buffer(2)]],
+        device const int * ids [[buffer(3)]],
+        device const int * status [[buffer(4)]],
+        device float * output [[buffer(5)]],
+        device const uchar * up_bank [[buffer(6)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float up_values[2];
+    const uint channel = group.x * 2u + uint(simd & 1u);
+    const bool up = simd >= 2;
+    const uint slot = group.y;
+    const uint token = group.z;
+    const bool active = channel < args.n_out && slot < args.top_k;
+    const ulong selected = ulong(token) * args.top_k + slot;
+    const ulong out_index = selected * args.n_out + channel;
+    bool ready = active && status[token] == 1;
+    const int expert = ready ? ids[selected] : -1;
+    ready = ready && expert >= 0 && uint(expert) < args.experts;
+    float value = 0.0f;
+    if (ready) {
+        device const uchar * row = (up ? up_bank : gate_bank)
+            + (ulong(expert) * args.n_out + channel) * args.row_bytes;
+        value = expert_q5_K_split_row(row, input + ulong(token) * args.n_in,
+                                      args.n_in, lane);
+    }
+    if (up && lane == 0) up_values[simd - 2] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!up && lane == 0 && active) {
+        if (!ready) {
+            output[out_index] = 0.0f;
+        } else {
+            const float g = min(value, args.clamp);
+            const float u = clamp(up_values[simd], -args.clamp, args.clamp);
+            output[out_index] = (g / (1.0f + exp(-g))) * u;
+        }
+    }
+}
+
 // Probe-only extension of the Q5_K work split above: the exact same lane
 // mapping (four channels per 128-thread threadgroup, one per simdgroup; each
 // lane owns the same byte positions of four sub-blocks, `yl`/`yh` activation

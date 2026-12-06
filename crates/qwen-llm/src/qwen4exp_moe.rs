@@ -72,9 +72,14 @@ pub(crate) const ROUTED_DOWN_DTYPES: &[GgmlType] = &[
     GgmlType::Q6_K,
 ];
 crate::env_flag!(
-    /// Singleton decode routed K-quant gate/up (Q4_K, and Q5_K where a fused kernel exists) as one `expert_native` dispatch with the SwiGLU epilogue, bitwise equal to the two-pass form; set to 0 for the two dispatches.
+    /// Singleton decode routed K-quant gate/up (Q4_K, and Q5_K unless its own switch is 0) as one `expert_native` dispatch with the SwiGLU epilogue, bitwise equal to the two-pass form; set to 0 for the two dispatches.
     default_on expert_fused_gate_up,
     "QWEN4EXP_EXPERT_FUSED_GATE_UP"
+);
+crate::env_flag!(
+    /// Singleton decode routed Q5_K gate/up as one fused `expert_native` split-kernel dispatch (bitwise equal to the two passes); set to 0 to keep the two Q5_K dispatches while Q4_K stays fused.
+    default_on expert_fused_gate_up_q5k,
+    "QWEN4EXP_EXPERT_FUSED_GATE_UP_Q5K"
 );
 const K_QUANT_GATE_UP_DTYPES: &[GgmlType] = &[GgmlType::Q4_K, GgmlType::Q5_K];
 const K_QUANT_DOWN_DTYPES: &[GgmlType] = &[GgmlType::Q5_K, GgmlType::Q6_K];
@@ -1941,13 +1946,14 @@ fn encode_singleton_gate_up(
             g.experts_per_token,
         )?,
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
-            // The fused kernel runs both projections and the SwiGLU in one
-            // dispatch with `expert_native`'s per-row arithmetic (bitwise);
-            // storage types without one take the two dispatches.
-            let encode = if expert_fused_gate_up() {
+            // The fused kernels run both projections and the SwiGLU in one
+            // dispatch with `expert_native`'s per-row arithmetic (bitwise).
+            let encode = if !expert_fused_gate_up() {
+                crate::metal::encode_all_slots_gate_up_swiglu_native
+            } else if dtype == GgmlType::Q5_K && !expert_fused_gate_up_q5k() {
                 crate::metal::encode_all_slots_gate_up_swiglu_native_fused
             } else {
-                crate::metal::encode_all_slots_gate_up_swiglu_native
+                crate::metal::encode_all_slots_gate_up_swiglu_native_fused_qwen4exp
             };
             encode(
                 ctx,

@@ -6,6 +6,39 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 Exact-Order Routed Experts (Decode): Fused K-Quant Gate/Up And Paired Q5_K Down, Bitwise, +1-4%
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, main `0a23c9924` (HC decode and router
+  tail landed), one clean binary per window set, separate-process ABBA under
+  both locks, A and B differing only in knobs. L25's A3B Q4_K gate/up and
+  Q5_K down kernels were faster but reordered F32 sums (v4 KL 0.039/0.044);
+  these keep `expert_native`'s per-row reduction order and only change how
+  rows and dispatches map to the GPU.
+- Three levers, Qwen4-only entry points at H2048/F512/E256/top-8: Q4_K and
+  Q5_K gate/up each in one dispatch (the Q5_K split row dot in the fused
+  layout, new kernel) and Q5_K down with two channels per simdgroup (K=512
+  rows leave half of each simdgroup idle; the second row's partials are
+  shuffled to the one-row lane positions before its own `simd_sum`).
+  Generic fused entry points and every existing kernel are unchanged.
+- **Bitwise:** kernel tests on odd/partial channels, invalid and rejected
+  routes; real model, routes off vs on, **v3 4,308/4,308 and v4 3,941/3,941
+  full-vocabulary rows identical** (dNLL/KL 0). `expert_native` 43, `qwen4exp_moe`
+  38 pass, tripwire 10/10.
+- 8K census, gate/up + Q5_K down kernels **2.126 -> 1.750 ms/token**
+  (Q4_K 0.912 -> 0.788, Q5_K gate/up + down 1.214 -> 0.962), dispatches
+  1,129 -> 1,089. tg128 B/A d0/8K/32K: Q4_K gate/up **1.0146/1.0253/1.0173**,
+  Q5_K gate/up (3 windows) 1.0078/1.0057/0.9979, Q5_K down 1.0097/1.0092/1.0088,
+  all three **1.0191/1.0227/1.0379** and **1.0107/1.0328/1.0208** on the final
+  HEAD (about 77.5 / 73.0 / 71.1 tok/s). Per-lever 8K/32K figures are within
+  the 1-4% shared-host noise except Q4_K and the combined windows.
+- Rejected, not committed: Q4_K 16-byte loads (neutral), K=2048 load hoisting
+  (0.78 -> 1.3-1.5 ms), one-simdgroup top-k twin (bitwise, 0.29 -> 0.36-0.43
+  ms). Router+running top-k not built (top-k is reduction-latency bound).
+- Default on; rollbacks `QWEN4EXP_EXPERT_FUSED_GATE_UP=0`,
+  `QWEN4EXP_EXPERT_FUSED_GATE_UP_Q5K=0`, `QWEN4EXP_EXPERT_Q5K_DOWN_ROWS2=0`.
+  Batched decode untouched and unmeasured.
+  [All samples, census, witnesses and rejected experiments](bench/2026-12-06-qwen4-exact-experts.md).
+
 ## 2026-12-05 - Qwen4 M4 Prefill: Router Ragged-M Tail Qualified
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, `fa112d927`, separate-process ABBA

@@ -71,6 +71,34 @@ pub(crate) const ROUTED_DOWN_DTYPES: &[GgmlType] = &[
     GgmlType::Q5_K,
     GgmlType::Q6_K,
 ];
+#[cfg(test)]
+thread_local! {
+    static EXACT_EXPERTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the exact-order routed-expert routes forced on or off on this
+/// thread, whatever the environment says.
+#[cfg(test)]
+pub(crate) fn with_exact_experts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXACT_EXPERTS.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(EXACT_EXPERTS.with(|slot| slot.replace(Some(on))));
+    f()
+}
+
+/// The configured state of an exact-order expert route (a test can override).
+fn exact_route(configured: bool) -> bool {
+    #[cfg(test)]
+    if let Some(on) = EXACT_EXPERTS.with(|slot| slot.get()) {
+        return on;
+    }
+    configured
+}
+
 crate::env_flag!(
     /// Singleton decode routed K-quant gate/up (Q4_K, and Q5_K unless its own switch is 0) as one `expert_native` dispatch with the SwiGLU epilogue, bitwise equal to the two-pass form; set to 0 for the two dispatches.
     default_on expert_fused_gate_up,
@@ -1953,9 +1981,9 @@ fn encode_singleton_gate_up(
         dtype if K_QUANT_GATE_UP_DTYPES.contains(&dtype) => {
             // The fused kernels run both projections and the SwiGLU in one
             // dispatch with `expert_native`'s per-row arithmetic (bitwise).
-            let encode = if !expert_fused_gate_up() {
+            let encode = if !exact_route(expert_fused_gate_up()) {
                 crate::metal::encode_all_slots_gate_up_swiglu_native
-            } else if dtype == GgmlType::Q5_K && !expert_fused_gate_up_q5k() {
+            } else if dtype == GgmlType::Q5_K && !exact_route(expert_fused_gate_up_q5k()) {
                 crate::metal::encode_all_slots_gate_up_swiglu_native_fused
             } else {
                 crate::metal::encode_all_slots_gate_up_swiglu_native_fused_qwen4exp
@@ -2036,7 +2064,7 @@ fn encode_singleton_down(
             if let Some(recipe) = a3b_experts::decode_down_recipe(g, dtype) {
                 return a3b_experts::encode_decode_down(ctx, enc, recipe, weights, buffers);
             }
-            let encode = if expert_q5k_down_rows2() {
+            let encode = if exact_route(expert_q5k_down_rows2()) {
                 crate::metal::encode_all_slots_down_native_qwen4exp
             } else {
                 crate::metal::encode_all_slots_down_native

@@ -46,6 +46,25 @@ pub(crate) fn try_encode(
     {
         return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
     }
+    let m5_mode = super::small_f32_mma::m5_mode();
+    if enabled()
+        && small_tiles_enabled()
+        && m5_mode > 0
+        && (ctx.tensor_ops_status().is_available()
+            || ctx
+                .device
+                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10))
+    {
+        if (k, n) == (8192, 4) {
+            if m5_mode == 2 && super::hc_dot::try_encode_qwen4_m5(ctx, enc, w, x, y, k, n, m)? {
+                return Ok(true);
+            }
+            return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
+        }
+        if (k, n) == (2048, 32) {
+            return super::small_f32_mma::try_encode(ctx, enc, w, x, y, k, n, m);
+        }
+    }
     if !enabled()
         || w.dtype != GgmlType::F32
         || !(legacy_rows || extra_rows)

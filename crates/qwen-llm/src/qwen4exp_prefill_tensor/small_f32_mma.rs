@@ -34,6 +34,9 @@ crate::env_flag!(
     default_on small_rows_enabled,
     "QWEN_FN_M4_SMALL_ROWS_MMA"
 );
+/// Full-F32 small prefill projections (router (2048,256), HC inject (8192,4), GDN controls (2048,32)) on Apple10 / tensor-capable GPUs for Qwen4: 0 = off (default), 1 = full-F32 SIMD MMA for router, HC inject, and GDN controls, 2 = coalesced F32 hc_dot for HC inject (8192,4) plus full-F32 SIMD MMA for router and GDN controls. No operand narrowing or new buffers; Flash-Next shapes and M4 untouched.
+const M5_SMALL_F32_PREFILL_ENV: &str = "QWEN_FN_M5_SMALL_F32_PREFILL";
+
 #[cfg(test)]
 thread_local! {
     static SMALL_ROWS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -42,6 +45,29 @@ thread_local! {
     static GDN_CONTROLS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HC_INJECT_TAIL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MMA_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static M5_MODE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_m5_mode_override<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            M5_MODE_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(M5_MODE_OVERRIDE.with(|s| s.replace(Some(mode))));
+    f()
+}
+
+pub(super) fn m5_mode() -> u8 {
+    let env = std::env::var(M5_SMALL_F32_PREFILL_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+    #[cfg(test)]
+    let env = M5_MODE_OVERRIDE.with(|s| s.get().unwrap_or(env));
+    env
 }
 
 #[cfg(test)]
@@ -194,12 +220,18 @@ pub(crate) fn try_encode(
     };
     let rows_ok = small_rows
         || (big_rows && (gdn_controls || hc_inject_tail || router_tail || m.is_multiple_of(128)));
+    let apple10 = ctx
+        .device
+        .supportsFamily(objc2_metal::MTLGPUFamily::Apple10);
+    let tensor = ctx.tensor_ops_status().is_available();
+    let qwen4_m5_shape = matches!((k, n), (2048, 256) | (8192, 4) | (2048, 32)) && m5_mode() > 0;
+    let device_blocked = if apple10 || tensor {
+        !qwen4_m5_shape
+    } else {
+        false
+    };
     if !route_on
-        || ((router || gdn_controls || hc_inject_tail || small_rows)
-            && ctx
-                .device
-                .supportsFamily(objc2_metal::MTLGPUFamily::Apple10))
-        || ctx.tensor_ops_status().is_available()
+        || device_blocked
         || w.dtype != GgmlType::F32
         || !rows_ok
         || k == 0

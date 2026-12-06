@@ -6,6 +6,64 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-06 - Qwen4 M5 Ultra Singleton Decode (Round 3): Concurrency-Preserving NR1 Q8_0 Mat-Vec, Fused HC-Inject Epilogues, and D8 QSA Split-Merge, Bitwise, +2.5% to +4.1% GPU-Loop (+3.3% to +15.9% `qwen-bench`)
+
+- Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 30 GDN + 10 QSA, 16Q/2KV,
+  256 experts top-8), M5 Ultra (256 GB, 80 cores, Metal 4 TensorOps, SDK
+  `27.2`), based on `116892cef`, candidate commits `a1896a5dd`/`c452fcd86`
+  (Q8_0), `6a55155f0` (epilogues), `12c38e13b`/`3e9eecf0d` (QSA split-merge),
+  `9984238fe` (round-3 corpus witness), promoted default-on and neutral variants
+  pruned at `850a4eda1`. Strictly Qwen4 singleton on Apple10 / tensor tier;
+  Flash-Next and M4 untouched; zero new GPU buffers.
+- **M5 causal wave analysis (`fn_solo_bounds` `graph` + `nodes`, d8192):**
+  `983` nodes across `41` scopes -> `776` waves (`133` concurrent multi-node
+  waves); isolated sum `9.403 ms`, `max(wave)` sum `7.980 ms` (`-1.423 ms`
+  overlap), DAG critical path `7.680 ms` vs `7.703 ms` uninstrumented GPU-loop
+  wall (M5 already captures nearly full theoretical concurrency; `lm_head` Q6_K
+  hits `1,010 GB/s`). Preserving projection independence kept GDN `qkv||gate`
+  (`803 GB/s`) and QSA `q||k||v||idx_q||idx_k` (`801 GB/s`) concurrent.
+- Three bitwise-exact winners promoted default-on (`850a4eda1`):
+  1. **`QWEN_FN_Q8_0_M5_EXACT`** (`=0` rollback): concurrency-preserving
+     exact-order `NR=1` Q8_0 mat-vec (`nr1_nsg4` `grid=N`, 16B shmem, 1 barrier,
+     `packed_ushort4`/`float4` for `K>512`; `nr1_nsg2_k512` 64 threads, 8B
+     shmem, 0 idle SGs for `K<=512`). 8K census: Q8 mat-vec **`3.409 -> 3.020 ms`
+     (-11.4%)**, `k_ms 10.429 -> 9.937 ms`. Production GPU-loop d8K A-B-B-A
+     (load `15.9–16.9`): **+1.82%** (`-0.133 ms/t`). `qwen-bench` W1 (load
+     `26.2–34.0`): `+5.49% / +6.67% / -0.20%`.
+  2. **`QWEN_FN_HC_INJECT_EPILOGUE_M5`** (`=0` rollback): exact post-PLE
+     causal-scope fusion in `fuse_flash_next` for `Q8_0 out + hc_inject` (38
+     layers, `sg1_t32_hc_inject`) and `Q6_K R1 MoE down + axpy + hc_inject`
+     (24 layers), eliminating **-86 dispatches & -86 serial critical-path waves**
+     (`982 -> 896`, `776 -> 690` waves; 8K census `span_ms 9.410 -> 8.209 ms`).
+     Production GPU-loop d8K A-B-B-A (load `16.4–18.8`): **+2.07%**
+     (`-0.151 ms/t`). `qwen-bench` W2 (load `22.0–32.7`): `+5.08% / +2.67% / -2.13%`.
+  3. **`QWEN_FN_QSA_SPLIT_MERGE_M5`** (`=0` rollback): exact `grid=[16, 8, 1]` ×
+     `32` threads (`128` TGs instead of `16`, 8× core occupancy). Wave & 8K
+     census: split-merge **`235–242 -> 196–201 µs` (-16.6% to -17.9%)**.
+     Production GPU-loop d8K A-B-B-A (load `12.2–14.1`): **+0.60%** (`-0.044 ms/t`).
+- **Combined shipped default (`ALL3 = Q8_M5 + EPI + MERGE_M5`):**
+  - Production GPU-loop A-B-B-A (`strict_beat = True` at all 3 depths):
+    **`d64` +4.05%** (`141.45 -> 147.18 tok/s`, `-0.275 ms/t`, load `13.7–14.5`,
+    waves `726 -> 640`); **`d8192` +3.21%** (`131.59 -> 135.81 tok/s`, peak
+    `142.57 tok/s`, `-0.237 ms/t`, load `13.4–16.2`, waves `776 -> 690`);
+    **`d32768` +2.48%** (`134.95 -> 138.30 tok/s`, `-0.179 ms/t`, load
+    `14.0–36.3`).
+  - `qwen-bench suite --tg 128` Window 3 A-B-B-A (load `12.2–16.4`, warnings
+    `false`): **`d0` +15.85%** (`106.43 -> 123.30 tok/s`, strict), **`d8192`
+    +9.82%** (`104.32 -> 114.56 tok/s`, strict), **`d32768` +3.33%**
+    (`108.51 -> 112.12 tok/s`).
+- **Pruned screening variants (`850a4eda1`):** `sg1_t128`, `sg1_r2_t64`,
+  standalone `sg1_t32`/`sg1_t64` (`+0.51%` vs `nr1_nsg4` `+1.82%`), and
+  `QWEN_FN_SHARED_SWIGLU_M5_EXACT` (`W12` already 2.0× overlapped behind
+  `router || dot_sigmoid`, neutral in wave screen).
+- **Bitwise & contracts (on M5):** Real-model `qwen4_decode_m5_round3_corpus`
+  **4,308 / 4,308** (v3) and **3,941 / 3,941** (v4) full-vocab F32 rows
+  identical (`dNLL = 0`, `mean_KL = 0`, `max_abs = 0`). Promoted `850a4eda1` on
+  M5: `metal::causal::` 3/3, `qwen4exp_metal::` 28/28, `qwen4exp_gdn::` 16/16,
+  `qwen4exp_qsa::` 53/53, `qwen4exp_moe::` 39/39, `comparison_tripwire` 10/10,
+  `docs/ENV.md` 876 knobs (no conflicts).
+  [All 49 samples, load logs, wave screen, 8K censuses, and causal DAG analysis](bench/2026-12-06-qwen4-m5-decode-round3.md).
+
 ## 2026-12-06 - Qwen4 M4 Max Decode Round-2 Levers (Negative/Neutral — Reverted)
 
 - Follow-up experiments on M4 Max (`main` `90b16e4c6`, `76.8 tok/s` 8K baseline). Both

@@ -144,6 +144,46 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
     non-Q8 **146.9 / 151.5 / 152.1 ms**, HC/router/PLE/misc **212.5–217.3 ms**.
   [All samples, stage tables and per-kernel depth scaling](bench/2026-12-06-qwen4-m4-long-prefill-census/README.md).
 
+## 2026-12-06 - Qwen4 Serve Append Floor: Two Packed Commands Per Request, ~128 ms Row-Independent Floor Each
+
+- Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, main `ef96c2106`, single-flight `qwen serve`,
+  shared host (load average 1.4 to 3.5, thermal 0 to 2). Question from the L33
+  trace: what is the ~0.25 s fixed cost of an append, and why do appends at
+  depth run slower than a cold prompt.
+- **The floor is the packed command.** Every continuing request runs the body
+  and then the 4 to 5 token generation header (after the transcript snapshot) as
+  two packed commands; a packed command costs **126 to 131 ms of GPU however
+  few rows** (5, 23, 24 rows: 128, 154, 166 ms), with 1.3 to 3 ms of encode CPU
+  and GPU 94 to 100% of the wait. Stage profile: 3.8 ms per post-PLE layer at
+  23 rows, 1.7 ms of it bridge-combine and HC stages that do not depend on rows
+  (a whole decode step is 12 to 14 ms). Per tool-result turn about 330 ms before
+  the first token: header command 140, main-command floor ~125, capture 67.
+- **Depth.** Large-append GPU rate **1,220 tok/s at 0 to 13K** (cold 13,337
+  tokens: 11.23 s on this main, 13.9 s in L33), 1,040 to 1,160 at 16 to 24K,
+  840 to 1,090 at 29 to 36K (about 0.005 ms/token per 1K of context); runs of the
+  same command vary up to 15% with thermal level. The rest of the L33 gap
+  (843 against 961 tok/s) is the two floors and the capture.
+- **Measured, not shipped: serial header.** Running segments of at most 8 tokens
+  as serial steps (13.9 ms each at depth) cut the header from 128 to 70 ms;
+  interleaved ABBA (4 fresh servers, 6 paired prompts): **-55.9 ms of 336 ms
+  (17%) per request**, about 0.7 s of a 130 s session. **Not bitwise:** greedy
+  outputs of 24 cold prompts differ in **5 of 24** (the unpatched build
+  reproduces 24 of 24) and no KL gate was run, so the knob was removed rather
+  than kept default-off. The real levers, for a later lane: the second packed
+  command per turn, and the ~126 ms row-independent floor (the bridge-combine
+  and HC stages, 1.7 ms per layer), bitwise-neutral if the kernels keep their
+  arithmetic. M5 owner path unmeasured.
+- **Snapshot relief under host pressure.** 34 relief events: 17 admitted, 17
+  denied, 12 of the denials with the host reading unchanged to the byte after
+  326 to 1,167 MB were released. The release is immediate; on a starved host
+  (swap 7.1 of 8 GB used, compressor 44.6 GB, free 64 to 800 MB, another process
+  churning 1.4 GB blocks) freed pages are claimed before the re-check. This is
+  the gate working, not an eviction defect; the cost is a smaller cache. No policy
+  change (crediting the released bytes is not recommended on a host this
+  tight); the denial warning gains `host_remaining_bytes` and `required_bytes`;
+  `docs/SERVE.md` documents the behaviour.
+  [All samples, profiles, relief events and VM timeline](bench/2026-12-06-qwen4-serve-append-floor.md).
+
 ## 2026-12-06 - Qwen4 Agent Session Through `qwen serve`: Decode Is Two Thirds, Reuse Is Exact, Host Overhead Is 1%
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max, main `1f2f25f7a`, release `qwen serve`

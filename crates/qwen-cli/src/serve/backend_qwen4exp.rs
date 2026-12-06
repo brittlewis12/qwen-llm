@@ -994,11 +994,15 @@ fn log_prefill_route(runner: &Qwen4ExpTextRunner<'_, '_, '_>) {
     if let Some(timing) = runner.last_prefill_timing() {
         tracing::debug!(
             target: "qwen_diag",
-            "serve prefill: family=qwen4exp tokens={} packed_tokens={} commands={} contains_selection={}",
+            "serve prefill: family=qwen4exp tokens={} packed_tokens={} commands={} contains_selection={} encode_cpu_ms={:.3} completion_wait_ms={:.3} gpu_ms={:.3} total_wall_ms={:.3}",
             timing.token_count,
             timing.packed_token_count,
             timing.command_count,
-            timing.contains_selection
+            timing.contains_selection,
+            timing.encode_cpu_ms,
+            timing.completion_wait_ms,
+            timing.gpu_ms,
+            timing.total_wall_ms
         );
     }
 }

@@ -191,6 +191,12 @@ This job directory is separate from reusable model snapshots.
 - **Memory pressure.** A capture denied for process-footprint headroom evicts
   by the same rank for the deficit and re-checks once. Metal-headroom denials
   are not retried: snapshots are CPU arenas, invisible to the Metal signal.
+  Host-availability denials (free plus inactive file pages, a conservative
+  figure) take the same eviction and re-check. On a host with no spare memory
+  other processes can claim the released pages before the re-check, so the
+  capture is still denied and the cache has shrunk; serving continues and live
+  session reuse is unaffected. The denial warning logs `host_remaining_bytes`
+  and `required_bytes` (PERF-LOG 2026-12-06 serve append entry).
 
 ### Conversation checkpoint ladder
 

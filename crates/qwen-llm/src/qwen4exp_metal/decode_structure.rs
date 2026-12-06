@@ -16,7 +16,7 @@ crate::env_flag!(
 );
 crate::env_flag!(
     /// Qwen4 M4 singleton GDN output projection directly into the validated mixer bridge, removing its extra copy. No HC arithmetic or buffer allocation change. Set 0 for the original private output and copy.
-    default_off direct_flag, "QWEN_FN_QWEN4_GDN_DIRECT_OUTPUT"
+    default_on direct_flag, "QWEN_FN_QWEN4_GDN_DIRECT_OUTPUT"
 );
 #[derive(Clone, Copy)]
 pub(crate) enum Lever {

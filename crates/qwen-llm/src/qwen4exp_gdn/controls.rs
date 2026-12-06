@@ -14,6 +14,36 @@ crate::env_flag!(
 );
 
 crate::env_flag!(
+    /// Generalize M5 singleton GDN controls and prep fusion beyond Flash-Next (2560/48/128) to aligned HD128/K4 geometries such as Qwen4 (2048/16/32/128). Exact incumbent F32 control reductions and causal conv/L2 order; no new buffers. Set 0 to retain separate dispatches for non-Flash-Next geometries; QWEN_FN_GDN_CONTROLS_FUSED=0, QWEN_FN_GDN_PREP_FUSED=0, QWEN_MATVEC_F32_LCPP_R2=0 and QWEN_L2_PAIR_HD128_R4=0 retain priority.
+    default_off qwen4_m5_flag,
+    "QWEN_FN_GDN_QWEN4_M5"
+);
+
+#[cfg(test)]
+thread_local! {
+    static QWEN4_M5_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_qwen4_m5_override<R>(value: bool, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QWEN4_M5_OVERRIDE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(QWEN4_M5_OVERRIDE.with(|s| s.replace(Some(value))));
+    work()
+}
+
+fn qwen4_m5_enabled() -> bool {
+    let flag = qwen4_m5_flag();
+    #[cfg(test)]
+    let flag = QWEN4_M5_OVERRIDE.with(|s| s.get().unwrap_or(flag));
+    flag
+}
+
+crate::env_flag!(
     /// Batch the independent member GDN controls and prep in row-axis grids, replacing per-member controls+prep dispatches. Keeps the same F32 control reductions and causal conv/L2 arithmetic. 0 restores per-member controls+prep; unsupported geometry, alignment, PSOs or a disabled fused route also fall back.
     default_on batch_members_enabled,
     "QWEN_FN_GDN_BATCH_MEMBERS"
@@ -43,10 +73,25 @@ pub(super) enum Fusion {
 const PREP: &str = "kernel_qwen4exp_gdn_controls_prep_f32";
 const KERNEL: &str = "kernel_qwen4exp_gdn_controls_f32";
 
+fn is_flash_next_shape(g: GatedDeltaNetMetalGeometry) -> bool {
+    (g.hidden_size, g.value_heads, g.head_dim) == (2560, 48, 128)
+}
+
+fn is_generalized_shape(g: GatedDeltaNetMetalGeometry) -> bool {
+    g.head_dim == 128
+        && g.conv_kernel == 4
+        && g.hidden_size > 0
+        && g.hidden_size.is_multiple_of(16)
+        && g.key_heads > 0
+        && g.value_heads > 0
+        && g.key_heads.is_multiple_of(2)
+        && g.value_heads.is_multiple_of(4)
+}
+
 fn eligible(g: GatedDeltaNetMetalGeometry) -> bool {
     enabled()
         && crate::metal::mat_vec_f32_cooperative_enabled()
-        && (g.hidden_size, g.value_heads, g.head_dim) == (2560, 48, 128)
+        && (is_flash_next_shape(g) || (qwen4_m5_enabled() && is_generalized_shape(g)))
 }
 
 fn pipeline(
@@ -57,9 +102,12 @@ fn pipeline(
     if !eligible(g) || !ctx.tensor_ops_status().is_available() {
         return Ok(None);
     }
-    if prep
-        && (!prep_enabled() || g.key_heads != 16 || !crate::metal::l2_pair_cooperative_enabled())
-    {
+    let prep_shape_ok = if is_flash_next_shape(g) {
+        g.key_heads == 16 && g.conv_kernel == 4
+    } else {
+        is_generalized_shape(g)
+    };
+    if prep && (!prep_enabled() || !prep_shape_ok || !crate::metal::l2_pair_cooperative_enabled()) {
         return Ok(None);
     }
     match ctx.pipeline(if prep { PREP } else { KERNEL }) {
@@ -119,23 +167,28 @@ pub(super) fn try_encode(
         n_in: u32,
         heads: u32,
         eps: f32,
+        key_heads: u32,
+        qkv_width: u32,
     }
+    let g = workspace.geometry;
     enc.set_pipeline(&p);
     if prepared {
         enc.set_bytes(
             0,
             &PrepArgs {
-                n_in: 2560,
-                heads: 48,
-                eps: workspace.geometry.eps,
+                n_in: g.hidden_size as u32,
+                heads: g.value_heads as u32,
+                eps: g.eps,
+                key_heads: g.key_heads as u32,
+                qkv_width: g.conv_width() as u32,
             },
         );
     } else {
         enc.set_bytes(
             0,
             &Args {
-                n_in: 2560,
-                heads: 48,
+                n_in: g.hidden_size as u32,
+                heads: g.value_heads as u32,
             },
         );
     }
@@ -169,10 +222,16 @@ pub(super) fn try_encode(
             enc.set_tensor(slot + 9, tensor);
         }
     }
+    let control_groups = g.value_heads / 2 + g.value_heads / 4;
+    let prep_groups = (2 * g.key_heads + g.value_heads).div_ceil(4);
     enc.set_threadgroup_memory(0, 256);
     enc.dispatch(
         MTLSize {
-            width: if prepared { 56 } else { 36 },
+            width: if prepared {
+                control_groups + prep_groups
+            } else {
+                control_groups
+            },
             height: 1,
             depth: 1,
         },

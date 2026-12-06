@@ -304,3 +304,173 @@ fn batch_controls_match_singleton_prepare_for_flash_next_and_qwen4() {
         crate::metal::wait_completed(&cmd).unwrap();
     }
 }
+
+#[test]
+fn fused_controls_and_prep_match_separate_bits_for_qwen4() {
+    let Some(ctx) = crate::test_fixtures::metal_context_or_skip() else {
+        return;
+    };
+    let _lease = crate::metal::acquire_metal_test_lease().expect("GPU test campaign lease");
+    if !ctx.tensor_ops_status().is_available() {
+        return;
+    }
+    let g = GatedDeltaNetMetalGeometry::new(2048, 16, 32, 128, 4, 1e-6).unwrap();
+    with_qwen4_m5_override(false, || {
+        assert!(pipeline(&ctx, g, false).unwrap().is_none());
+        assert!(pipeline(&ctx, g, true).unwrap().is_none());
+    });
+    with_qwen4_m5_override(true, || {
+        assert!(pipeline(&ctx, g, false).unwrap().is_some());
+        assert!(pipeline(&ctx, g, true).unwrap().is_some());
+        let mut seed = 0x51a7_29c3_801b_4411u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 20001) as f32 / 10000. - 1.
+        };
+        let conv_w = g.conv_width();
+        let kw = g.key_width();
+        for cancellation in [false, true] {
+            let x: Vec<_> = (0..g.hidden_size)
+                .map(|i| {
+                    if cancellation {
+                        if i % 2 == 0 { 1. } else { -1. }
+                    } else {
+                        next() * 3.
+                    }
+                })
+                .collect();
+            let bw: Vec<_> = (0..g.hidden_size * g.value_heads)
+                .map(|_| next() * 0.03)
+                .collect();
+            let aw: Vec<_> = (0..g.hidden_size * g.value_heads)
+                .map(|_| next() * 0.03)
+                .collect();
+            let dt: Vec<_> = (0..g.value_heads).map(|i| [-80., 0., 80.][i % 3]).collect();
+            let a: Vec<_> = (0..g.value_heads).map(|_| -next().abs()).collect();
+            let cv: Vec<_> = (0..conv_w * 4).map(|_| next() * 0.1).collect();
+            let current: Vec<_> = (0..conv_w).map(|_| next() * 3.).collect();
+            let past: Vec<_> = (0..conv_w * 3).map(|_| next() * 3.).collect();
+            let f = |v: &[f32], shape| guarded(&ctx, v, shape);
+            let input = f(&x, vec![g.hidden_size as u64]);
+            let beta = f(&bw, vec![g.hidden_size as u64, g.value_heads as u64]);
+            let alpha = f(&aw, vec![g.hidden_size as u64, g.value_heads as u64]);
+            let dt = f(&dt, vec![g.value_heads as u64]);
+            let a = f(&a, vec![g.value_heads as u64]);
+            let conv = f(&cv, vec![4, conv_w as u64]);
+            let dummy = f(&[0.], vec![1]);
+            let weights = GatedDeltaNetMetalWeights {
+                geometry: g,
+                qkv: &dummy,
+                gate: &dummy,
+                beta: &beta,
+                alpha: &alpha,
+                a: &a,
+                dt_bias: &dt,
+                conv: &conv,
+                norm: &dummy,
+                output: &dummy,
+            };
+            let base_beta = f(&vec![0.; g.value_heads], vec![g.value_heads as u64]);
+            let base_alpha = f(&vec![0.; g.value_heads], vec![g.value_heads as u64]);
+            let base_decay = f(&vec![0.; g.value_heads], vec![g.value_heads as u64]);
+            let base_state = f(&past, vec![(3 * conv_w) as u64]);
+            let base_conv = f(&vec![0.; conv_w], vec![conv_w as u64]);
+            let base_q = f(&vec![0.; kw], vec![kw as u64]);
+            let base_k = f(&vec![0.; kw], vec![kw as u64]);
+            let mut workspace = GatedDeltaNetMetalWorkspace::new(&ctx, g).unwrap();
+            workspace.beta = f(&vec![f32::NAN; g.value_heads], vec![g.value_heads as u64]);
+            workspace.alpha = f(&vec![f32::NAN; g.value_heads], vec![g.value_heads as u64]);
+            workspace.decay = f(&vec![f32::NAN; g.value_heads], vec![g.value_heads as u64]);
+            workspace.qkv = f(&current, vec![conv_w as u64]);
+            workspace.conv_state = f(&past, vec![(3 * conv_w) as u64]);
+            workspace.qkv_conv = f(&vec![f32::NAN; conv_w], vec![conv_w as u64]);
+            workspace.query_norm = f(&vec![f32::NAN; kw], vec![kw as u64]);
+            workspace.key_norm = f(&vec![f32::NAN; kw], vec![kw as u64]);
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            encode_ssm_conv_silu_f32(
+                &ctx,
+                &enc,
+                &workspace.qkv,
+                &base_state,
+                &conv,
+                &base_conv,
+                conv_w,
+            )
+            .unwrap();
+            encode_l2_norm_pair_batched_f32(
+                &ctx,
+                &enc,
+                &base_conv.view_subrange(0, vec![kw as u64]),
+                &base_q,
+                &base_conv.view_subrange(kw as u64, vec![kw as u64]),
+                &base_k,
+                g.key_heads,
+                g.head_dim,
+                g.eps,
+            )
+            .unwrap();
+            encode_mat_vec_f32_sigmoid(
+                &ctx,
+                &enc,
+                &beta,
+                &input,
+                &base_beta,
+                g.hidden_size,
+                g.value_heads,
+            )
+            .unwrap();
+            encode_mat_vec_dispatch(
+                &ctx,
+                &enc,
+                &alpha,
+                &input,
+                &base_alpha,
+                g.hidden_size,
+                g.value_heads,
+            )
+            .unwrap();
+            encode_gdn_decay_chain_f32(&ctx, &enc, &base_alpha, &dt, &a, &base_decay).unwrap();
+            crate::metal::dispatch_census_begin();
+            let fusion = try_encode(&ctx, &enc, &input, weights, &workspace).unwrap();
+            assert_eq!(fusion, Fusion::ControlsAndPrep);
+            let census = crate::metal::dispatch_census_take();
+            assert_eq!(census.len(), 1);
+            assert_eq!(census[0].kernel, PREP);
+            assert_eq!(census[0].grid_width, 40);
+            enc.end();
+            cmd.commit();
+            crate::metal::wait_completed(&cmd).unwrap();
+            for (base, candidate) in [
+                (&base_alpha, &workspace.alpha),
+                (&base_beta, &workspace.beta),
+                (&base_decay, &workspace.decay),
+                (&base_state, &workspace.conv_state),
+                (&base_conv, &workspace.qkv_conv),
+                (&base_q, &workspace.query_norm),
+                (&base_k, &workspace.key_norm),
+            ] {
+                assert_eq!(bits(base), bits(candidate));
+                guard(candidate);
+            }
+            for tensor in [&input, &beta, &alpha, &dt, &a, &conv, &workspace.qkv] {
+                guard(tensor);
+            }
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            let mut unaligned = input.clone();
+            unaligned.offset += 4;
+            crate::metal::dispatch_census_begin();
+            assert_eq!(
+                try_encode(&ctx, &enc, &unaligned, weights, &workspace).unwrap(),
+                Fusion::Incumbent
+            );
+            assert!(crate::metal::dispatch_census_take().is_empty());
+            enc.end();
+            cmd.commit();
+            crate::metal::wait_completed(&cmd).unwrap();
+        }
+    });
+}

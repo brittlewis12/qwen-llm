@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct qwen4exp_gdn_controls_args { uint n_in; uint heads; float eps; };
+struct qwen4exp_gdn_controls_args { uint n_in; uint heads; float eps; uint key_heads; uint qkv_width; };
 
 // Independent beta and alpha projections share one dispatch. Keep the
 // incumbent beta SIMD-row and alpha cooperative-two-row reduction orders.
@@ -29,7 +29,8 @@ kernel void kernel_qwen4exp_gdn_controls_prep_f32(
     const uint control_groups = args.heads / 2 + args.heads / 4;
     if (group >= control_groups) {
         const uint head = (group - control_groups) * 4 + sg;
-        const uint width = 10240;
+        if (head >= 2u * args.key_heads + args.heads) return;
+        const uint width = args.qkv_width;
         float values[4];
         float ss = 0.0f;
         for (uint j = 0; j < 4; ++j) {
@@ -43,10 +44,10 @@ kernel void kernel_qwen4exp_gdn_controls_prep_f32(
             ss += v * v;
             for (uint k = 0; k < 3; ++k) conv_state[k*width+c] = t[k+1];
         }
-        if (head < 32) {
+        if (head < 2u * args.key_heads) {
             ss = simd_sum(ss);
             const float scale = 1.0f / max(sqrt(ss), args.eps);
-            device float * out = head < 16 ? qnorm + head * 128 : knorm + (head-16) * 128;
+            device float * out = head < args.key_heads ? qnorm + head * 128 : knorm + (head - args.key_heads) * 128;
             for (uint j = 0; j < 4; ++j) out[lane+32*j] = values[j] * scale;
         }
         return;

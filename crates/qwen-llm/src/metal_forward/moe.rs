@@ -250,6 +250,209 @@ pub(super) fn push_moe_weight_requests<'a>(
     push_f32_weight_request(requests, moe.gate_inp_shexp)
 }
 
+/// Decode routed gate/up for one token: the recipe-selected kernels the
+/// ordinary Qwen MoE path runs, callable by any family whose expert banks
+/// have the same layout. `scratch` holds `2 * topk * f_exp` floats for the
+/// multi-pass recipes (gate and up products, then SwiGLU into `inner`).
+pub(crate) fn encode_routed_gate_up_decode(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    recipe: RoutedGateUpRecipe,
+    gate: &MetalTensor,
+    up: &MetalTensor,
+    x: &MetalTensor,
+    topk_idx: &MetalTensor,
+    inner: &MetalTensor,
+    scratch: &MetalTensor,
+    h: usize,
+    f_exp: usize,
+    n_expert: usize,
+    topk: usize,
+) -> Result<(), MetalError> {
+    match recipe {
+        RoutedGateUpRecipe::Q4K => encode_moe_swiglu_q4_K_f32(
+            ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+        )?,
+        RoutedGateUpRecipe::Q5K => {
+            let gate_pack = scratch.view_subrange(0, vec![(topk * f_exp) as u64]);
+            let up_pack = scratch.view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
+            encode_moe_mat_vec_q5_K_f32(
+                ctx, enc, gate, x, topk_idx, &gate_pack, h, f_exp, n_expert, topk,
+            )?;
+            encode_moe_mat_vec_q5_K_f32(
+                ctx, enc, up, x, topk_idx, &up_pack, h, f_exp, n_expert, topk,
+            )?;
+            encode_silu_mul_f32(ctx, enc, &gate_pack, &up_pack, inner)?;
+        }
+        RoutedGateUpRecipe::Q6K => encode_moe_swiglu_q6_K_f32(
+            ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+        )?,
+        RoutedGateUpRecipe::Q8_0 => encode_moe_swiglu_q8_0_f32(
+            ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+        )?,
+        RoutedGateUpRecipe::Iq3Xxs => {
+            if decode_moe_iq3_fast_swiglu_enabled() {
+                encode_moe_swiglu_iq3_xxs_f32_fast(
+                    ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+                )?;
+            } else if decode_moe_iq3_fused_swiglu_enabled() {
+                encode_moe_swiglu_iq3_xxs_f32(
+                    ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+                )?;
+            } else {
+                let gate_pack = scratch.view_subrange(0, vec![(topk * f_exp) as u64]);
+                let up_pack =
+                    scratch.view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
+                encode_moe_mat_vec_iq3_xxs_f32(
+                    ctx, enc, gate, x, topk_idx, &gate_pack, h, f_exp, n_expert, topk,
+                )?;
+                encode_moe_mat_vec_iq3_xxs_f32(
+                    ctx, enc, up, x, topk_idx, &up_pack, h, f_exp, n_expert, topk,
+                )?;
+                encode_silu_mul_f32(ctx, enc, &gate_pack, &up_pack, inner)?;
+            }
+        }
+        RoutedGateUpRecipe::Iq3S => {
+            if decode_moe_iq3_fast_swiglu_enabled() {
+                encode_moe_swiglu_iq3_s_f32_fast(
+                    ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+                )?;
+            } else if decode_moe_iq3_fused_swiglu_enabled() {
+                encode_moe_swiglu_iq3_s_f32(
+                    ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+                )?;
+            } else {
+                let gate_pack = scratch.view_subrange(0, vec![(topk * f_exp) as u64]);
+                let up_pack =
+                    scratch.view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
+                encode_moe_mat_vec_iq3_s_f32(
+                    ctx, enc, gate, x, topk_idx, &gate_pack, h, f_exp, n_expert, topk,
+                )?;
+                encode_moe_mat_vec_iq3_s_f32(
+                    ctx, enc, up, x, topk_idx, &up_pack, h, f_exp, n_expert, topk,
+                )?;
+                encode_silu_mul_f32(ctx, enc, &gate_pack, &up_pack, inner)?;
+            }
+        }
+        RoutedGateUpRecipe::Iq4Xs => encode_moe_swiglu_iq4_xs_f32(
+            ctx, enc, gate, up, x, topk_idx, inner, h, f_exp, n_expert, topk,
+        )?,
+        RoutedGateUpRecipe::F32 => {
+            let gate_pack = scratch.view_subrange(0, vec![(topk * f_exp) as u64]);
+            let up_pack = scratch.view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
+            encode_moe_mat_vec_f32(
+                ctx, enc, gate, x, topk_idx, &gate_pack, h, f_exp, n_expert, topk,
+            )?;
+            encode_moe_mat_vec_f32(
+                ctx, enc, up, x, topk_idx, &up_pack, h, f_exp, n_expert, topk,
+            )?;
+            encode_silu_mul_f32(ctx, enc, &gate_pack, &up_pack, inner)?;
+        }
+        RoutedGateUpRecipe::Bf16 => {
+            let gate_pack = scratch.view_subrange(0, vec![(topk * f_exp) as u64]);
+            let up_pack = scratch.view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
+            encode_moe_mat_vec_bf16_f32(
+                ctx, enc, gate, x, topk_idx, &gate_pack, h, f_exp, n_expert, topk,
+            )?;
+            encode_moe_mat_vec_bf16_f32(
+                ctx, enc, up, x, topk_idx, &up_pack, h, f_exp, n_expert, topk,
+            )?;
+            encode_silu_mul_f32(ctx, enc, &gate_pack, &up_pack, inner)?;
+        }
+    }
+    Ok(())
+}
+
+/// Decode routed down projection for one token with the recipe-selected
+/// kernel the ordinary Qwen MoE path runs. Returns `true` when the weighted
+/// sum over slots is still pending (the product is in `expert_out`); `false`
+/// when the kernel fused it and wrote `out`.
+pub(crate) fn encode_routed_down_decode(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    recipe: RoutedDownRecipe,
+    down: &MetalTensor,
+    inner: &MetalTensor,
+    topk_idx: &MetalTensor,
+    topk_w: &MetalTensor,
+    expert_out: &MetalTensor,
+    out: &MetalTensor,
+    h: usize,
+    f_exp: usize,
+    n_expert: usize,
+    topk: usize,
+) -> Result<bool, MetalError> {
+    Ok(match recipe {
+        RoutedDownRecipe::Q4K => {
+            encode_moe_down_q4_K_f32(
+                ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+            )?;
+            true
+        }
+        RoutedDownRecipe::Q5K => {
+            if decode_moe_q5_down_fused_enabled() {
+                if f_exp == 512 && decode_moe_q5_down_k512_r2_enabled() {
+                    encode_moe_down_weighted_sum_q5_K_f32_packed_slots_k512_r2(
+                        ctx, enc, down, inner, topk_idx, topk_w, out, f_exp, h, n_expert, topk, 1,
+                    )?;
+                } else {
+                    encode_moe_down_weighted_sum_q5_K_f32_packed_slots(
+                        ctx, enc, down, inner, topk_idx, topk_w, out, f_exp, h, n_expert, topk, 1,
+                    )?;
+                }
+                false
+            } else {
+                encode_moe_down_q5_K_f32(
+                    ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+                )?;
+                true
+            }
+        }
+        RoutedDownRecipe::Q6K => {
+            encode_moe_down_weighted_sum_q6_K_f32(
+                ctx, enc, down, inner, topk_idx, topk_w, out, f_exp, h, n_expert, topk,
+            )?;
+            false
+        }
+        RoutedDownRecipe::Q8_0 => {
+            encode_moe_down_weighted_sum_q8_0_f32(
+                ctx, enc, down, inner, topk_idx, topk_w, out, f_exp, h, n_expert, topk,
+            )?;
+            false
+        }
+        RoutedDownRecipe::Iq4Xs => {
+            if decode_moe_iq4_down_fast_enabled() {
+                encode_moe_down_iq4_xs_f32_fast(
+                    ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+                )?;
+            } else {
+                encode_moe_down_iq4_xs_f32(
+                    ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+                )?;
+            }
+            true
+        }
+        RoutedDownRecipe::Iq4Nl => {
+            encode_moe_down_iq4_nl_f32(
+                ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+            )?;
+            true
+        }
+        RoutedDownRecipe::F32 => {
+            encode_moe_down_f32_f32(
+                ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+            )?;
+            true
+        }
+        RoutedDownRecipe::Bf16 => {
+            encode_moe_down_bf16_f32(
+                ctx, enc, down, inner, topk_idx, expert_out, f_exp, h, n_expert, topk,
+            )?;
+            true
+        }
+    })
+}
+
 impl<'a> MetalForward<'a> {
     #[allow(dead_code)]
     pub(super) fn route_moe_block(
@@ -950,285 +1153,21 @@ impl<'a> MetalForward<'a> {
                     dtype: moe.gate_exps.dtype,
                 },
             )?;
-        match gate_recipe {
-            RoutedGateUpRecipe::Q4K => encode_moe_swiglu_q4_K_f32(
-                self.ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                &session.h,
-                &topk_idx,
-                &moe_inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
-            )?,
-            RoutedGateUpRecipe::Q5K => {
-                let gate_pack = session
-                    .moe_expert_out
-                    .view_subrange(0, vec![(topk * f_exp) as u64]);
-                let up_pack = session
-                    .moe_expert_out
-                    .view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
-                encode_moe_mat_vec_q5_K_f32(
-                    self.ctx,
-                    enc,
-                    &moe.gate_exps,
-                    &session.h,
-                    &topk_idx,
-                    &gate_pack,
-                    h,
-                    f_exp,
-                    n_expert,
-                    topk,
-                )?;
-                encode_moe_mat_vec_q5_K_f32(
-                    self.ctx,
-                    enc,
-                    &moe.up_exps,
-                    &session.h,
-                    &topk_idx,
-                    &up_pack,
-                    h,
-                    f_exp,
-                    n_expert,
-                    topk,
-                )?;
-                encode_silu_mul_f32(self.ctx, enc, &gate_pack, &up_pack, &moe_inner)?;
-            }
-            RoutedGateUpRecipe::Q6K => encode_moe_swiglu_q6_K_f32(
-                self.ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                &session.h,
-                &topk_idx,
-                &moe_inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
-            )?,
-            RoutedGateUpRecipe::Q8_0 => encode_moe_swiglu_q8_0_f32(
-                self.ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                &session.h,
-                &topk_idx,
-                &moe_inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
-            )?,
-            RoutedGateUpRecipe::Iq3Xxs => {
-                if decode_moe_iq3_fast_swiglu_enabled() {
-                    encode_moe_swiglu_iq3_xxs_f32_fast(
-                        self.ctx,
-                        enc,
-                        &moe.gate_exps,
-                        &moe.up_exps,
-                        &session.h,
-                        &topk_idx,
-                        &moe_inner,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                } else if decode_moe_iq3_fused_swiglu_enabled() {
-                    encode_moe_swiglu_iq3_xxs_f32(
-                        self.ctx,
-                        enc,
-                        &moe.gate_exps,
-                        &moe.up_exps,
-                        &session.h,
-                        &topk_idx,
-                        &moe_inner,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                } else {
-                    let gate_pack = session
-                        .moe_expert_out
-                        .view_subrange(0, vec![(topk * f_exp) as u64]);
-                    let up_pack = session
-                        .moe_expert_out
-                        .view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
-                    encode_moe_mat_vec_iq3_xxs_f32(
-                        self.ctx,
-                        enc,
-                        &moe.gate_exps,
-                        &session.h,
-                        &topk_idx,
-                        &gate_pack,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                    encode_moe_mat_vec_iq3_xxs_f32(
-                        self.ctx,
-                        enc,
-                        &moe.up_exps,
-                        &session.h,
-                        &topk_idx,
-                        &up_pack,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                    encode_silu_mul_f32(self.ctx, enc, &gate_pack, &up_pack, &moe_inner)?;
-                }
-            }
-            RoutedGateUpRecipe::Iq3S => {
-                if decode_moe_iq3_fast_swiglu_enabled() {
-                    encode_moe_swiglu_iq3_s_f32_fast(
-                        self.ctx,
-                        enc,
-                        &moe.gate_exps,
-                        &moe.up_exps,
-                        &session.h,
-                        &topk_idx,
-                        &moe_inner,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                } else if decode_moe_iq3_fused_swiglu_enabled() {
-                    encode_moe_swiglu_iq3_s_f32(
-                        self.ctx,
-                        enc,
-                        &moe.gate_exps,
-                        &moe.up_exps,
-                        &session.h,
-                        &topk_idx,
-                        &moe_inner,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                } else {
-                    let gate_pack = session
-                        .moe_expert_out
-                        .view_subrange(0, vec![(topk * f_exp) as u64]);
-                    let up_pack = session
-                        .moe_expert_out
-                        .view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
-                    encode_moe_mat_vec_iq3_s_f32(
-                        self.ctx,
-                        enc,
-                        &moe.gate_exps,
-                        &session.h,
-                        &topk_idx,
-                        &gate_pack,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                    encode_moe_mat_vec_iq3_s_f32(
-                        self.ctx,
-                        enc,
-                        &moe.up_exps,
-                        &session.h,
-                        &topk_idx,
-                        &up_pack,
-                        h,
-                        f_exp,
-                        n_expert,
-                        topk,
-                    )?;
-                    encode_silu_mul_f32(self.ctx, enc, &gate_pack, &up_pack, &moe_inner)?;
-                }
-            }
-            RoutedGateUpRecipe::Iq4Xs => encode_moe_swiglu_iq4_xs_f32(
-                self.ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                &session.h,
-                &topk_idx,
-                &moe_inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
-            )?,
-            RoutedGateUpRecipe::F32 => {
-                let gate_pack = session
-                    .moe_expert_out
-                    .view_subrange(0, vec![(topk * f_exp) as u64]);
-                let up_pack = session
-                    .moe_expert_out
-                    .view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
-                encode_moe_mat_vec_f32(
-                    self.ctx,
-                    enc,
-                    &moe.gate_exps,
-                    &session.h,
-                    &topk_idx,
-                    &gate_pack,
-                    h,
-                    f_exp,
-                    n_expert,
-                    topk,
-                )?;
-                encode_moe_mat_vec_f32(
-                    self.ctx,
-                    enc,
-                    &moe.up_exps,
-                    &session.h,
-                    &topk_idx,
-                    &up_pack,
-                    h,
-                    f_exp,
-                    n_expert,
-                    topk,
-                )?;
-                encode_silu_mul_f32(self.ctx, enc, &gate_pack, &up_pack, &moe_inner)?;
-            }
-            RoutedGateUpRecipe::Bf16 => {
-                let gate_pack = session
-                    .moe_expert_out
-                    .view_subrange(0, vec![(topk * f_exp) as u64]);
-                let up_pack = session
-                    .moe_expert_out
-                    .view_subrange((topk * f_exp) as u64, vec![(topk * f_exp) as u64]);
-                encode_moe_mat_vec_bf16_f32(
-                    self.ctx,
-                    enc,
-                    &moe.gate_exps,
-                    &session.h,
-                    &topk_idx,
-                    &gate_pack,
-                    h,
-                    f_exp,
-                    n_expert,
-                    topk,
-                )?;
-                encode_moe_mat_vec_bf16_f32(
-                    self.ctx,
-                    enc,
-                    &moe.up_exps,
-                    &session.h,
-                    &topk_idx,
-                    &up_pack,
-                    h,
-                    f_exp,
-                    n_expert,
-                    topk,
-                )?;
-                encode_silu_mul_f32(self.ctx, enc, &gate_pack, &up_pack, &moe_inner)?;
-            }
-        }
+        encode_routed_gate_up_decode(
+            self.ctx,
+            enc,
+            gate_recipe,
+            &moe.gate_exps,
+            &moe.up_exps,
+            &session.h,
+            &topk_idx,
+            &moe_inner,
+            &session.moe_expert_out,
+            h,
+            f_exp,
+            n_expert,
+            topk,
+        )?;
         Ok(())
     }
 
@@ -1258,180 +1197,21 @@ impl<'a> MetalForward<'a> {
             return Ok(false);
         }
 
-        let pending = match down_recipe {
-            RoutedDownRecipe::Q4K => {
-                encode_moe_down_q4_K_f32(
-                    self.ctx,
-                    enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                true
-            }
-            RoutedDownRecipe::Q5K => {
-                if decode_moe_q5_down_fused_enabled() {
-                    if f_exp == 512 && decode_moe_q5_down_k512_r2_enabled() {
-                        encode_moe_down_weighted_sum_q5_K_f32_packed_slots_k512_r2(
-                            self.ctx,
-                            enc,
-                            &moe.down_exps,
-                            &moe_inner,
-                            &topk_idx,
-                            &topk_w,
-                            &session.mixer_out,
-                            f_exp,
-                            h,
-                            n_expert,
-                            topk,
-                            1,
-                        )?;
-                    } else {
-                        encode_moe_down_weighted_sum_q5_K_f32_packed_slots(
-                            self.ctx,
-                            enc,
-                            &moe.down_exps,
-                            &moe_inner,
-                            &topk_idx,
-                            &topk_w,
-                            &session.mixer_out,
-                            f_exp,
-                            h,
-                            n_expert,
-                            topk,
-                            1,
-                        )?;
-                    }
-                    false
-                } else {
-                    encode_moe_down_q5_K_f32(
-                        self.ctx,
-                        enc,
-                        &moe.down_exps,
-                        &moe_inner,
-                        &topk_idx,
-                        &moe_expert_out,
-                        f_exp,
-                        h,
-                        n_expert,
-                        topk,
-                    )?;
-                    true
-                }
-            }
-            RoutedDownRecipe::Q6K => {
-                encode_moe_down_weighted_sum_q6_K_f32(
-                    self.ctx,
-                    enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &topk_w,
-                    &session.mixer_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                false
-            }
-            RoutedDownRecipe::Q8_0 => {
-                encode_moe_down_weighted_sum_q8_0_f32(
-                    self.ctx,
-                    enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &topk_w,
-                    &session.mixer_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                false
-            }
-            RoutedDownRecipe::Iq4Xs => {
-                if decode_moe_iq4_down_fast_enabled() {
-                    encode_moe_down_iq4_xs_f32_fast(
-                        self.ctx,
-                        enc,
-                        &moe.down_exps,
-                        &moe_inner,
-                        &topk_idx,
-                        &moe_expert_out,
-                        f_exp,
-                        h,
-                        n_expert,
-                        topk,
-                    )?;
-                } else {
-                    encode_moe_down_iq4_xs_f32(
-                        self.ctx,
-                        enc,
-                        &moe.down_exps,
-                        &moe_inner,
-                        &topk_idx,
-                        &moe_expert_out,
-                        f_exp,
-                        h,
-                        n_expert,
-                        topk,
-                    )?;
-                }
-                true
-            }
-            RoutedDownRecipe::Iq4Nl => {
-                encode_moe_down_iq4_nl_f32(
-                    self.ctx,
-                    enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                true
-            }
-            RoutedDownRecipe::F32 => {
-                encode_moe_down_f32_f32(
-                    self.ctx,
-                    enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                true
-            }
-            RoutedDownRecipe::Bf16 => {
-                encode_moe_down_bf16_f32(
-                    self.ctx,
-                    enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                true
-            }
-        };
+        let pending = encode_routed_down_decode(
+            self.ctx,
+            enc,
+            down_recipe,
+            &moe.down_exps,
+            &moe_inner,
+            &topk_idx,
+            &topk_w,
+            &moe_expert_out,
+            &session.mixer_out,
+            h,
+            f_exp,
+            n_expert,
+            topk,
+        )?;
         Ok(pending)
     }
 
@@ -1498,212 +1278,24 @@ impl<'a> MetalForward<'a> {
                     dtype: moe.down_exps.dtype,
                 }
             })?;
-        let pending = match down_recipe {
-            RoutedDownRecipe::Q4K => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                encode_moe_down_q4_K_f32(
-                    self.ctx,
-                    &enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                true
-            }
-            RoutedDownRecipe::Q5K => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                let pending = if decode_moe_q5_down_fused_enabled() {
-                    if f_exp == 512 && decode_moe_q5_down_k512_r2_enabled() {
-                        encode_moe_down_weighted_sum_q5_K_f32_packed_slots_k512_r2(
-                            self.ctx,
-                            &enc,
-                            &moe.down_exps,
-                            &moe_inner,
-                            &topk_idx,
-                            &topk_w,
-                            &session.mixer_out,
-                            f_exp,
-                            h,
-                            n_expert,
-                            topk,
-                            1,
-                        )?;
-                    } else {
-                        encode_moe_down_weighted_sum_q5_K_f32_packed_slots(
-                            self.ctx,
-                            &enc,
-                            &moe.down_exps,
-                            &moe_inner,
-                            &topk_idx,
-                            &topk_w,
-                            &session.mixer_out,
-                            f_exp,
-                            h,
-                            n_expert,
-                            topk,
-                            1,
-                        )?;
-                    }
-                    false
-                } else {
-                    encode_moe_down_q5_K_f32(
-                        self.ctx,
-                        &enc,
-                        &moe.down_exps,
-                        &moe_inner,
-                        &topk_idx,
-                        &moe_expert_out,
-                        f_exp,
-                        h,
-                        n_expert,
-                        topk,
-                    )?;
-                    true
-                };
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                pending
-            }
-            RoutedDownRecipe::Q6K => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                encode_moe_down_weighted_sum_q6_K_f32(
-                    self.ctx,
-                    &enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &topk_w,
-                    &session.mixer_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                false
-            }
-            RoutedDownRecipe::Q8_0 => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                encode_moe_down_weighted_sum_q8_0_f32(
-                    self.ctx,
-                    &enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &topk_w,
-                    &session.mixer_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                false
-            }
-            RoutedDownRecipe::Iq4Xs => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                if decode_moe_iq4_down_fast_enabled() {
-                    encode_moe_down_iq4_xs_f32_fast(
-                        self.ctx,
-                        &enc,
-                        &moe.down_exps,
-                        &moe_inner,
-                        &topk_idx,
-                        &moe_expert_out,
-                        f_exp,
-                        h,
-                        n_expert,
-                        topk,
-                    )?;
-                } else {
-                    encode_moe_down_iq4_xs_f32(
-                        self.ctx,
-                        &enc,
-                        &moe.down_exps,
-                        &moe_inner,
-                        &topk_idx,
-                        &moe_expert_out,
-                        f_exp,
-                        h,
-                        n_expert,
-                        topk,
-                    )?;
-                }
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                true
-            }
-            RoutedDownRecipe::Iq4Nl => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                encode_moe_down_iq4_nl_f32(
-                    self.ctx,
-                    &enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                true
-            }
-            RoutedDownRecipe::F32 => {
-                let enc =
-                    begin_decode_stage(cmd_buf, stage_recorder.as_deref_mut(), stage_meta, true)?;
-                encode_moe_down_f32_f32(
-                    self.ctx,
-                    &enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                true
-            }
-            RoutedDownRecipe::Bf16 => {
-                let enc = begin_decode_stage(cmd_buf, stage_recorder, stage_meta, true)?;
-                encode_moe_down_bf16_f32(
-                    self.ctx,
-                    &enc,
-                    &moe.down_exps,
-                    &moe_inner,
-                    &topk_idx,
-                    &moe_expert_out,
-                    f_exp,
-                    h,
-                    n_expert,
-                    topk,
-                )?;
-                self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
-                enc.end();
-                true
-            }
-        };
+        let enc = begin_decode_stage(cmd_buf, stage_recorder, stage_meta, true)?;
+        let pending = encode_routed_down_decode(
+            self.ctx,
+            &enc,
+            down_recipe,
+            &moe.down_exps,
+            &moe_inner,
+            &topk_idx,
+            &topk_w,
+            &moe_expert_out,
+            &session.mixer_out,
+            h,
+            f_exp,
+            n_expert,
+            topk,
+        )?;
+        self.encode_moe_shared_ffn_down_gpu(&enc, session, ffn_down)?;
+        enc.end();
         Ok(pending)
     }
 

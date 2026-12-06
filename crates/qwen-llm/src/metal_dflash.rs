@@ -1063,7 +1063,8 @@ fn prefill_moe_tiny_down_r16_enabled(chunk_p: usize) -> bool {
 fn encode_prefill_moe_grouped_swiglu_q4(
     ctx: &MetalContext,
     enc: &KernelEncoder,
-    moe: &MetalMoeFfn,
+    gate_exps: &MetalTensor,
+    up_exps: &MetalTensor,
     h_pack: &MetalTensor,
     counts: &MetalTensor,
     ids: &MetalTensor,
@@ -1080,8 +1081,8 @@ fn encode_prefill_moe_grouped_swiglu_q4(
             crate::metal::encode_moe_swiglu_q4_K_f32_grouped_slots_n32_range(
                 ctx,
                 enc,
-                &moe.gate_exps,
-                &moe.up_exps,
+                gate_exps,
+                up_exps,
                 h_pack,
                 counts,
                 ids,
@@ -1098,8 +1099,8 @@ fn encode_prefill_moe_grouped_swiglu_q4(
                 crate::metal::encode_moe_swiglu_q4_K_f32_grouped_slots_n16_range(
                     ctx,
                     enc,
-                    &moe.gate_exps,
-                    &moe.up_exps,
+                    gate_exps,
+                    up_exps,
                     h_pack,
                     counts,
                     ids,
@@ -1116,35 +1117,13 @@ fn encode_prefill_moe_grouped_swiglu_q4(
             Ok(())
         } else {
             crate::metal::encode_moe_swiglu_q4_K_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
     } else {
         crate::metal::encode_moe_swiglu_q4_K_f32_grouped_slots_n16(
-            ctx,
-            enc,
-            &moe.gate_exps,
-            &moe.up_exps,
-            h_pack,
-            counts,
-            ids,
-            inner,
-            h,
-            f_exp,
-            n_expert,
-            topk,
+            ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
             chunk_p,
         )
     }
@@ -1166,25 +1145,51 @@ pub(crate) fn encode_prefill_moe_grouped_swiglu(
     hot_expert_min_slots: Option<usize>,
     tensor: bool,
 ) -> Result<(), MetalError> {
+    encode_prefill_moe_grouped_swiglu_banks(
+        ctx,
+        enc,
+        &moe.gate_exps,
+        &moe.up_exps,
+        h_pack,
+        counts,
+        ids,
+        inner,
+        h,
+        f_exp,
+        n_expert,
+        topk,
+        chunk_p,
+        hot_expert_min_slots,
+        tensor,
+    )
+}
+
+/// Grouped routed gate/up SwiGLU over raw expert banks, so families that do
+/// not carry a `MetalMoeFfn` use the same specialized-then-generic selection.
+pub(crate) fn encode_prefill_moe_grouped_swiglu_banks(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    gate_exps: &MetalTensor,
+    up_exps: &MetalTensor,
+    h_pack: &MetalTensor,
+    counts: &MetalTensor,
+    ids: &MetalTensor,
+    inner: &MetalTensor,
+    h: usize,
+    f_exp: usize,
+    n_expert: usize,
+    topk: usize,
+    chunk_p: usize,
+    hot_expert_min_slots: Option<usize>,
+    tensor: bool,
+) -> Result<(), MetalError> {
     if tensor {
         return crate::metal::encode_moe_swiglu_f32_grouped_slots_tensor(
-            ctx,
-            enc,
-            &moe.gate_exps,
-            &moe.up_exps,
-            h_pack,
-            counts,
-            ids,
-            inner,
-            h,
-            f_exp,
-            n_expert,
-            topk,
-            chunk_p,
-            None,
+            ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
+            chunk_p, None,
         );
     }
-    let (gate, up) = (moe.gate_exps.dtype, moe.up_exps.dtype);
+    let (gate, up) = (gate_exps.dtype, up_exps.dtype);
     if !prefill_moe_grouped_gate_up_specialized(gate, up, h, f_exp, n_expert, chunk_p) {
         if !(crate::metal::moe_grouped_generic_supported(gate)
             && crate::metal::moe_grouped_generic_supported(up))
@@ -1195,18 +1200,7 @@ pub(crate) fn encode_prefill_moe_grouped_swiglu(
             });
         }
         return crate::metal::encode_moe_swiglu_f32_grouped_slots_generic(
-            ctx,
-            enc,
-            &moe.gate_exps,
-            &moe.up_exps,
-            h_pack,
-            counts,
-            ids,
-            inner,
-            h,
-            f_exp,
-            n_expert,
-            topk,
+            ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
             chunk_p,
         );
     }
@@ -1214,7 +1208,8 @@ pub(crate) fn encode_prefill_moe_grouped_swiglu(
         (GgmlType::Q4_K, GgmlType::Q4_K) => encode_prefill_moe_grouped_swiglu_q4(
             ctx,
             enc,
-            moe,
+            gate_exps,
+            up_exps,
             h_pack,
             counts,
             ids,
@@ -1228,104 +1223,38 @@ pub(crate) fn encode_prefill_moe_grouped_swiglu(
         ),
         (GgmlType::Q5_K, GgmlType::Q5_K) => {
             crate::metal::encode_moe_swiglu_q5_K_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
         (GgmlType::Q6_K, GgmlType::Q6_K) => {
             crate::metal::encode_moe_swiglu_q6_K_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
         (GgmlType::Q8_0, GgmlType::Q8_0) => {
             crate::metal::encode_moe_swiglu_q8_0_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
         (GgmlType::IQ3_XXS, GgmlType::IQ3_XXS) => {
             crate::metal::encode_moe_swiglu_iq3_xxs_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
         (GgmlType::IQ3_S, GgmlType::IQ3_S) => {
             crate::metal::encode_moe_swiglu_iq3_s_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
 
         (GgmlType::BF16, GgmlType::BF16) => {
             crate::metal::encode_moe_swiglu_bf16_f32_grouped_slots_n16(
-                ctx,
-                enc,
-                &moe.gate_exps,
-                &moe.up_exps,
-                h_pack,
-                counts,
-                ids,
-                inner,
-                h,
-                f_exp,
-                n_expert,
-                topk,
+                ctx, enc, gate_exps, up_exps, h_pack, counts, ids, inner, h, f_exp, n_expert, topk,
                 chunk_p,
             )
         }
@@ -1583,6 +1512,26 @@ pub(crate) fn encode_prefill_moe_grouped_down(
             ctx, enc, down_exps, inner, counts, ids, out, f_exp, h, n_expert, chunk_p,
         );
     }
+    encode_prefill_moe_grouped_down_kernel(
+        ctx, enc, down_exps, inner, counts, ids, out, f_exp, h, n_expert, chunk_p,
+    )
+}
+
+/// Grouped routed down kernel selection for a raw expert bank (no tensor-tile
+/// route, no telemetry), shared with families that bring their own wrapper.
+pub(crate) fn encode_prefill_moe_grouped_down_kernel(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    down_exps: &MetalTensor,
+    inner: &MetalTensor,
+    counts: &MetalTensor,
+    ids: &MetalTensor,
+    out: &MetalTensor,
+    f_exp: usize,
+    h: usize,
+    n_expert: usize,
+    chunk_p: usize,
+) -> Result<(), MetalError> {
     match down_exps.dtype {
         GgmlType::Q5_K if prefill_moe_tiny_down_r16_enabled(chunk_p) => {
             crate::metal::encode_moe_down_q5_K_f32_grouped_slots_tiny8_r16(
@@ -1648,7 +1597,7 @@ fn prefill_moe_route_bucket_fused_auto_enabled(h: usize, chunk_p: usize) -> bool
     }
 }
 
-fn prefill_moe_hot_expert_min_slots() -> Option<usize> {
+pub(crate) fn prefill_moe_hot_expert_min_slots() -> Option<usize> {
     static MIN_SLOTS: OnceLock<Option<usize>> = OnceLock::new();
     *MIN_SLOTS.get_or_init(|| match std::env::var("QWEN_PREFILL_MOE_HOT_EXPERT_MIN") {
         Ok(v) => v.parse::<usize>().ok().filter(|&n| n > 0),

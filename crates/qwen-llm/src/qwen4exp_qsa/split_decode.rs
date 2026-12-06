@@ -69,14 +69,23 @@ struct Args {
     heads_per_kv: u32,
 }
 
-pub(super) fn encode(
+pub(super) fn encode_singleton_policy(
     ctx: &MetalContext,
     enc: &KernelEncoder,
     workspace: &QwenSparseAttentionMetalWorkspace,
     scratch: &MetalTensor,
     ids: usize,
+    singleton: bool,
 ) -> Result<(), MetalError> {
-    encode_to(ctx, enc, workspace, scratch, &workspace.attention, ids)
+    encode_to_inner(
+        ctx,
+        enc,
+        workspace,
+        scratch,
+        &workspace.attention,
+        ids,
+        singleton,
+    )
 }
 
 pub(super) fn encode_to(
@@ -86,6 +95,18 @@ pub(super) fn encode_to(
     scratch: &MetalTensor,
     output: &MetalTensor,
     ids: usize,
+) -> Result<(), MetalError> {
+    encode_to_inner(ctx, enc, workspace, scratch, output, ids, false)
+}
+
+fn encode_to_inner(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    workspace: &QwenSparseAttentionMetalWorkspace,
+    scratch: &MetalTensor,
+    output: &MetalTensor,
+    ids: usize,
+    singleton: bool,
 ) -> Result<(), MetalError> {
     let splits = splits_for(ids);
     let args = Args {
@@ -97,7 +118,7 @@ pub(super) fn encode_to(
         heads_per_kv: (workspace.geometry.query_heads / workspace.geometry.kv_heads) as u32,
     };
     if ids > 0 {
-        encode_attention_logits(ctx, enc, workspace, ids)?;
+        encode_attention_logits_inner(ctx, enc, workspace, ids, singleton)?;
     }
     enc.set_pipeline(&ctx.pipeline("kernel_qwen4exp_qsa_split_softmax_f32")?);
     enc.set_bytes(0, &args);

@@ -310,7 +310,7 @@ fn encode_mat_vec_16bit_weight_f32_with(
 
 /// `QWEN_MAT_VEC_BF16_TG=0` restores the one-simdgroup-per-row BF16 GEMV
 /// (A/B control for the split-K kernel).
-fn bf16_split_k_enabled() -> bool {
+pub(crate) fn bf16_split_k_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("QWEN_MAT_VEC_BF16_TG").as_deref() != Ok("0"))
 }

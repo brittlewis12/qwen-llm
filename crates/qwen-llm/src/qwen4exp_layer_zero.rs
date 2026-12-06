@@ -752,16 +752,25 @@ fn encode_step(
         attention_read.mixed(),
         g.hidden_size,
     )?;
-    let gdn_read = encode_gated_delta_net(
+    if !crate::qwen4exp_gdn::encode_gated_delta_net_to(
         ctx,
         enc,
         attention_read.mixed(),
         weights.gdn,
         &mut workspace.gdn,
-    )?;
-    gdn_read
-        .output()
-        .encode_copy_to(ctx, enc, &workspace.mixer_output)?;
+        &workspace.mixer_output,
+    )? {
+        let gdn_read = encode_gated_delta_net(
+            ctx,
+            enc,
+            attention_read.mixed(),
+            weights.gdn,
+            &mut workspace.gdn,
+        )?;
+        gdn_read
+            .output()
+            .encode_copy_to(ctx, enc, &workspace.mixer_output)?;
+    }
     #[cfg(test)]
     capture_composition_stage(
         ctx,
@@ -770,7 +779,6 @@ fn encode_step(
         &workspace.mixer_output,
         g.hidden_size,
     )?;
-    drop(gdn_read);
     attention_read.encode_combine()?;
     #[cfg(test)]
     capture_composition_stage(

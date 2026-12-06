@@ -51,6 +51,7 @@ const SELECTED_AUDIT_ORDER_MISMATCH_STATUS: i32 = 5;
 const SELECTOR_SCRATCH_BYTES: usize = 2 * ATTENTION_THREADS * size_of::<u32>();
 const DENSE_PACKED_QUERY_TILE: usize = 32;
 
+mod decode_prepare;
 mod decode_reuse;
 mod index_reuse;
 mod prefill_reuse;
@@ -4454,7 +4455,17 @@ fn encode_step_parts(
     let g = workspace.geometry;
     #[cfg(test)]
     let child_index = crate::qwen4exp_child_profile::span(enc, "index_projection_norm_pending");
-    if !projected {
+    if !projected
+        && !(g.hidden_size == 2048
+            && g.query_heads == 16
+            && crate::qwen4exp_metal::decode_structure::packets::bf16(
+                ctx,
+                enc,
+                [weights.index_query, weights.index_key],
+                input,
+                [&workspace.index_query_raw, &workspace.index_key_raw],
+            )?)
+    {
         encode_mat_vec_dispatch(
             ctx,
             enc,
@@ -4474,26 +4485,41 @@ fn encode_step_parts(
             g.index_head_dim,
         )?;
     }
-    if !normalized {
-        encode_norm_rope(
+    let index_prepared = if !projected && !normalized {
+        decode_prepare::index(
             ctx,
             enc,
-            &workspace.index_query_raw,
+            workspace,
             weights.index_query_norm,
-            &workspace.index_query,
-            g.index_query_heads,
-            g.index_head_dim,
-            g.rotary_dim,
+            weights.index_key_norm,
             position,
-            g.theta,
-            g.eps,
-        )?;
-    }
+            sequence_length,
+        )?
+    } else {
+        None
+    };
+    if index_prepared.is_none() {
+        if !normalized {
+            encode_norm_rope(
+                ctx,
+                enc,
+                &workspace.index_query_raw,
+                weights.index_query_norm,
+                &workspace.index_query,
+                g.index_query_heads,
+                g.index_head_dim,
+                g.rotary_dim,
+                position,
+                g.theta,
+                g.eps,
+            )?;
+        }
 
-    encode_write_pending(ctx, enc, workspace, position % g.ratio)?;
+        encode_write_pending(ctx, enc, workspace, position % g.ratio)?;
+    }
     #[cfg(test)]
     drop(child_index);
-    if sequence_length.is_multiple_of(g.ratio) {
+    if sequence_length.is_multiple_of(g.ratio) && index_prepared != Some(true) {
         #[cfg(test)]
         let _child_pool = crate::qwen4exp_child_profile::span(enc, "pool_publish");
         encode_pool_publish(
@@ -4502,6 +4528,7 @@ fn encode_step_parts(
             workspace,
             weights.index_key_norm,
             sequence_length / g.ratio - 1,
+            !projected,
         )?;
     }
 
@@ -4541,7 +4568,21 @@ fn encode_step_parts(
 
     #[cfg(test)]
     let child_qkv = crate::qwen4exp_child_profile::span(enc, "qkv_norm_publish");
-    if !projected {
+    if !projected
+        && !(g.hidden_size == 2048
+            && g.query_heads == 16
+            && crate::qwen4exp_metal::decode_structure::packets::q8(
+                ctx,
+                enc,
+                &[weights.query, weights.key, weights.value],
+                input,
+                &[
+                    &workspace.query_gate_projection,
+                    &workspace.key_raw,
+                    &workspace.value,
+                ],
+            )?)
+    {
         crate::qwen4exp_metal::q8_decode::project(
             ctx,
             enc,
@@ -4571,28 +4612,40 @@ fn encode_step_parts(
             g.kv_width(),
         )?;
     }
-    if !normalized {
-        encode_qgate_norm_rope(ctx, enc, workspace, weights.query_norm, position)?;
-        encode_norm_rope(
+    let main_prepared = !projected
+        && !normalized
+        && decode_prepare::main(
             ctx,
             enc,
-            &workspace.key_raw,
+            workspace,
+            weights.query_norm,
             weights.key_norm,
-            &workspace.key,
-            g.kv_heads,
-            g.head_dim,
-            g.rotary_dim,
             position,
-            g.theta,
-            g.eps,
         )?;
-    }
+    if !main_prepared {
+        if !normalized {
+            encode_qgate_norm_rope(ctx, enc, workspace, weights.query_norm, position)?;
+            encode_norm_rope(
+                ctx,
+                enc,
+                &workspace.key_raw,
+                weights.key_norm,
+                &workspace.key,
+                g.kv_heads,
+                g.head_dim,
+                g.rotary_dim,
+                position,
+                g.theta,
+                g.eps,
+            )?;
+        }
 
-    encode_publish_kv(ctx, enc, workspace, position)?;
+        encode_publish_kv(ctx, enc, workspace, position)?;
+    }
     #[cfg(test)]
     drop(child_qkv);
     if with_attention {
-        encode_attention_step(ctx, enc, workspace, position, sequence_length)?;
+        encode_attention_step_inner(ctx, enc, workspace, position, sequence_length, !projected)?;
     }
     #[cfg(test)]
     let _child_output = crate::qwen4exp_child_profile::span(enc, "qsa_output_projection");
@@ -4617,6 +4670,17 @@ fn encode_attention_step(
     position: usize,
     sequence_length: usize,
 ) -> Result<(), Qwen4ExpQsaError> {
+    encode_attention_step_inner(ctx, enc, workspace, position, sequence_length, false)
+}
+
+fn encode_attention_step_inner(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    workspace: &QwenSparseAttentionMetalWorkspace,
+    position: usize,
+    sequence_length: usize,
+    singleton: bool,
+) -> Result<(), Qwen4ExpQsaError> {
     if decode_price_mode() == 3 {
         return Ok(());
     }
@@ -4633,14 +4697,21 @@ fn encode_attention_step(
             #[cfg(not(test))]
             let split = true;
             if split {
-                split_decode::encode(ctx, enc, workspace, scratch, active_id_count)?;
+                split_decode::encode_singleton_policy(
+                    ctx,
+                    enc,
+                    workspace,
+                    scratch,
+                    active_id_count,
+                    singleton,
+                )?;
             }
             split
         }
         _ => false,
     };
     if !split {
-        encode_attention_logits(ctx, enc, workspace, active_id_count)?;
+        encode_attention_logits_inner(ctx, enc, workspace, active_id_count, singleton)?;
         encode_attention_softmax_value(ctx, enc, workspace, active_id_count)?;
     }
     #[cfg(test)]
@@ -5173,12 +5244,17 @@ fn encode_write_pending(
     Ok(())
 }
 
+/// Default-on M5 singleton pool publication across 128 output lanes, with
+/// the incumbent serial norm and half rounding. 0 restores one-thread publication.
+const PARALLEL_POOL: &str = "QWEN_FN_QSA_POOL_PAR";
+
 fn encode_pool_publish(
     ctx: &MetalContext,
     enc: &KernelEncoder,
     workspace: &QwenSparseAttentionMetalWorkspace,
     weight: &MetalTensor,
     block: usize,
+    singleton: bool,
 ) -> Result<(), MetalError> {
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -5191,10 +5267,14 @@ fn encode_pool_publish(
         eps: f32,
     }
     let g = workspace.geometry;
-    /// Default-on M5 singleton pool publication across 128 output lanes, with
-    /// the incumbent serial norm and half rounding. 0 restores one-thread publication.
-    const PARALLEL_POOL: &str = "QWEN_FN_QSA_POOL_PAR";
-    let parallel = ctx.tensor_ops_status().is_available()
+    let qwen4_m4 = singleton
+        && g.hidden_size == 2048
+        && g.query_heads == 16
+        && crate::qwen4exp_metal::decode_structure::selected(
+            crate::qwen4exp_metal::decode_structure::Lever::Pool,
+            ctx,
+        );
+    let parallel = (ctx.tensor_ops_status().is_available() || qwen4_m4)
         && parallel_pool_shape(g.ratio, g.index_head_dim)
         && crate::env_flag::read_default_on(PARALLEL_POOL);
     let parallel_pso = parallel
@@ -5783,8 +5863,18 @@ fn encode_attention_logits(
     workspace: &QwenSparseAttentionMetalWorkspace,
     id_count: usize,
 ) -> Result<(), MetalError> {
+    encode_attention_logits_inner(ctx, enc, workspace, id_count, false)
+}
+
+fn encode_attention_logits_inner(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    workspace: &QwenSparseAttentionMetalWorkspace,
+    id_count: usize,
+    singleton: bool,
+) -> Result<(), MetalError> {
     let g = workspace.geometry;
-    if decode_reuse::try_encode(ctx, enc, workspace, id_count)? {
+    if decode_reuse::try_encode(ctx, enc, workspace, id_count, singleton)? {
         return Ok(());
     }
     encode_attention_logits_tensors(

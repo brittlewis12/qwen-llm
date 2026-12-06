@@ -12,9 +12,23 @@ pub(super) fn try_encode(
     enc: &KernelEncoder,
     w: &QwenSparseAttentionMetalWorkspace,
     ids: usize,
+    singleton: bool,
 ) -> Result<bool, MetalError> {
     let g = w.geometry;
-    if !enabled() || !selected_value::geometry_qualified(g) || ids < 256 || ids > g.output_width() {
+    let qwen4_m4 = singleton
+        && g.hidden_size == 2048
+        && g.query_heads == 16
+        && g.kv_heads == 2
+        && g.head_dim == 256
+        && crate::qwen4exp_metal::decode_structure::selected(
+            crate::qwen4exp_metal::decode_structure::Lever::Reuse,
+            ctx,
+        );
+    if !enabled()
+        || !(selected_value::geometry_qualified(g) || qwen4_m4)
+        || ids < 256
+        || ids > g.output_width()
+    {
         return Ok(false);
     }
     let p = match ctx.pipeline("kernel_qwen4exp_qsa_decode_logits_reuse_f32") {
@@ -36,7 +50,7 @@ pub(super) fn try_encode(
     enc.set_tensor(4, &w.attention_logits);
     enc.dispatch(
         MTLSize {
-            width: 3 * ids.div_ceil(32),
+            width: (g.query_heads / g.kv_heads / 4) * ids.div_ceil(32),
             height: 2,
             depth: 1,
         },

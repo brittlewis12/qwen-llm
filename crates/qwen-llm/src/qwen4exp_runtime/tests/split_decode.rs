@@ -515,15 +515,16 @@ fn qwen4_decode_gate_corpus(lever: &str) {
             .0
     };
     let q8 = lever == "q8_tiles";
+    let structure = lever == "structure";
     for candidate in [false, true] {
         runner.reset().unwrap();
         runner.workspace.restore_checkpoint_for_tests(&empty);
         runner
             .workspace
-            .configure_guarded_topk(&ctx, q8 || lever == "split" || candidate)
+            .configure_guarded_topk(&ctx, q8 || structure || lever == "split" || candidate)
             .unwrap();
         runner.workspace.configure_hc_up_mix(&ctx, false).unwrap();
-        let split = q8 || (lever != "topk" && candidate);
+        let split = q8 || structure || (lever != "topk" && candidate);
         let mut replay = || {
             for (p, &token) in ids[..ids.len() - 1].iter().enumerate() {
                 let logits = runner.forward_token(token).unwrap();
@@ -561,6 +562,8 @@ fn qwen4_decode_gate_corpus(lever: &str) {
                     crate::qwen4exp_metal::q8_decode::with_enabled_override(candidate, &mut replay);
                 eprintln!("q8_tiles candidate={candidate} projections={count}");
                 assert_eq!(count > 0, candidate);
+            } else if structure {
+                crate::qwen4exp_metal::decode_structure::with_override([candidate; 6], &mut replay);
             } else {
                 replay();
             }
@@ -580,7 +583,7 @@ fn qwen4_decode_gate_corpus(lever: &str) {
         delta / targets as f64,
         kl / targets as f64
     );
-    if lever == "topk" || q8 {
+    if lever == "topk" || q8 || structure {
         assert_eq!(exact, targets);
     } else {
         assert!((delta / targets as f64).abs() <= 0.005 && kl / targets as f64 <= 0.01);
@@ -609,4 +612,10 @@ fn qwen4_decode_gate_combined_corpus() {
 #[ignore = "real Qwen4 teacher-forced singleton Q8 projection witness"]
 fn qwen4_decode_gate_q8_tiles_corpus() {
     qwen4_decode_gate_corpus("q8_tiles");
+}
+
+#[test]
+#[ignore = "real Qwen4 teacher-forced singleton decode structure witness"]
+fn qwen4_decode_structure_corpus() {
+    qwen4_decode_gate_corpus("structure");
 }

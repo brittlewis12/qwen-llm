@@ -1627,10 +1627,18 @@ fn encode_step(
             Qwen4ExpPostPleMixerMetalWeights::GatedDeltaNet(weights),
             Qwen4ExpPostPleMixerMetalWorkspace::GatedDeltaNet(mixer),
         ) => {
-            let read = encode_gated_delta_net(ctx, enc, attention.mixed(), weights, mixer)?;
-            read.output()
-                .encode_copy_to(ctx, enc, &workspace.mixer_output)?;
-            drop(read);
+            if !crate::qwen4exp_gdn::encode_gated_delta_net_to(
+                ctx,
+                enc,
+                attention.mixed(),
+                weights,
+                mixer,
+                &workspace.mixer_output,
+            )? {
+                let read = encode_gated_delta_net(ctx, enc, attention.mixed(), weights, mixer)?;
+                read.output()
+                    .encode_copy_to(ctx, enc, &workspace.mixer_output)?;
+            }
         }
         (
             Qwen4ExpPostPleMixerMetalWeights::QwenSparseAttention(weights),

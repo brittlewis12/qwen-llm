@@ -48,103 +48,110 @@ fn scalar_query_reuse_preserves_bits_invalid_ids_and_padding() {
     const CAP: usize = 4099;
     const STRIDE: usize = 2051;
     let mut seed = 0xabc123456789u64;
-    let q: Vec<f32> = (0..24 * 256).map(|_| next(&mut seed)).collect();
-    let k: Vec<half::f16> = (0..CAP * 2 * 256)
-        .map(|_| half::f16::from_f32(next(&mut seed)))
-        .collect();
-    let mut ids: Vec<i32> = (0..STRIDE)
-        .map(|i| ((i * 29 + 1701) % CAP) as i32)
-        .collect();
-    ids[17] = -1;
-    ids[19] = CAP as i32;
-    ids[31] = i32::MAX;
-    ids[255] = (CAP - 1) as i32;
-    let qt = guarded(&ctx, bytemuck::cast_slice(&q), GgmlType::F32, vec![256, 24]);
-    let kt = guarded(
-        &ctx,
-        bytemuck::cast_slice(&k),
-        GgmlType::F16,
-        vec![256, 2, CAP as u64],
-    );
-    let it = guarded(
-        &ctx,
-        bytemuck::cast_slice(&ids),
-        GgmlType::I32,
-        vec![STRIDE as u64],
-    );
-    for count in [256usize, 257, 2048, 2051] {
-        let outputs: Vec<_> = (0..2)
-            .map(|_| {
-                guarded(
-                    &ctx,
-                    bytemuck::cast_slice(&vec![0x7fc00001u32; 24 * STRIDE]),
-                    GgmlType::F32,
-                    vec![STRIDE as u64, 24],
-                )
-            })
+    for heads in [24usize, 16] {
+        let q: Vec<f32> = (0..heads * 256).map(|_| next(&mut seed)).collect();
+        let k: Vec<half::f16> = (0..CAP * 2 * 256)
+            .map(|_| half::f16::from_f32(next(&mut seed)))
             .collect();
-        let cmd = ctx.queue.commandBuffer().unwrap();
-        let enc = KernelEncoder::begin(&cmd);
-        for (i, name) in [
-            "kernel_qwen4exp_qsa_attention_logits_f16",
-            "kernel_qwen4exp_qsa_decode_logits_reuse_f32",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            enc.set_pipeline(&ctx.pipeline(name).unwrap());
-            enc.set_bytes(
-                0,
-                &super::super::AttentionArgs {
-                    query_heads: 24,
-                    kv_heads: 2,
-                    head_dim: 256,
-                    id_count: count as u32,
-                    row_stride: STRIDE as u32,
-                    cache_capacity: CAP as u32,
-                    scale: 0.0625,
-                },
-            );
-            enc.set_tensor(1, &qt);
-            enc.set_tensor(2, &kt);
-            enc.set_tensor(3, &it);
-            enc.set_tensor(4, &outputs[i]);
-            enc.dispatch(
-                MTLSize {
-                    width: if i == 0 {
-                        (24 * count).div_ceil(8)
-                    } else {
-                        3 * count.div_ceil(32)
+        let mut ids: Vec<i32> = (0..STRIDE)
+            .map(|i| ((i * 29 + 1701) % CAP) as i32)
+            .collect();
+        ids[17] = -1;
+        ids[19] = CAP as i32;
+        ids[31] = i32::MAX;
+        ids[255] = (CAP - 1) as i32;
+        let qt = guarded(
+            &ctx,
+            bytemuck::cast_slice(&q),
+            GgmlType::F32,
+            vec![256, heads as u64],
+        );
+        let kt = guarded(
+            &ctx,
+            bytemuck::cast_slice(&k),
+            GgmlType::F16,
+            vec![256, 2, CAP as u64],
+        );
+        let it = guarded(
+            &ctx,
+            bytemuck::cast_slice(&ids),
+            GgmlType::I32,
+            vec![STRIDE as u64],
+        );
+        for count in [256usize, 257, 2048, 2051] {
+            let outputs: Vec<_> = (0..2)
+                .map(|_| {
+                    guarded(
+                        &ctx,
+                        bytemuck::cast_slice(&vec![0x7fc00001u32; heads * STRIDE]),
+                        GgmlType::F32,
+                        vec![STRIDE as u64, heads as u64],
+                    )
+                })
+                .collect();
+            let cmd = ctx.queue.commandBuffer().unwrap();
+            let enc = KernelEncoder::begin(&cmd);
+            for (i, name) in [
+                "kernel_qwen4exp_qsa_attention_logits_f16",
+                "kernel_qwen4exp_qsa_decode_logits_reuse_f32",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                enc.set_pipeline(&ctx.pipeline(name).unwrap());
+                enc.set_bytes(
+                    0,
+                    &super::super::AttentionArgs {
+                        query_heads: heads as u32,
+                        kv_heads: 2,
+                        head_dim: 256,
+                        id_count: count as u32,
+                        row_stride: STRIDE as u32,
+                        cache_capacity: CAP as u32,
+                        scale: 0.0625,
                     },
-                    height: if i == 0 { 1 } else { 2 },
-                    depth: 1,
-                },
-                MTLSize {
-                    width: if i == 0 { 256 } else { 128 },
-                    height: 1,
-                    depth: 1,
-                },
-            );
-        }
-        enc.end();
-        cmd.commit();
-        crate::metal::wait_completed(&cmd).unwrap();
-        assert_eq!(bits(&outputs[0]), bits(&outputs[1]), "id count {count}");
-        let b = bits(&outputs[1]);
-        for head in 0..24 {
-            for slot in count..STRIDE {
-                assert_eq!(b[head * STRIDE + slot], 0x7fc00001);
+                );
+                enc.set_tensor(1, &qt);
+                enc.set_tensor(2, &kt);
+                enc.set_tensor(3, &it);
+                enc.set_tensor(4, &outputs[i]);
+                enc.dispatch(
+                    MTLSize {
+                        width: if i == 0 {
+                            (heads * count).div_ceil(8)
+                        } else {
+                            (heads / 8) * count.div_ceil(32)
+                        },
+                        height: if i == 0 { 1 } else { 2 },
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: if i == 0 { 256 } else { 128 },
+                        height: 1,
+                        depth: 1,
+                    },
+                );
             }
-            for slot in [17, 19, 31] {
-                assert_eq!(b[head * STRIDE + slot], f32::NEG_INFINITY.to_bits());
+            enc.end();
+            cmd.commit();
+            crate::metal::wait_completed(&cmd).unwrap();
+            assert_eq!(bits(&outputs[0]), bits(&outputs[1]), "id count {count}");
+            let b = bits(&outputs[1]);
+            for head in 0..heads {
+                for slot in count..STRIDE {
+                    assert_eq!(b[head * STRIDE + slot], 0x7fc00001);
+                }
+                for slot in [17, 19, 31] {
+                    assert_eq!(b[head * STRIDE + slot], f32::NEG_INFINITY.to_bits());
+                }
+                assert!(f32::from_bits(b[head * STRIDE + 255]).is_finite());
             }
-            assert!(f32::from_bits(b[head * STRIDE + 255]).is_finite());
+            for t in &outputs {
+                guards(t);
+            }
         }
-        for t in &outputs {
+        for t in [&qt, &kt, &it] {
             guards(t);
         }
-    }
-    for t in [&qt, &kt, &it] {
-        guards(t);
     }
 }

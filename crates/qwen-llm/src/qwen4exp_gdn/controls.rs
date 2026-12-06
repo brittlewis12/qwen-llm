@@ -41,6 +41,7 @@ pub(super) enum Fusion {
 }
 
 const PREP: &str = "kernel_qwen4exp_gdn_controls_prep_f32";
+const PREP_QWEN4: &str = "kernel_qwen4exp_gdn_controls_prep_qwen4_f32";
 const KERNEL: &str = "kernel_qwen4exp_gdn_controls_f32";
 
 fn eligible(g: GatedDeltaNetMetalGeometry) -> bool {
@@ -54,7 +55,21 @@ fn pipeline(
     g: GatedDeltaNetMetalGeometry,
     prep: bool,
 ) -> Result<Option<crate::metal::Pipeline>, MetalError> {
-    if !eligible(g) || !ctx.tensor_ops_status().is_available() {
+    let old = eligible(g) && ctx.tensor_ops_status().is_available();
+    let qwen4 = enabled()
+        && crate::metal::mat_vec_f32_cooperative_enabled()
+        && (
+            g.hidden_size,
+            g.key_heads,
+            g.value_heads,
+            g.head_dim,
+            g.conv_kernel,
+        ) == (2048, 16, 32, 128, 4)
+        && crate::qwen4exp_metal::decode_structure::selected(
+            crate::qwen4exp_metal::decode_structure::Lever::Gdn,
+            ctx,
+        );
+    if !old && !qwen4 {
         return Ok(None);
     }
     if prep
@@ -62,7 +77,13 @@ fn pipeline(
     {
         return Ok(None);
     }
-    match ctx.pipeline(if prep { PREP } else { KERNEL }) {
+    match ctx.pipeline(if prep && qwen4 {
+        PREP_QWEN4
+    } else if prep {
+        PREP
+    } else {
+        KERNEL
+    }) {
         Ok(p)
             if p.threadExecutionWidth() == 32
                 && p.maxTotalThreadsPerThreadgroup() >= 128
@@ -94,6 +115,30 @@ pub(super) fn try_encode(
     weights: GatedDeltaNetMetalWeights<'_>,
     workspace: &GatedDeltaNetMetalWorkspace,
 ) -> Result<Fusion, MetalError> {
+    try_encode_inner(ctx, enc, input, weights, workspace, false)
+}
+
+pub(super) fn try_encode_singleton(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    input: &MetalTensor,
+    weights: GatedDeltaNetMetalWeights<'_>,
+    workspace: &GatedDeltaNetMetalWorkspace,
+) -> Result<Fusion, MetalError> {
+    try_encode_inner(ctx, enc, input, weights, workspace, true)
+}
+
+fn try_encode_inner(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    input: &MetalTensor,
+    weights: GatedDeltaNetMetalWeights<'_>,
+    workspace: &GatedDeltaNetMetalWorkspace,
+    allow_m4: bool,
+) -> Result<Fusion, MetalError> {
+    if !allow_m4 && !eligible(workspace.geometry) {
+        return Ok(Fusion::Incumbent);
+    }
     if [input, weights.alpha, weights.beta]
         .iter()
         .any(|t| !t.offset.is_multiple_of(16))
@@ -125,8 +170,8 @@ pub(super) fn try_encode(
         enc.set_bytes(
             0,
             &PrepArgs {
-                n_in: 2560,
-                heads: 48,
+                n_in: workspace.geometry.hidden_size as u32,
+                heads: workspace.geometry.value_heads as u32,
                 eps: workspace.geometry.eps,
             },
         );
@@ -134,8 +179,8 @@ pub(super) fn try_encode(
         enc.set_bytes(
             0,
             &Args {
-                n_in: 2560,
-                heads: 48,
+                n_in: workspace.geometry.hidden_size as u32,
+                heads: workspace.geometry.value_heads as u32,
             },
         );
     }
@@ -172,7 +217,13 @@ pub(super) fn try_encode(
     enc.set_threadgroup_memory(0, 256);
     enc.dispatch(
         MTLSize {
-            width: if prepared { 56 } else { 36 },
+            width: workspace.geometry.value_heads / 2
+                + workspace.geometry.value_heads / 4
+                + if prepared {
+                    (2 * workspace.geometry.key_heads + workspace.geometry.value_heads) / 4
+                } else {
+                    0
+                },
             height: 1,
             depth: 1,
         },

@@ -50,18 +50,9 @@ pub(crate) fn project(
     n: usize,
     qwen4_geometry: bool,
 ) -> Result<(), MfError> {
-    let active = enabled();
-    #[cfg(test)]
-    let active = OVERRIDE.with(|s| s.get().unwrap_or(active));
-    if active
-        && qwen4_geometry
+    if qwen4_geometry
         && weight.dtype == GgmlType::Q8_0
-        && crate::metal::mat_vec_q8_0_lcpp_enabled()
-        && ctx.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
-        && !ctx
-            .device
-            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
-        && !ctx.tensor_ops_status().is_available()
+        && selected(ctx)
         && row_tile_qualified(k, n)
         && crate::metal::try_encode_mat_vec_q8_0_exact_tile(ctx, enc, weight, input, output, k, n)?
     {
@@ -70,4 +61,17 @@ pub(crate) fn project(
         return Ok(());
     }
     encode_mat_vec_dispatch(ctx, enc, weight, input, output, k, n)
+}
+
+pub(crate) fn selected(ctx: &MetalContext) -> bool {
+    let active = enabled();
+    #[cfg(test)]
+    let active = OVERRIDE.with(|s| s.get().unwrap_or(active));
+    active
+        && crate::metal::mat_vec_q8_0_lcpp_enabled()
+        && ctx.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
+        && !ctx
+            .device
+            .supportsFamily(objc2_metal::MTLGPUFamily::Apple10)
+        && !ctx.tensor_ops_status().is_available()
 }

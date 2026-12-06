@@ -14,6 +14,7 @@ use objc2_metal::{
 
 pub(crate) mod decode_batch;
 pub(crate) mod decode_projection;
+pub(crate) mod decode_structure;
 mod hc_device;
 #[path = "qwen4exp_hc_read.rs"]
 mod hc_read;

@@ -825,6 +825,119 @@ kernel void kernel_qwen4exp_qsa_pool_publish_parallel_f16(
     compressed[(ulong)args.block * args.head_dim + lane] = half(rotated * norm);
 }
 
+// Q16 singleton index preparation. Independent Q-head groups use the
+// incumbent serial norm once per head. The final group writes pending and,
+// if requested, publishes after its own device-memory barrier.
+struct fn_qsa_index_prepare_args { uint position; uint rotary_dim; float theta; float eps; uint publish; };
+kernel void kernel_qwen4exp_qsa_index_prepare_qwen4(
+    constant fn_qsa_index_prepare_args & args [[buffer(0)]],
+    device const float * raw_query [[buffer(1)]],
+    device const float * query_weight [[buffer(2)]],
+    device float * query [[buffer(3)]],
+    device const float * raw_key [[buffer(4)]],
+    device float * pending [[buffer(5)]],
+    device const float * pool_weight [[buffer(6)]],
+    device half * compressed [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float shared_norm;
+    if (group < 4u) {
+        device const float *row = raw_query + ulong(group)*128u;
+        if (lane == 0u) {
+            float sum_square = 0.0f;
+            for (uint inner=0u; inner<128u; ++inner) {
+                const float v=row[inner]; sum_square += v*v;
+            }
+            shared_norm = rsqrt(sum_square / 128.0f + args.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        query[ulong(group)*128u+lane] = qwen4exp_qsa_rope_value(row,query_weight,lane,args.rotary_dim,args.position,args.theta)*shared_norm;
+        return;
+    }
+    pending[ulong(args.position%4u)*128u+lane] = raw_key[lane];
+    if (args.publish == 0u) return;
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lane == 0u) {
+        float sum_square = 0.0f;
+        for (uint inner = 0u; inner < 128u; ++inner) {
+            float sum = 0.0f;
+            for (uint slot = 0u; slot < 4u; ++slot) {
+                sum += pending[(ulong)slot * 128u + inner];
+            }
+            const float rounded = float(half(sum / float(4u)));
+            sum_square += rounded * rounded;
+        }
+        shared_norm = rsqrt(sum_square / float(128u) + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 128u) return;
+    const float norm = shared_norm;
+    const uint position = (args.position/4u) * 4u;
+    float sum = 0.0f;
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        sum += pending[(ulong)slot * 128u + lane];
+    }
+    const float rounded = float(half(sum / float(4u)));
+    float rotated = rounded * pool_weight[lane];
+    if (lane < args.rotary_dim) {
+        const uint half_dim = args.rotary_dim / 2u;
+        const uint pair = lane % half_dim;
+        float paired_sum = 0.0f;
+        for (uint slot = 0u; slot < 4u; ++slot) {
+            paired_sum += pending[(ulong)slot * 128u
+                + pair + (lane < half_dim ? half_dim : 0u)];
+        }
+        const float paired = float(half(paired_sum / float(4u)));
+        const float frequency = pow(args.theta,
+            -2.0f * float(pair) / float(args.rotary_dim));
+        const float angle = float(position) * frequency;
+        rotated = lane < half_dim
+            ? rounded * pool_weight[lane] * cos(angle)
+                - paired * pool_weight[pair + half_dim] * sin(angle)
+            : rounded * pool_weight[lane] * cos(angle)
+                + paired * pool_weight[pair] * sin(angle);
+    }
+    compressed[(ulong)(args.position/4u) * 128u + lane] = half(rotated * norm);
+}
+
+// Main QSA preparation: one group per Q or KV head, serial-order norm
+// broadcast, then exact F32 query/gate/key and F16 cache writes.
+struct fn_qsa_main_prepare_args { uint position; uint rotary_dim; float theta; float eps; };
+kernel void kernel_qwen4exp_qsa_main_prepare_qwen4(
+    constant fn_qsa_main_prepare_args & args [[buffer(0)]],
+    device const float * projected [[buffer(1)]],
+    device const float * query_weight [[buffer(2)]],
+    device float * query [[buffer(3)]],
+    device float * gate [[buffer(4)]],
+    device const float * raw_key [[buffer(5)]],
+    device const float * key_weight [[buffer(6)]],
+    device float * key [[buffer(7)]],
+    device const float * value [[buffer(8)]],
+    device half * key_cache [[buffer(9)]],
+    device half * value_cache [[buffer(10)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float shared_norm;
+    const bool is_query = group < 16u;
+    const uint head = is_query ? group : group-16u;
+    device const float * row = is_query ? projected+ulong(head)*512u : raw_key+ulong(head)*256u;
+    device const float * weight = is_query ? query_weight : key_weight;
+    if (lane == 0u) {
+        float sum_square = 0.0f;
+        for(uint inner=0u;inner<256u;++inner) {const float v=row[inner]; sum_square+=v*v;}
+        shared_norm=rsqrt(sum_square/256.0f+args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint index=head*256u+lane;
+    const float v=qwen4exp_qsa_rope_value(row,weight,lane,args.rotary_dim,args.position,args.theta)*shared_norm;
+    if (is_query) {query[index]=v; gate[index]=row[256u+lane];}
+    else {
+        key[index]=v;
+        const ulong dest=ulong(args.position)*512u+index;
+        key_cache[dest]=half(v); value_cache[dest]=half(value[index]);
+    }
+}
+
 // Publish from the pre-chunk pending slots before the following dispatch
 // advances those slots to their final per-residue values.
 kernel void kernel_qwen4exp_qsa_pool_publish_packed_f16(

@@ -245,6 +245,25 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   `comparison_tripwire` 10/10, `docs/ENV.md` 872 knobs (no conflicts).
   [All 28 samples, load logs, cold-cache screen, 8K censuses, and rejected Q8_0 detail](bench/2026-12-06-qwen4-m5-decode-round2.md).
 
+## 2026-12-06 - qwen-bench Measures qwen4exp Decode On The Production GPU Token Loop: Qwen4 92.2 / 81.9 / 77.4 tok/s At d0 / 8K / 32K
+
+- `qwen-bench suite --tg` for the `qwen4exp` family (Qwen4, Flash-Next) now runs the production GPU
+  token loop by default (`--decode-mode gpu-loop`, `generate_gpu_tokens`, greedy, no stop tokens) and
+  keeps the synchronous `forward_token+logits_copy` as `--decode-mode sync`; `qwen-bench tg` and
+  `family.py --qwen4exp-decode-mode` pass it; `decode_mode` on every row is
+  `gpu_token_loop+gpu_sampling` or `forward_token+logits_copy`. `n` steps are `n` forwarded tokens in
+  both modes; depth-0 GPU rows start from one untimed token. Docs: `docs/BENCH.md`, `docs/PERF-TOOLS.md`.
+- **Bridge (one binary, both modes, every sample, M4 Max, ABBA, 5 runs per arm; Qwen4 UD-Q4_K_XL and
+  the registered Flash-Next UD-Q3_K_XL, both local):** Qwen4 tg128 **d0 77.51 sync -> 92.21 loop
+  (x1.190)**, **d8192 72.55 -> 81.88 (x1.129)**, **d32768 70.61 -> 77.39 (x1.096, 3 runs)**; Flash-Next
+  **d0 43.70 -> 50.71 (x1.160)**, d8192 42.07 -> 42.01 median (x1.005) but mean 38.09: 5 of 20 loop
+  samples dip to 25-38 tok/s (none in the sync arm; unexplained, rerun on a quiet host).
+- **The causal executor flips sign (Qwen4 8K, 2x2):** sync 76.53 off -> 72.55 on (x0.948), loop 75.68 off
+  -> 79.85 on (x1.055): decode levers that change dispatch scheduling must be judged on the loop. Older
+  `qwen-bench` decode numbers (76.8 tok/s at 8K, Round-2 entries) are the `sync` series; compare them with
+  the `sync` rows here (Qwen4 8K sync 72.6 on today's load), not with loop rows.
+  [All samples, window log and method](bench/2026-12-06-qwen4exp-gpu-loop-decode.md).
+
 ## 2026-12-06 - Qwen4 Long Context: 64K And 128K Qualified (Needles 20/20, Prefill 1,096 / 1,034 tok/s), 256K And 512K Measured
 
 - Qwen4-35B-A3B UD-Q4_K_XL, M4 Max 128 GB, main `116892cef`, release `qwen`, shared host (load 1.0

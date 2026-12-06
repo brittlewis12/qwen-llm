@@ -7,7 +7,7 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Qwen4 singleton Q16/KV2/D256 QSA decode logits reuse on the M5 tensor-capable tier; same F32 query/F16 key dot and SIMD reduction. Set 0 for incumbent; QWEN_FN_DECODE_QSA_REUSE=0 retains priority.
-    default_off m5_q16_flag,
+    default_on m5_q16_flag,
     "QWEN_FN_QSA_LOGITS_REUSE_Q16_M5"
 );
 

@@ -15,7 +15,7 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Generalize M5 singleton GDN controls and prep fusion beyond Flash-Next (2560/48/128) to aligned HD128/K4 geometries such as Qwen4 (2048/16/32/128). Exact incumbent F32 control reductions and causal conv/L2 order; no new buffers. Set 0 to retain separate dispatches for non-Flash-Next geometries; QWEN_FN_GDN_CONTROLS_FUSED=0, QWEN_FN_GDN_PREP_FUSED=0, QWEN_MATVEC_F32_LCPP_R2=0 and QWEN_L2_PAIR_HD128_R4=0 retain priority.
-    default_off qwen4_m5_flag,
+    default_on qwen4_m5_flag,
     "QWEN_FN_GDN_QWEN4_M5"
 );
 

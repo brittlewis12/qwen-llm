@@ -3,7 +3,7 @@ use crate::qwen4exp_metal::decode_structure::{Lever, selected};
 
 crate::env_flag!(
     /// Qwen4 M5 (tensor-capable tier) singleton QSA preparation packets: serial-order norm shared per head, pending index write and optional parallel pool publication, main Q/K normalization and F16 KV publication. Exact bitwise outputs; no new buffers. Set 0 for separate dispatches; QWEN_FN_QSA_POOL_PAR=0 retains priority for pool publication.
-    default_off m5_qsa_prep_flag,
+    default_on m5_qsa_prep_flag,
     "QWEN_FN_QWEN4_QSA_PREP_M5"
 );
 

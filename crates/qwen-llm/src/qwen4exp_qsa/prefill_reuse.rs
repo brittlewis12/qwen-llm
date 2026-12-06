@@ -78,17 +78,18 @@ fn wide_decode_selector_active(visible: usize) -> bool {
 /// Keys per thread compiled for the wide selector, smallest first. Larger
 /// register chunks measured slower on M5 at every row length they cover.
 pub(super) const WIDE_SELECTOR_KEYS: [usize; 2] = [16, 32];
+/// Keys per thread compiled for the M5 shallow selector (`512 <= visible < 4096`),
+/// capped at 512 threads so `decode4` covers `512..=2048` and `decode8` covers
+/// `2049..4096` without paying 1024-thread barrier overhead.
+pub(super) const SHALLOW_SELECTOR_KEYS: [usize; 2] = [4, 8];
 const WIDE_SELECTOR_MAX_THREADS: usize = 1024;
+const SHALLOW_SELECTOR_MAX_THREADS: usize = 512;
 
-/// M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector KPT mode for visible >= 512 blocks (default 0 = incumbent >= 4096 with KPT [16, 32]; 1 = KPT [8, 16, 32]; 2 = KPT [4, 8, 16, 32]). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched.
-const QSA_SELECT_K8_M5_MODE_ENV: &str = "QWEN_FN_QSA_SELECT_K8_M5";
-
-fn qsa_select_k8_m5_mode() -> u8 {
-    std::env::var(QSA_SELECT_K8_M5_MODE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u8>().ok())
-        .unwrap_or(0)
-}
+crate::env_flag!(
+    /// M5 (Apple10 / tensor tier) Qwen4 singleton QSA decode selector for shallow rows (512 <= visible < 4096 blocks, 2K-16K context): uses register-resident `decode4` (<=2048 blocks) or `decode8` (2049..4095 blocks) capped at 512 threads (<=16 simdgroups), leaving >=4096 blocks on the incumbent wide selector (`decode16`/`decode32`). Preserves exact radix-4 threshold, index-order compaction, ties, counts and statuses (bitwise equal) with no new buffers; M4 and Flash-Next untouched. Default off; set 1 to enable.
+    default_off shallow_decode_selector_m5_enabled,
+    "QWEN_FN_QSA_SELECT_SHALLOW_M5"
+);
 
 /// Fewest whole SIMD groups whose `keys`-key chunks cover `visible` blocks.
 pub(super) fn wide_selector_threads(keys: usize, visible: usize) -> usize {
@@ -100,17 +101,18 @@ pub(super) fn wide_selector_for(
     ctx: &MetalContext,
     visible: usize,
 ) -> Result<Option<(Pipeline, usize)>, MetalError> {
-    wide_selector_for_keys(ctx, visible, &WIDE_SELECTOR_KEYS)
+    wide_selector_for_keys(ctx, visible, &WIDE_SELECTOR_KEYS, WIDE_SELECTOR_MAX_THREADS)
 }
 
 fn wide_selector_for_keys(
     ctx: &MetalContext,
     visible: usize,
     key_choices: &[usize],
+    max_threads: usize,
 ) -> Result<Option<(Pipeline, usize)>, MetalError> {
     for &keys in key_choices {
         let threads = wide_selector_threads(keys, visible);
-        if threads > WIDE_SELECTOR_MAX_THREADS {
+        if threads > max_threads {
             continue;
         }
         let name = format!("kernel_qwen4exp_qsa_select_decode{keys}_f32");
@@ -142,13 +144,16 @@ pub(super) fn wide_decode_selector(
     {
         return Ok(None);
     }
-    if qwen4_geometry && visible >= 512 {
-        let mode = qsa_select_k8_m5_mode();
-        if mode == 1 {
-            return wide_selector_for_keys(ctx, visible, &[8, 16, 32]);
-        } else if mode == 2 {
-            return wide_selector_for_keys(ctx, visible, &[4, 8, 16, 32]);
-        }
+    if qwen4_geometry
+        && (512..WIDE_SELECTOR_MIN_VISIBLE).contains(&visible)
+        && shallow_decode_selector_m5_enabled()
+    {
+        return wide_selector_for_keys(
+            ctx,
+            visible,
+            &SHALLOW_SELECTOR_KEYS,
+            SHALLOW_SELECTOR_MAX_THREADS,
+        );
     }
     if !wide_decode_selector_active(visible) {
         return Ok(None);

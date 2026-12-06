@@ -75,10 +75,11 @@ fn singleton_compact_selector_preserves_ids_status_and_guards() {
                 write_i32_tensor(&vis_store, &[-777; 9]);
                 write_i32_tensor(&vis, &[visible]);
                 let frozen = read_tensor_bytes(&scores_store);
-                // Every wide variant whose bound covers the row, at the exact
-                // production width and at the widest PSO width.
-                let wide: Vec<_> = prefill_reuse::WIDE_SELECTOR_KEYS
+                // Every wide and shallow variant whose bound covers the row, at
+                // the exact production width and at the widest PSO width.
+                let wide: Vec<_> = prefill_reuse::SHALLOW_SELECTOR_KEYS
                     .into_iter()
+                    .chain(prefill_reuse::WIDE_SELECTOR_KEYS)
                     .flat_map(|keys| {
                         let name = format!("kernel_qwen4exp_qsa_select_decode{keys}_f32");
                         let pso = ctx.pipeline(&name).unwrap();

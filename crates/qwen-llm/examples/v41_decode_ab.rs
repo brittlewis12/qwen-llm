@@ -221,9 +221,10 @@ fn measure_depth(
         "thermal": screen_thermal()?, "load_1m": load_avg_1m(),
     }));
 
+    settle_thermal(cli.settle_s, 180)?;
     // Compile and exercise both routes, and warm the same continuation's Engram
-    // rows before timing. Record the active kernels on the synchronous encoder
-    // thread so an override that never reaches dispatch is visible in the log.
+    // rows after the thermal idle period. Record the active kernels on the
+    // synchronous encoder thread so override engagement is visible in the log.
     let mut reference: Option<Witness> = None;
     for candidate in [false, true] {
         let arm = arm_name(candidate);
@@ -253,7 +254,6 @@ fn measure_depth(
         reference.get_or_insert(witness);
     }
     let reference = reference.context("missing warmup witness")?;
-    settle_thermal(cli.settle_s, 180)?;
 
     let mut samples = Vec::with_capacity(cli.rounds);
     for (round, (block, position, candidate)) in abba_schedule(cli.rounds).into_iter().enumerate() {

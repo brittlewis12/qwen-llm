@@ -22,7 +22,7 @@ pub(crate) fn sorted_iq_supported(dtype: GgmlType) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SortedExpertGeometry {
+pub struct SortedExpertGeometry {
     pub hidden: usize,
     pub inner: usize,
     pub experts: usize,
@@ -45,7 +45,7 @@ fn extent(dims: &[usize]) -> Result<usize, MetalError> {
 /// cells; plan occupies a disjoint 2(E+1)-cell tail in that same allocation.
 /// `packed` may alias `output`: only GU reads packed, and down starts afterward.
 /// Every other output/scratch binding must be disjoint from live inputs.
-pub(crate) struct SortedExperts<'a> {
+pub struct SortedExperts<'a> {
     pipelines: [Pipeline; 4],
     banks: [&'a MetalTensor; 3],
     x: &'a MetalTensor,
@@ -62,7 +62,7 @@ pub(crate) struct SortedExperts<'a> {
 
 impl<'a> SortedExperts<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare(
+    pub fn prepare(
         ctx: &MetalContext,
         enc: &KernelEncoder,
         banks: [&'a MetalTensor; 3],
@@ -219,7 +219,7 @@ impl<'a> SortedExperts<'a> {
     }
 
     /// Plan, pack, then fused clipped SwiGLU/weight/half store. No host readback.
-    pub(crate) fn encode_gate_up(&self, enc: &KernelEncoder) {
+    pub fn encode_gate_up(&self, enc: &KernelEncoder) {
         let g = self.g;
         enc.set_pipeline(&self.pipelines[0]);
         enc.set_tensor(0, self.counts);
@@ -287,7 +287,7 @@ impl<'a> SortedExperts<'a> {
         self.dispatch(enc, g.inner / 64);
     }
 
-    pub(crate) fn encode_down(&self, enc: &KernelEncoder) {
+    pub fn encode_down(&self, enc: &KernelEncoder) {
         let g = self.g;
         enc.set_pipeline(&self.pipelines[3]);
         enc.set_bytes(

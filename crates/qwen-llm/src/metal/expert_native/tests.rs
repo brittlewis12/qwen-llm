@@ -14,6 +14,7 @@ mod dense_skinny;
 mod half_rows;
 mod iq1;
 mod iq2_spec;
+mod mixed_spec;
 mod rows;
 mod tokens;
 
@@ -238,11 +239,11 @@ fn native_capabilities_match_actual_dispatch_and_abi() {
     assert_eq!(std::mem::offset_of!(NativeArgs, clamp), 28);
     assert_eq!(ROUTE_STATUS_READY, 1);
     // One-row instantiations plus the fused gate/up macro's one line, the two
-    // lines each of the two shape-specialized IQ2 macros, and the ragged down
-    // macro's one line.
+    // lines each of the two shape-specialized macros, the ragged down macro,
+    // and the explicit fixed-K MXFP4 down instantiation.
     assert_eq!(
         SOURCE.matches("template [[host_name(").count(),
-        formats().len() + 1 + 4 + 1
+        formats().len() + 1 + 4 + 1 + 1
     );
     for dtype in formats() {
         if let Some(name) = fused_gate_up_name(dtype) {

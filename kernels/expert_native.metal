@@ -1103,7 +1103,7 @@ kernel void kernel_expert_native_gate_up_iq2_xxs_f32_split_k(
 // kernel_expert_native_f32 / kernel_expert_native_gate_up_f32 (F32 operands).
 template <ushort BYTES, ushort NL,
           void (*DEQ)(device const uchar *, short, thread float4x4 &),
-          uint K, ushort ROWS>
+          uint K, ushort ROWS, bool MXFP4 = false>
 inline void expert_native_rows_dot_k(device const uchar * row0, device const float * x,
                                      ushort lane, thread float * sum) {
     constexpr ulong ROW_BYTES = ulong(K / (16u * NL)) * BYTES;
@@ -1114,8 +1114,19 @@ inline void expert_native_rows_dot_k(device const uchar * row0, device const flo
         const ulong block = ulong(k / (16u * NL)) * BYTES;
         const short il = short((k / 16u) % NL);
         QT_FOR_UNROLL (ushort r = 0; r < ROWS; ++r) {
+            device const uchar * packed = row0 + ulong(r) * ROW_BYTES + block;
+            if (MXFP4 && packed[0] <= 1u) {
+                // Match the one-row MXFP4 path on subnormal weight scales.
+                const float scale = as_type<float>((uint(packed[0]) + 23u) << 23u);
+                QT_FOR_UNROLL (uint i = 0; i < 16; ++i) {
+                    const uint code = (uint(packed[1 + i]) >> (4u * uint(il))) & 15u;
+                    const float w = expert_mxfp4_values[code] * scale;
+                    sum[r] = fma(w, ldexp(xv[i], -24), sum[r]);
+                }
+                continue;
+            }
             float4x4 decoded;
-            DEQ(row0 + ulong(r) * ROW_BYTES + block, il, decoded);
+            DEQ(packed, il, decoded);
             QT_FOR_UNROLL (uint i = 0; i < 16; ++i) {
                 sum[r] = fma(decoded[i / 4][i % 4], xv[i], sum[r]);
             }
@@ -1184,7 +1195,7 @@ inline void expert_native_rows_dot_k_ragged(device const uchar * row0,
 // multiple of ROWS. Grid: (ceil(n_out / (4 * ROWS)), top_k, rows).
 template <ushort BYTES, ushort NL,
           void (*DEQ)(device const uchar *, short, thread float4x4 &),
-          uint K, ushort ROWS>
+          uint K, ushort ROWS, bool MXFP4 = false>
 [[max_total_threads_per_threadgroup(128)]]
 kernel void kernel_expert_native_f32_k(
         constant expert_native_args & args [[buffer(0)]],
@@ -1217,7 +1228,7 @@ kernel void kernel_expert_native_f32_k(
     device const float * x = input + (projection == 2 ? selected : ulong(token)) * K;
     float sum[ROWS];
     QT_FOR_UNROLL (ushort r = 0; r < ROWS; ++r) sum[r] = 0.0f;
-    expert_native_rows_dot_k<BYTES, NL, DEQ, K, ROWS>(row0, x, lane, sum);
+    expert_native_rows_dot_k<BYTES, NL, DEQ, K, ROWS, MXFP4>(row0, x, lane, sum);
     QT_FOR_UNROLL (ushort r = 0; r < ROWS; ++r) {
         const float value = simd_sum(sum[r]);
         if (lane == 0) {
@@ -1375,6 +1386,12 @@ EXPERT_IQ2_XXS_SPEC("2304", 72)
     EXPERT_NATIVE_SPEC(NAME, "2304", RNAME, BYTES, NL, DEQ, 2304, ROWS)
 EXPERT_NATIVE_SPEC_ROWS("iq2_xs", 74, 16, expert_dequantize_iq2_xs, "4", 4)
 EXPERT_NATIVE_SPEC_ROWS("iq2_s", QT_IQ2_S_BYTES, QT_IQ2_S_NL, latent_dequantize_iq2_s, "4", 4)
+EXPERT_NATIVE_SPEC_ROWS("q3_K", QT_Q3_K_BYTES, QT_Q3_K_NL, latent_dequantize_q3_K, "4", 4)
+EXPERT_NATIVE_SPEC("iq3_xxs", "5120", "4", QT_IQ3_XXS_BYTES, QT_IQ3_XXS_NL, latent_dequantize_iq3_xxs, 5120, 4)
+template [[host_name("kernel_expert_native_mxfp4_f32_k2304_r4")]] kernel void
+    kernel_expert_native_f32_k<17, 2, expert_dequantize_mxfp4, 2304, 4, true>(constant expert_native_args &,
+    device const uchar *, device const float *, device const int *, device const int *,
+    device float *, uint3, ushort, ushort);
 
 // Ragged-tail Flash-Next down instances: K/16=40 is not a multiple of 32.
 // Same args and grid as the `_k640_r4` twins.

@@ -96,6 +96,24 @@ fn iq2_spec() -> bool {
 }
 
 crate::env_flag!(
+    /// Use fixed-K, four-row native GEMVs for V4.1 singleton Q3_K and IQ3_XXS gate/up and Q3_K and MXFP4 down. The F32 reduction order stays the same.
+    default_off v41_mixed_decode_spec, "QWEN_V41_MIXED_DECODE_SPEC"
+);
+
+#[cfg(test)]
+thread_local! {
+    static V41_MIXED_DECODE_SPEC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn v41_mixed_decode_spec_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = V41_MIXED_DECODE_SPEC_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    v41_mixed_decode_spec()
+}
+
+crate::env_flag!(
     /// Ragged-tail Flash-Next expert-down kernel (IQ4_NL/Q2_0/Q8_0 at K=640, where K/16=40 is not a multiple of 32). Runs one full 32-fragment pass, then spreads the 8-fragment tail over all 32 lanes as one (fragment, channel) dot each instead of a full four-channel pass on eight active lanes. Per-channel tails stay ascending, but the cross-lane F32 reduction regroups the sum, so this is not bitwise with the incumbent and is gated by dNLL/KL. Zero restores the incumbent `_k640_r4` kernels.
     default_on native_ragged, "QWEN_EXPERT_NATIVE_RAGGED"
 );
@@ -157,6 +175,48 @@ fn native_spec_pipeline(
         return None;
     }
     Some((name, if fused { 2 * rows } else { 4 * rows }))
+}
+
+fn preferred_native_spec_pipeline(
+    dtype: GgmlType,
+    args: &NativeArgs,
+    input: &MetalTensor,
+    rows: Option<usize>,
+    operands: NativeOperands,
+    fused: bool,
+    iq2_enabled: bool,
+) -> Option<(String, usize)> {
+    if !matches!(operands, NativeOperands::F32) {
+        return None;
+    }
+    let k = args.n_in as usize;
+    let n = args.n_out as usize;
+    if rows.is_none()
+        && args.experts == 384
+        && args.top_k == 6
+        && n.is_multiple_of(4)
+        && input.offset.is_multiple_of(16)
+        && v41_mixed_decode_spec_enabled()
+    {
+        let format = match (dtype, k) {
+            (GgmlType::Q3_K, 5120 | 2304) => Some("q3_K"),
+            (GgmlType::IQ3_XXS, 5120) => Some("iq3_xxs"),
+            (GgmlType::MXFP4, 2304) if !fused => Some("mxfp4"),
+            _ => None,
+        };
+        if let Some(format) = format {
+            let gate_up = if fused { "gate_up_" } else { "" };
+            return Some((
+                format!("kernel_expert_native_{gate_up}{format}_f32_k{k}_r4"),
+                if fused { 8 } else { 16 },
+            ));
+        }
+    }
+    if iq2_enabled {
+        native_spec_pipeline(dtype, k, n, input, fused)
+    } else {
+        None
+    }
 }
 
 /// GLM batch decode schedule: (pipeline, channels per threadgroup, threads per
@@ -1183,7 +1243,6 @@ fn encode_gate_up_with_batch_tile(
     let (up, up_bytes) = bank_pipeline(ctx, K, up_bank, &args, "up bank")?;
     check_disjoint(K, output, &[(gate_bank, "gate bank"), (up_bank, "up bank")])?;
     args.clamp = clamp;
-    let spec = spec && matches!(operands, NativeOperands::F32);
     let fused = if fuse {
         fused_gate_up_pipeline(ctx, gate_bank.dtype, up_bank.dtype, operands)?
     } else {
@@ -1191,12 +1250,18 @@ fn encode_gate_up_with_batch_tile(
     };
     let mut fused = fused.map(|pso| (pso, native_channels_per_threadgroup(gate_bank.dtype) / 2));
     let mut width = 128;
-    if fused.is_some() && spec {
-        if let Some((name, channels)) =
-            native_spec_pipeline(gate_bank.dtype, n_in, n_out, input, true)
-        {
-            fused = Some((ctx.pipeline(&name)?, channels));
-        }
+    if fused.is_some()
+        && let Some((name, channels)) = preferred_native_spec_pipeline(
+            gate_bank.dtype,
+            &args,
+            input,
+            rows,
+            operands,
+            true,
+            spec,
+        )
+    {
+        fused = Some((ctx.pipeline(&name)?, channels));
     }
     if batch_tile
         && matches!(operands, NativeOperands::F32)
@@ -1258,7 +1323,8 @@ fn encode_gate_up_with_batch_tile(
         return Ok(());
     }
     let projection = |pso: Pipeline, bank: &MetalTensor| -> Result<(Pipeline, usize), MetalError> {
-        match native_spec_pipeline(bank.dtype, n_in, n_out, input, false).filter(|_| spec) {
+        match preferred_native_spec_pipeline(bank.dtype, &args, input, rows, operands, false, spec)
+        {
             Some((name, channels)) => Ok((ctx.pipeline(&name)?, channels)),
             None => Ok((pso, native_channels_per_threadgroup(bank.dtype))),
         }
@@ -1557,11 +1623,12 @@ fn encode_down_with_batch_tile(
     check_device(ctx, enc, K, &[bank, input, ids, status, output])?;
     let (pso, row_bytes) = bank_pipeline(ctx, K, bank, &args, "down bank")?;
     check_disjoint(K, output, &[(bank, "down bank")])?;
-    let spec = spec && matches!(operands, NativeOperands::F32);
-    let pso = match native_spec_pipeline(bank.dtype, n_in, n_out, input, false).filter(|_| spec) {
-        Some((name, channels)) => (ctx.pipeline(&name)?, channels),
-        None => (pso, native_channels_per_threadgroup(bank.dtype)),
-    };
+    let pso =
+        match preferred_native_spec_pipeline(bank.dtype, &args, input, rows, operands, false, spec)
+        {
+            Some((name, channels)) => (ctx.pipeline(&name)?, channels),
+            None => (pso, native_channels_per_threadgroup(bank.dtype)),
+        };
     let mut width = 128;
     let pso = if batch_tile
         && matches!(operands, NativeOperands::F32)

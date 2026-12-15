@@ -131,15 +131,29 @@ fn execute(
     #[cfg(feature = "perf-ablations")]
     {
         use qwen_llm::deepseek_v41::forward::{PrefillExperiment as E, with_prefill_experiment};
+        // Generic env_flag overrides for the knob-only arms (candidate on, control off).
+        const PRODUCER: &str = "QWEN_V41_PRODUCER_F16";
+        const HC_NORM: &str = "QWEN_V41_HC_COLLAPSE_NORM";
+        const HC_POST: &str = "QWEN_V41_HC_POST_FINITE";
+        let knobs: &[&str] = match if experiment == "baseline" {
+            control_for
+        } else {
+            experiment
+        } {
+            "producer-f16" => &[PRODUCER],
+            "hc-collapse-norm" => &[HC_NORM],
+            "hc-post-finite" => &[HC_POST],
+            "hc-bundle" => &[HC_NORM, HC_POST],
+            "f16-bundle" => &[PRODUCER, HC_NORM, HC_POST],
+            _ => &[],
+        };
+        let _knobs =
+            qwen_llm::env_flag::scope_bools(knobs.iter().map(|k| (*k, experiment != "baseline")));
         let e = match experiment {
             "baseline" => match control_for {
                 "publication-4k" => E::Publication4k(false),
                 "masked-reindex-mid" => E::MaskedReindexMid(false),
                 "attention-bundle" => E::AttentionBundle(false),
-                "producer-f16" => E::ProducerF16(false),
-                "hc-collapse-norm" => E::HcCollapseNorm(false),
-                "hc-post-finite" => E::HcPostFinite(false),
-                "hc-bundle" => E::HcBundle(false),
                 "masked-index-compact" => E::MaskedIndexCompact(false),
                 "radix-coalesce" => E::RadixCoalesce(false),
                 "index-radix" => E::IndexRadixCompose(false),
@@ -148,13 +162,12 @@ fn execute(
             "publication-4k" => E::Publication4k(true),
             "masked-reindex-mid" => E::MaskedReindexMid(true),
             "attention-bundle" => E::AttentionBundle(true),
-            "producer-f16" => E::ProducerF16(true),
-            "hc-collapse-norm" => E::HcCollapseNorm(true),
-            "hc-post-finite" => E::HcPostFinite(true),
-            "hc-bundle" => E::HcBundle(true),
             "masked-index-compact" => E::MaskedIndexCompact(true),
             "radix-coalesce" => E::RadixCoalesce(true),
             "index-radix" => E::IndexRadixCompose(true),
+            "producer-f16" | "hc-collapse-norm" | "hc-post-finite" | "hc-bundle" | "f16-bundle" => {
+                E::Production
+            }
             _ => anyhow::bail!("experiment"),
         };
         with_prefill_experiment(e, run)
@@ -201,6 +214,7 @@ fn main() -> Result<()> {
                 | "hc-collapse-norm"
                 | "hc-post-finite"
                 | "hc-bundle"
+                | "f16-bundle"
                 | "masked-index-compact"
                 | "radix-coalesce"
                 | "index-radix"

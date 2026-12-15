@@ -1054,14 +1054,6 @@ crate::env_flag!(
 );
 
 fn hc_collapse_norm_enabled() -> bool {
-    #[cfg(feature = "perf-ablations")]
-    if let Some(
-        super::PrefillExperiment::HcCollapseNorm(enabled)
-        | super::PrefillExperiment::HcBundle(enabled),
-    ) = super::PREFILL_EXPERIMENT.with(|s| s.get())
-    {
-        return enabled;
-    }
     hc_collapse_norm_env()
 }
 
@@ -1072,14 +1064,6 @@ crate::env_flag!(
 );
 
 pub(super) fn hc_post_finite_enabled() -> bool {
-    #[cfg(feature = "perf-ablations")]
-    if let Some(
-        super::PrefillExperiment::HcPostFinite(enabled)
-        | super::PrefillExperiment::HcBundle(enabled),
-    ) = super::PREFILL_EXPERIMENT.with(|s| s.get())
-    {
-        return enabled;
-    }
     hc_post_finite_env()
 }
 

@@ -175,12 +175,6 @@ crate::env_flag!(
     "QWEN_V41_PRODUCER_F16"
 );
 pub(super) fn producer_f16_enabled() -> bool {
-    #[cfg(feature = "perf-ablations")]
-    if let Some(super::super::PrefillExperiment::ProducerF16(enabled)) =
-        super::super::PREFILL_EXPERIMENT.with(|s| s.get())
-    {
-        return enabled;
-    }
     producer_f16_env()
 }
 fn masked_reindex_mid_enabled() -> bool {

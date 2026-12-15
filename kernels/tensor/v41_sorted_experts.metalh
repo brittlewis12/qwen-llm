@@ -109,9 +109,11 @@ inline void v41_iq_unit(device const uchar *b, uint ib, threadgroup half *dst) {
     }
 }
 
-// Bitwise-identical cheaper IQ decoders. The product `dl * mag` is exact in
-// F32, and round-to-nearest-even is sign-symmetric, so narrow the unsigned
-// product once and XOR the Half sign bit instead of doing a sign multiply.
+// Bitwise-identical cheaper IQ decoders. IQ2 switches the grid-byte unpack to
+// as_type<uchar4> and keeps the incumbent sign multiply (measurably faster on
+// the sorted tile than a sign-bit XOR). IQ3_XXS also narrows the unsigned
+// product once and XORs the Half sign bit: round-to-nearest-even is
+// sign-symmetric and `dl * mag` is exact in F32.
 inline half4 v41_apply_sign4(half4 v, uint s) {
     uint2 bits = as_type<uint2>(v);
     bits ^= uint2(((s & 1u) << 15) | ((s & 2u) << 30),

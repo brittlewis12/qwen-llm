@@ -43,25 +43,24 @@ const D_VALUES: [u16; 9] = [
 ];
 
 fn assert_iq2(label: &str, source: &str, grid_name: &str, signs: &[u8]) {
-    let grids: Vec<[u8; 8]> = hex_array(source, grid_name)
-        .into_iter()
-        .map(u64::to_le_bytes)
-        .collect();
+    let grids = hex_array(source, grid_name);
     for &d_bits in &D_VALUES {
         let d = half::f16::from_bits(d_bits).to_f32();
         for scale in 0..16u32 {
             let dl = d * (0.5 + scale as f32) * 0.25;
-            for (gi, grid) in grids.iter().enumerate() {
+            for (gi, &grid) in grids.iter().enumerate() {
+                let fast_bytes = grid.to_le_bytes();
                 for &sign_byte in signs {
-                    for (i, &mag) in grid.iter().enumerate() {
+                    for i in 0..8 {
                         let neg = (sign_byte >> i) & 1 != 0;
                         let sign = if neg { -1.0f32 } else { 1.0f32 };
-                        let incumbent = half::f16::from_f32(dl * mag as f32 * sign).to_bits();
-                        let fast = half::f16::from_f32(dl * mag as f32).to_bits()
-                            ^ if neg { 0x8000 } else { 0 };
+                        let incumbent_mag = ((grid >> (8 * i)) & 255) as f32;
+                        let fast_mag = fast_bytes[i] as f32;
+                        let incumbent = half::f16::from_f32(dl * incumbent_mag * sign).to_bits();
+                        let fast = half::f16::from_f32(dl * fast_mag * sign).to_bits();
                         assert_eq!(
                             incumbent, fast,
-                            "{label}: d={d_bits:#06x} scale={scale} grid={gi} signs={sign_byte:#04x} w={i} mag={mag}"
+                            "{label}: d={d_bits:#06x} scale={scale} grid={gi} signs={sign_byte:#04x} w={i}"
                         );
                     }
                 }

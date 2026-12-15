@@ -1,16 +1,28 @@
-//! In-process interleaved ABBA/BAAB cold root prefill A/B for DeepSeek V4.1
-//! (`QWEN_V41_PUBLICATION_4K` 0 vs 1).
+//! In-process interleaved ABBA/BAAB cold root prefill A/B for DeepSeek V4.1.
 //!
 //! Loads the model once so the 155 GB backbone weights stay resident across
-//! rounds, pre-warms weights once with a small untimed prefill, then alternates
-//! `pub=0` (A) and `pub=1` (B) in balanced `ABBA BAAB ...` blocks on fresh cold
-//! sessions through the production `shrinking_ced` path. Before every round:
-//! - settles thermal pressure to <= 1 (aborts campaign at >= 2);
-//! - purges the Engram companion's OS page cache via `msync(MS_INVALIDATE)`;
-//! - clears the in-process Engram row cache so neither arm inherits rows.
+//! rounds, then alternates Arm A (all `--knob` flags forced `false`) and Arm B
+//! (all `--knob` flags forced `true`) via `qwen_llm::env_flag::scope_bools` in
+//! balanced `ABBA BAAB ...` blocks on fresh cold sessions through the
+//! production `shrinking_ced` path.
+//!
+//! Engram modes:
+//! - `--engram warm` (default, for GPU-side A/Bs): runs one untimed full-prompt
+//!   pass after load so both backbone weights and the prompt's Engram rows sit
+//!   in the OS page cache identically for both arms. Still clears the
+//!   in-process Engram row cache before every round so neither arm inherits
+//!   row-cache state.
+//! - `--engram purge` (for I/O changes): warms backbone weights once on a small
+//!   prompt, then purges the Engram companion's OS page cache via
+//!   `msync(MS_INVALIDATE)` and clears the in-process row cache before every
+//!   round.
+//!
+//! Primary metric: GPU command time (`gpu_ms`); secondary metric: wall time
+//! (`wall_ms`). Every round verifies bitwise endpoint logits (`blake3`).
 //!
 //! Usage:
-//!   v41_root_prefill_ab MODEL PP [ROUNDS=8] [SEED=1] [SETTLE_S=30]
+//!   v41_root_prefill_ab MODEL PP [--rounds 8] [--seed 1] [--settle-s 30]
+//!                       [--engram warm|purge] [--knob ENV_NAME]...
 //!
 //! Requires `--features perf-ablations` and an active Metal lease.
 
@@ -43,6 +55,106 @@ extern "C" fn handle_signal(_: libc::c_int) {
     CANCEL.store(true, Ordering::Relaxed);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngramMode {
+    Warm,
+    Purge,
+}
+
+impl EngramMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::Purge => "purge",
+        }
+    }
+}
+
+struct Cli {
+    model_path: PathBuf,
+    pp: usize,
+    rounds: usize,
+    seed: u64,
+    settle_s: u64,
+    engram_mode: EngramMode,
+    knobs: Vec<String>,
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli> {
+    let usage = || {
+        format!(
+            "usage: {} MODEL PP [--rounds 8] [--seed 1] [--settle-s 30] [--engram warm|purge] [--knob ENV_NAME]...",
+            args.first().map_or("v41_root_prefill_ab", String::as_str)
+        )
+    };
+    ensure!(args.len() >= 3, "{}", usage());
+    let model_path = PathBuf::from(&args[1]);
+    let pp: usize = args[2].parse().context("parse PP")?;
+    let mut rounds = 8usize;
+    let mut seed = 1u64;
+    let mut settle_s = 30u64;
+    let mut engram_mode = EngramMode::Warm;
+    let mut knobs: Vec<String> = Vec::new();
+
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rounds" => {
+                i += 1;
+                ensure!(i < args.len(), "--rounds needs a value");
+                rounds = args[i].parse().context("parse --rounds")?;
+            }
+            "--seed" => {
+                i += 1;
+                ensure!(i < args.len(), "--seed needs a value");
+                seed = args[i].parse().context("parse --seed")?;
+            }
+            "--settle-s" => {
+                i += 1;
+                ensure!(i < args.len(), "--settle-s needs a value");
+                settle_s = args[i].parse().context("parse --settle-s")?;
+            }
+            "--engram" => {
+                i += 1;
+                ensure!(i < args.len(), "--engram needs a value (warm|purge)");
+                engram_mode = match args[i].as_str() {
+                    "warm" => EngramMode::Warm,
+                    "purge" => EngramMode::Purge,
+                    other => bail!("invalid --engram value {other:?}; expected warm or purge"),
+                };
+            }
+            "--knob" => {
+                i += 1;
+                ensure!(i < args.len(), "--knob needs an env-flag name");
+                ensure!(!args[i].is_empty(), "--knob name cannot be empty");
+                knobs.push(args[i].clone());
+            }
+            other => bail!("unknown argument {other:?}\n{}", usage()),
+        }
+        i += 1;
+    }
+
+    if knobs.is_empty() {
+        knobs.push("QWEN_V41_PUBLICATION_4K".to_string());
+    }
+
+    ensure!((2..=196_608).contains(&pp), "PP out of bounds: {pp}");
+    ensure!(
+        rounds >= 4 && rounds.is_multiple_of(4) && rounds <= 32,
+        "ROUNDS must be a multiple of 4 in 4..=32, got {rounds}"
+    );
+
+    Ok(Cli {
+        model_path,
+        pp,
+        rounds,
+        seed,
+        settle_s,
+        engram_mode,
+        knobs,
+    })
+}
+
 fn emit(v: Value) {
     println!("{v}");
     let _ = std::io::stdout().flush();
@@ -62,15 +174,15 @@ fn synthetic_prompt_ids(n: usize, vocab_size: usize, seed: u64) -> Vec<u32> {
     ids
 }
 
-/// Balanced ABBA / BAAB block schedule (`false` = A / pub=0, `true` = B / pub=1).
+/// Balanced ABBA / BAAB block schedule (`false` = A / knobs off, `true` = B / knobs on).
 fn abba_schedule(rounds: usize) -> Vec<(usize, usize, bool)> {
     let mut out = Vec::with_capacity(rounds);
     for r in 0..rounds {
         let block = r / 4;
         let pos = r % 4;
         let abba = matches!(pos, 1 | 2);
-        let pub4k = if block % 2 == 0 { abba } else { !abba };
-        out.push((block, pos, pub4k));
+        let candidate = if block % 2 == 0 { abba } else { !abba };
+        out.push((block, pos, candidate));
     }
     out
 }
@@ -174,6 +286,71 @@ fn total_gpu_ms(report: &profile::Report) -> Option<f64> {
     any.then_some(sum)
 }
 
+fn summarize_metric(rounds: usize, samples: &[(usize, bool, f64)]) -> Value {
+    let arm_a: Vec<f64> = samples
+        .iter()
+        .filter(|(_, cand, _)| !*cand)
+        .map(|(_, _, v)| *v)
+        .collect();
+    let arm_b: Vec<f64> = samples
+        .iter()
+        .filter(|(_, cand, _)| *cand)
+        .map(|(_, _, v)| *v)
+        .collect();
+    let num_blocks = rounds / 4;
+    let mut blocks = Vec::with_capacity(num_blocks);
+    let mut block_ratios = Vec::with_capacity(num_blocks);
+    for b in 0..num_blocks {
+        let a_vals: Vec<f64> = samples
+            .iter()
+            .filter(|(blk, cand, _)| *blk == b && !*cand)
+            .map(|(_, _, v)| *v)
+            .collect();
+        let b_vals: Vec<f64> = samples
+            .iter()
+            .filter(|(blk, cand, _)| *blk == b && *cand)
+            .map(|(_, _, v)| *v)
+            .collect();
+        let a_mean = mean(&a_vals);
+        let b_mean = mean(&b_vals);
+        let ratio = a_mean / b_mean;
+        block_ratios.push(ratio);
+        blocks.push(json!({
+            "block": b,
+            "order": if b % 2 == 0 { "ABBA" } else { "BAAB" },
+            "a_mean_ms": a_mean,
+            "b_mean_ms": b_mean,
+            "ratio": ratio,
+            "delta_ms": a_mean - b_mean,
+        }));
+    }
+    let a_med = median(&arm_a);
+    let b_med = median(&arm_b);
+    let a_mean = mean(&arm_a);
+    let b_mean = mean(&arm_b);
+    let geo_block_ratio =
+        (block_ratios.iter().map(|r| r.ln()).sum::<f64>() / block_ratios.len() as f64).exp();
+    let positive_blocks = block_ratios.iter().filter(|&&r| r > 1.0).count();
+    let sign_agrees = positive_blocks == 0 || positive_blocks == num_blocks;
+    json!({
+        "arm_a_median_ms": a_med,
+        "arm_b_median_ms": b_med,
+        "arm_a_mean_ms": a_mean,
+        "arm_b_mean_ms": b_mean,
+        "median_ratio": a_med / b_med,
+        "mean_ratio": a_mean / b_mean,
+        "geo_block_ratio": geo_block_ratio,
+        "median_delta_ms": a_med - b_med,
+        "mean_delta_ms": a_mean - b_mean,
+        "arm_a_spread_pct": spread_pct(&arm_a),
+        "arm_b_spread_pct": spread_pct(&arm_b),
+        "blocks": blocks,
+        "positive_blocks": positive_blocks,
+        "total_blocks": num_blocks,
+        "sign_agrees": sign_agrees,
+    })
+}
+
 fn main() -> Result<()> {
     unsafe {
         libc::signal(
@@ -187,31 +364,7 @@ fn main() -> Result<()> {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    ensure!(
-        args.len() >= 3,
-        "usage: {} MODEL PP [ROUNDS=8] [SEED=1] [SETTLE_S=30]",
-        args[0]
-    );
-    let model_path = PathBuf::from(&args[1]);
-    let pp: usize = args[2].parse().context("parse PP")?;
-    let rounds: usize = args
-        .get(3)
-        .map_or(Ok(8), |v| v.parse())
-        .context("parse ROUNDS")?;
-    let seed: u64 = args
-        .get(4)
-        .map_or(Ok(1), |v| v.parse())
-        .context("parse SEED")?;
-    let settle_s: u64 = args
-        .get(5)
-        .map_or(Ok(30), |v| v.parse())
-        .context("parse SETTLE_S")?;
-
-    ensure!((2..=196_608).contains(&pp), "PP out of bounds: {pp}");
-    ensure!(
-        rounds >= 4 && rounds.is_multiple_of(4) && rounds <= 32,
-        "ROUNDS must be a multiple of 4 in 4..=32, got {rounds}"
-    );
+    let cli = parse_cli(&args)?;
 
     let initial_thermal = thermal_level()?;
     ensure!(
@@ -220,13 +373,13 @@ fn main() -> Result<()> {
     );
 
     let ctx = MetalContext::new()?;
-    let g = Arc::new(GgufFile::open(&model_path)?);
+    let g = Arc::new(GgufFile::open(&cli.model_path)?);
     let load_start = Instant::now();
     let planned = plan_cold_prefill_with_target(
         &ctx,
         &g,
-        pp,
-        pp,
+        cli.pp,
+        cli.pp,
         &[PrefillExecution::ShrinkingCed],
         0,
         Some(4_294_967_296),
@@ -251,19 +404,30 @@ fn main() -> Result<()> {
         .iter()
         .map(|s| s.path.clone())
         .collect();
-    ensure!(
-        !engram_paths.is_empty(),
-        "expected an auxiliary Engram companion file to purge"
-    );
+    if cli.engram_mode == EngramMode::Purge {
+        ensure!(
+            !engram_paths.is_empty(),
+            "expected an auxiliary Engram companion file for --engram purge"
+        );
+    }
 
-    // Pre-compile exact publication pipeline and fault all 155 GB of backbone
-    // weights into Metal unified memory once before Round 0 so Round 0 does not
-    // pay cold weight page faults.
+    // Pre-compile exact publication pipeline so neither arm pays first-use JIT.
     let _ = ctx.pipeline("kernel_deepseek_v41_attention_compress_rows_exact")?;
-    let ids = synthetic_prompt_ids(pp, weights.config.vocab, seed);
-    let warm_tokens = pp.min(4096);
+    let ids = synthetic_prompt_ids(cli.pp, weights.config.vocab, cli.seed);
+
+    // Warmup pass:
+    // - `--engram warm`: one full untimed pass of `ids` so both backbone
+    //   weights and all Engram rows for this prompt sit in the OS page cache
+    //   identically before Round 0.
+    // - `--engram purge`: small 4K pass to fault all 155 GB of backbone weights
+    //   into Metal memory once; Engram will be purged before every round.
+    let warm_tokens = match cli.engram_mode {
+        EngramMode::Warm => cli.pp,
+        EngramMode::Purge => cli.pp.min(4096),
+    };
     let warm_start = Instant::now();
     {
+        let _warm_guard = env_flag::scope_bools(cli.knobs.iter().map(|k| (k.as_str(), false)));
         let warm_scope = profile::Scope::begin().map_err(anyhow::Error::msg)?;
         let mut warm_state = forward.new_state_from_plan(&request_plan)?;
         let (warm_logits, _) = forward.prefill_with_execution(
@@ -278,58 +442,62 @@ fn main() -> Result<()> {
             "kind": "load",
             "device": ctx.device_facts().name,
             "nice": process_nice(),
-            "pp": pp,
-            "rounds": rounds,
-            "seed": seed,
-            "settle_s": settle_s,
+            "pp": cli.pp,
+            "rounds": cli.rounds,
+            "seed": cli.seed,
+            "settle_s": cli.settle_s,
+            "engram_mode": cli.engram_mode.as_str(),
+            "knobs": cli.knobs,
             "vocab": weights.config.vocab,
             "engram_files": engram_paths.iter().map(|p| p.file_name().and_then(|s| s.to_str()).unwrap_or("")).collect::<Vec<_>>(),
             "engram_row_cache_capacity_bytes": weights.engram.row_cache_capacity_bytes(),
             "load_ms": load_ms,
-            "weight_warm_tokens": warm_tokens,
-            "weight_warm_ms": warm_start.elapsed().as_secs_f64() * 1e3,
-            "weight_warm_disk_read_bytes": warm_report.process_disk_read_bytes,
-            "weight_warm_pageins": warm_report.process_pageins,
+            "warm_tokens": warm_tokens,
+            "warm_ms": warm_start.elapsed().as_secs_f64() * 1e3,
+            "warm_gpu_ms": total_gpu_ms(&warm_report),
+            "warm_disk_read_bytes": warm_report.process_disk_read_bytes,
+            "warm_pageins": warm_report.process_pageins,
             "thermal": thermal_level()?,
             "load_1m": load_avg_1m(),
         }));
     }
 
-    let schedule = abba_schedule(rounds);
+    let schedule = abba_schedule(cli.rounds);
     let mut expected_hash: Option<String> = None;
-    let mut arm_a_wall = Vec::new();
-    let mut arm_b_wall = Vec::new();
-    let mut arm_a_gpu = Vec::new();
-    let mut arm_b_gpu = Vec::new();
-    let mut round_walls: Vec<(usize, usize, bool, f64)> = Vec::new();
+    let mut wall_samples: Vec<(usize, bool, f64)> = Vec::with_capacity(cli.rounds);
+    let mut gpu_samples: Vec<(usize, bool, f64)> = Vec::with_capacity(cli.rounds);
 
-    for (round_idx, &(block, pos, pub4k)) in schedule.iter().enumerate() {
+    for (round_idx, &(block, pos, candidate)) in schedule.iter().enumerate() {
         ensure!(!CANCEL.load(Ordering::Relaxed), "cancelled");
 
         // Settle thermal to pressure <= 1 before each round.
-        let (thermal_settled, settled_waited_s) = settle_thermal(settle_s, 240)?;
+        let (thermal_settled, settled_waited_s) = settle_thermal(cli.settle_s, 240)?;
         ensure!(
             thermal_settled < 2,
             "thermal pressure {thermal_settled} >= 2 before round {round_idx}"
         );
 
-        // Purge Engram companion page cache in-process via msync(MS_INVALIDATE).
-        let mut purge_before_pages = 0usize;
-        let mut purge_after_pages = 0usize;
-        for path in &engram_paths {
-            let report = cache_probe::invalidate_file_cache(path)
-                .with_context(|| format!("invalidate Engram cache for {}", path.display()))?;
-            purge_before_pages += report.before.resident_pages;
-            purge_after_pages += report.after.resident_pages;
-            ensure!(
-                report.after.resident_pages == 0,
-                "Engram cache purge left {} resident pages in {}",
-                report.after.resident_pages,
-                path.display()
-            );
+        let (mut purge_before_pages, mut purge_after_pages) = (None, None);
+        if cli.engram_mode == EngramMode::Purge {
+            let mut before = 0usize;
+            let mut after = 0usize;
+            for path in &engram_paths {
+                let report = cache_probe::invalidate_file_cache(path)
+                    .with_context(|| format!("invalidate Engram cache for {}", path.display()))?;
+                before += report.before.resident_pages;
+                after += report.after.resident_pages;
+                ensure!(
+                    report.after.resident_pages == 0,
+                    "Engram cache purge left {} resident pages in {}",
+                    report.after.resident_pages,
+                    path.display()
+                );
+            }
+            purge_before_pages = Some(before);
+            purge_after_pages = Some(after);
         }
 
-        // Clear in-process Engram row cache identically before every arm.
+        // Keep in-process Engram row cache identical across arms.
         weights.engram.clear_row_cache();
 
         // Fresh cold session per round.
@@ -343,7 +511,8 @@ fn main() -> Result<()> {
         let load_before = load_avg_1m();
 
         let (logits, prefill_report, wall_ms, prof_report) = {
-            let _pub_guard = env_flag::scope_bool("QWEN_V41_PUBLICATION_4K", pub4k);
+            let _knob_guard =
+                env_flag::scope_bools(cli.knobs.iter().map(|k| (k.as_str(), candidate)));
             let scope = profile::Scope::begin().map_err(anyhow::Error::msg)?;
             let t0 = Instant::now();
             let (logits, prefill_report) = forward.prefill_with_execution(
@@ -377,7 +546,8 @@ fn main() -> Result<()> {
         };
 
         let gpu_ms = total_gpu_ms(&prof_report);
-        let tok_s = pp as f64 * 1000.0 / wall_ms;
+        let tok_s = cli.pp as f64 * 1000.0 / wall_ms;
+        let gpu_tok_s = gpu_ms.map(|g| cli.pp as f64 * 1000.0 / g);
         let execution_ok = prefill_report.execution == PrefillExecution::ShrinkingCed
             && prefill_report.fallback.is_none();
 
@@ -386,15 +556,14 @@ fn main() -> Result<()> {
             "round": round_idx,
             "block": block,
             "pos": pos,
-            "arm": if pub4k { "B" } else { "A" },
-            "pub4k": pub4k,
+            "arm": if candidate { "B" } else { "A" },
+            "candidate": candidate,
+            "gpu_ms": gpu_ms,
+            "gpu_tok_s": gpu_tok_s,
             "wall_ms": wall_ms,
             "tok_s": tok_s,
-            "gpu_ms": gpu_ms,
             "disk_read_bytes": prof_report.process_disk_read_bytes,
             "pageins": prof_report.process_pageins,
-            "engram_read_bytes": prof_report.engram_read_bytes,
-            "engram_read_wall_ms": prof_report.engram_read_wall_ms,
             "purge_pages_before": purge_before_pages,
             "purge_pages_after": purge_after_pages,
             "settle_wait_s": settled_waited_s,
@@ -409,7 +578,7 @@ fn main() -> Result<()> {
 
         ensure!(
             exact,
-            "bitwise mismatch at round {round_idx} (pub4k={pub4k}): got {logit_hash}, expected {}",
+            "bitwise mismatch at round {round_idx} (candidate={candidate}): got {logit_hash}, expected {}",
             expected_hash.as_deref().unwrap_or("")
         );
         ensure!(
@@ -421,80 +590,28 @@ fn main() -> Result<()> {
             "aborted campaign: thermal pressure hit {thermal_after} after round {round_idx}"
         );
 
-        round_walls.push((block, pos, pub4k, wall_ms));
-        if pub4k {
-            arm_b_wall.push(wall_ms);
-            if let Some(g) = gpu_ms {
-                arm_b_gpu.push(g);
-            }
-        } else {
-            arm_a_wall.push(wall_ms);
-            if let Some(g) = gpu_ms {
-                arm_a_gpu.push(g);
-            }
+        wall_samples.push((block, candidate, wall_ms));
+        if let Some(g) = gpu_ms {
+            gpu_samples.push((block, candidate, g));
         }
     }
 
-    // Per-block paired ratios (each 4-round ABBA/BAAB block has 2 A and 2 B).
-    let num_blocks = rounds / 4;
-    let mut blocks_json = Vec::with_capacity(num_blocks);
-    let mut block_ratios = Vec::with_capacity(num_blocks);
-    for b in 0..num_blocks {
-        let a_vals: Vec<f64> = round_walls
-            .iter()
-            .filter(|(blk, _, pub4k, _)| *blk == b && !*pub4k)
-            .map(|(_, _, _, ms)| *ms)
-            .collect();
-        let b_vals: Vec<f64> = round_walls
-            .iter()
-            .filter(|(blk, _, pub4k, _)| *blk == b && *pub4k)
-            .map(|(_, _, _, ms)| *ms)
-            .collect();
-        let a_mean = mean(&a_vals);
-        let b_mean = mean(&b_vals);
-        let ratio = a_mean / b_mean;
-        block_ratios.push(ratio);
-        blocks_json.push(json!({
-            "block": b,
-            "order": if b % 2 == 0 { "ABBA" } else { "BAAB" },
-            "a_mean_ms": a_mean,
-            "b_mean_ms": b_mean,
-            "ratio": ratio,
-            "delta_ms": a_mean - b_mean,
-        }));
-    }
-
-    let a_med = median(&arm_a_wall);
-    let b_med = median(&arm_b_wall);
-    let a_mean = mean(&arm_a_wall);
-    let b_mean = mean(&arm_b_wall);
-    let geo_block_ratio =
-        (block_ratios.iter().map(|r| r.ln()).sum::<f64>() / block_ratios.len() as f64).exp();
-    let positive_blocks = block_ratios.iter().filter(|&&r| r > 1.0).count();
-    let sign_agrees = positive_blocks == 0 || positive_blocks == num_blocks;
+    let gpu_summary = if gpu_samples.len() == cli.rounds {
+        Some(summarize_metric(cli.rounds, &gpu_samples))
+    } else {
+        None
+    };
+    let wall_summary = summarize_metric(cli.rounds, &wall_samples);
 
     emit(json!({
         "kind": "summary",
-        "pp": pp,
-        "rounds": rounds,
-        "arm_a_median_ms": a_med,
-        "arm_b_median_ms": b_med,
-        "arm_a_mean_ms": a_mean,
-        "arm_b_mean_ms": b_mean,
-        "arm_a_median_tok_s": pp as f64 * 1000.0 / a_med,
-        "arm_b_median_tok_s": pp as f64 * 1000.0 / b_med,
-        "median_ratio": a_med / b_med,
-        "mean_ratio": a_mean / b_mean,
-        "geo_block_ratio": geo_block_ratio,
-        "median_delta_ms": a_med - b_med,
-        "arm_a_spread_pct": spread_pct(&arm_a_wall),
-        "arm_b_spread_pct": spread_pct(&arm_b_wall),
-        "arm_a_gpu_median_ms": (!arm_a_gpu.is_empty()).then(|| median(&arm_a_gpu)),
-        "arm_b_gpu_median_ms": (!arm_b_gpu.is_empty()).then(|| median(&arm_b_gpu)),
-        "blocks": blocks_json,
-        "positive_blocks": positive_blocks,
-        "total_blocks": num_blocks,
-        "sign_agrees": sign_agrees,
+        "primary_metric": "gpu_ms",
+        "pp": cli.pp,
+        "rounds": cli.rounds,
+        "engram_mode": cli.engram_mode.as_str(),
+        "knobs": cli.knobs,
+        "gpu": gpu_summary,
+        "wall": wall_summary,
         "all_exact": true,
         "logit_hash": expected_hash,
     }));

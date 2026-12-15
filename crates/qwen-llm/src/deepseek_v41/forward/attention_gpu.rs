@@ -385,6 +385,9 @@ pub(super) struct Rows {
     arithmetic: RowsArithmetic,
     controls: Option<QueryControlView>,
     history: std::cell::Cell<Option<ced::HistoryRange>>,
+    /// Rows of the current chunk whose grouped F16 output_a input the wide PV
+    /// epilogue already stored (see `grouped_f16`); `finish_rows` consumes it.
+    producer_rows: std::cell::Cell<usize>,
 }
 
 impl Rows {
@@ -555,6 +558,7 @@ impl Rows {
             },
             controls,
             history: std::cell::Cell::new(None),
+            producer_rows: std::cell::Cell::new(0),
         };
         scratch.half_required = scratch.half.is_some();
         Ok(scratch)
@@ -650,7 +654,35 @@ impl Rows {
             arithmetic: RowsArithmetic::Packed,
             controls: Some(controls.clone()),
             history: std::cell::Cell::new(None),
+            producer_rows: std::cell::Cell::new(0),
         })
+    }
+
+    /// The grouped output_a input is only written by group_rows (F32) or the
+    /// PV epilogue (F16) and read by output_a, so the F32 backing doubles as
+    /// the F16 destination of the producer route: same bytes budget, no new
+    /// allocation. Shape is the one `HalfScratch::convert` returns.
+    fn grouped_f16(&self, c: &Config) -> Result<MetalTensor> {
+        let elements = c.heads * c.head_dim * self.rows;
+        op::require(
+            self.grouped_input.dtype == GgmlType::F32
+                && self.grouped_input.is_writable()
+                && elements.is_multiple_of(2)
+                && self.grouped_input.n_elements() >= elements as u64,
+            "grouped F16 alias backing",
+        )?;
+        let mut view = self
+            .grouped_input
+            .view_subrange(0, vec![(elements / 2) as u64]);
+        view.dtype = GgmlType::F16;
+        view.shape = vec![elements as u64];
+        Ok(view)
+    }
+
+    /// Geometry the producer epilogue's pair store and group mapping assume.
+    fn grouped_f16_geometry(&self, c: &Config) -> bool {
+        let width = c.heads * c.head_dim;
+        c.groups > 0 && width.is_multiple_of(c.groups) && (width / c.groups).is_multiple_of(2)
     }
 
     /// Half copy of the first `width * rows` elements of `x` when the
@@ -3160,27 +3192,39 @@ impl Workspace {
     ) -> Result<()> {
         let c = &self.config;
         let group_width = c.heads * c.head_dim / c.groups;
-        group_rows(
-            ctx,
-            enc,
-            &rows.query,
-            &rows.grouped_input,
-            group_width,
-            c.groups,
-            rows.rows,
-        )?;
-        // One half copy of the whole grouped input serves every group's
-        // output_a; the per-group views are the same offsets in halves.
         let output_a: Vec<&Linear<'_>> = w.output_a.iter().collect();
-        let grouped_half = rows
-            .half_input(
+        // The wide PV epilogue stored the grouped F16 rows for every row of
+        // the chunk: no F32 grouped copy exists, so every output_a must read
+        // halves, exactly as the convert route would give them.
+        let produced = rows.producer_rows.replace(0) == rows.rows
+            && rows.rows > 0
+            && rows.half.is_some()
+            && output_a
+                .iter()
+                .all(|w| w.tensor_rows_selected_with_arithmetic(rows.rows, rows.arithmetic));
+        let grouped_half = if produced {
+            Some(rows.grouped_f16(c)?)
+        } else {
+            group_rows(
+                ctx,
+                enc,
+                &rows.query,
+                &rows.grouped_input,
+                group_width,
+                c.groups,
+                rows.rows,
+            )?;
+            // One half copy of the whole grouped input serves every group's
+            // output_a; the per-group views are the same offsets in halves.
+            rows.half_input(
                 ctx,
                 enc,
                 &rows.grouped_input,
                 group_width * c.groups,
                 &output_a,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        };
         for (group, projection) in w.output_a.iter().enumerate() {
             let offset = (group * group_width * rows.rows) as u64;
             let shape = vec![group_width as u64, rows.rows as u64];

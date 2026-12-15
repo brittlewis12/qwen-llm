@@ -112,6 +112,7 @@ fn execute(
                 "publication-4k" => E::Publication4k(false),
                 "masked-reindex-mid" => E::MaskedReindexMid(false),
                 "attention-bundle" => E::AttentionBundle(false),
+                "producer-f16" => E::ProducerF16(false),
                 "masked-index-compact" => E::MaskedIndexCompact(false),
                 "radix-coalesce" => E::RadixCoalesce(false),
                 "index-radix" => E::IndexRadixCompose(false),
@@ -120,6 +121,7 @@ fn execute(
             "publication-4k" => E::Publication4k(true),
             "masked-reindex-mid" => E::MaskedReindexMid(true),
             "attention-bundle" => E::AttentionBundle(true),
+            "producer-f16" => E::ProducerF16(true),
             "masked-index-compact" => E::MaskedIndexCompact(true),
             "radix-coalesce" => E::RadixCoalesce(true),
             "index-radix" => E::IndexRadixCompose(true),
@@ -165,6 +167,7 @@ fn main() -> Result<()> {
                 | "publication-4k"
                 | "masked-reindex-mid"
                 | "attention-bundle"
+                | "producer-f16"
                 | "masked-index-compact"
                 | "radix-coalesce"
                 | "index-radix"

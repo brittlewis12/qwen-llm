@@ -169,6 +169,20 @@ fn pv_wide_enabled() -> bool {
     }
     pv_wide_env()
 }
+crate::env_flag!(
+    /// Let the wide PV epilogue also store the grouped F16 copy of the attention output that the output_a projections read, replacing the group_rows and F32-to-F16 convert dispatches (same F32 values, same round-to-nearest-even conversion; the F32 output is unchanged). Default off; `=1` enables it on the M5 Ultra wide PV path.
+    default_off producer_f16_env,
+    "QWEN_V41_PRODUCER_F16"
+);
+pub(super) fn producer_f16_enabled() -> bool {
+    #[cfg(feature = "perf-ablations")]
+    if let Some(super::super::PrefillExperiment::ProducerF16(enabled)) =
+        super::super::PREFILL_EXPERIMENT.with(|s| s.get())
+    {
+        return enabled;
+    }
+    producer_f16_env()
+}
 fn masked_reindex_mid_enabled() -> bool {
     #[cfg(feature = "perf-ablations")]
     if let Some(super::super::PrefillExperiment::MaskedReindexMid(enabled)) =
@@ -1746,6 +1760,7 @@ impl Workspace {
         rows: &Rows,
     ) -> Result<()> {
         metal::dispatch_profile_label("attention_tiles", Some(id));
+        rows.producer_rows.set(0);
         let tile = tile_rows();
         let mut first = 0;
         while first < rows.rows {
@@ -2008,8 +2023,22 @@ impl Workspace {
                 && (128..=4096).contains(&rows.rows)
                 && ctx.device_facts().name == "Apple M5 Ultra"
                 && pv_wide_enabled();
+            // The epilogue can also emit the grouped F16 output_a input. The
+            // tile only counts as produced once its dispatch is encoded.
+            let producer = wide
+                && producer_f16_enabled()
+                && rows.half.is_some()
+                && rows.grouped_f16_geometry(c);
             if wide {
-                let pso = tensor_pipeline(ctx, enc, "pv_tensor64_wide_rope")?;
+                let pso = tensor_pipeline(
+                    ctx,
+                    enc,
+                    if producer {
+                        "pv_tensor64_wide_rope_grouped"
+                    } else {
+                        "pv_tensor64_wide_rope"
+                    },
+                )?;
                 op::require(
                     pso.maxTotalThreadsPerThreadgroup() >= 512
                         && pso.staticThreadgroupMemoryLength()
@@ -2020,6 +2049,10 @@ impl Workspace {
                 enc.set_tensor(9, &self.constants[id].frequencies);
                 enc.set_tensor(10, &self.status);
                 enc.set_bytes(12, &((c.rope_dim / 2) as u32));
+                if producer {
+                    enc.set_tensor(13, &rows.grouped_f16(c)?);
+                    enc.set_bytes(14, &[first as u32, rows.rows as u32, 0, c.groups as u32]);
+                }
             } else if tensor64 {
                 tensor_pipeline(ctx, enc, "pv_tensor64")?;
             } else if tensor {
@@ -2046,6 +2079,9 @@ impl Workspace {
                 },
             );
             if wide {
+                if producer {
+                    rows.producer_rows.set(rows.producer_rows.get() + n);
+                }
                 return Ok(());
             }
             let pso = pipeline(ctx, enc, "normalize_rows")?;

@@ -94,3 +94,39 @@ Single continuous Metal lease hold (`with-metal-lease --task v41-pub4k --for 45m
 - **Valid-pair result (unbalanced `n=1`):** `pub=0` **`51,424.61 ms`** (`2,548.82 tok/s`, `68.329 GB`, `1,022` pageins) vs `pub=1` **`65,839.08 ms`** (`1,990.79 tok/s`, `68.105 GB`, `4` pageins) — ratio **`0.78107x`** (`-21.89%`, `-14.41 s`), **`0/1` positive**. Mean and geometric mean over the 1 valid pair are both `0.78107x`; no balanced multi-pair mean/geomean can be formed because Pairs 2–4 were invalid.
 - **Does the `~3.6 s / ~7%` expectation hold?** **No — not confirmed.** The single valid pair went strongly negative (`-14.41 s`, `-21.89%`) even with `100.0%` shard residency (`4` pageins on `pub=1`), matching Engram disk reads (`68.33` vs `68.11 GB`), and thermal `0/0/0`; host 1-minute load doubled during `pub=1` (`6.9 -> 13.0`) as `~/ghost` compilation/sweeps ramped up, and cannot be separated from any kernel/runtime effect with `n=1`.
 - **Why Pairs 2–4 lost shard residency despite `cat`:** `mincore` confirmed `100.0%` shard residency immediately after `cat` on all 8 arms, but residency dropped from `100.0%` to `25.5%` / `0.0%` **during the 60-second thermal settle before launch** (while `~/ghost` Rust/C++ builds and Node sweeps pushed host load from `9` to `55` and macOS reclaimed inactive file-backed UBC pages). Even under an exclusive 45-minute Metal lease, warming 155 GB of shards *before* a 60-second idle settle does not survive macOS page reclamation on this shared host; future runs should settle thermal *before* `cat`-warming the shards immediately prior to launch.
+
+## Stage 3: in-process interleaved `ABBA BAAB` cold root A/B (`v41_root_prefill_ab`)
+
+Added `perf-ablations`-only thread-local override `publication_4k_override()` / `publication_4k_scope()` (consulted before the latched `QWEN_V41_PUBLICATION_4K` env flag; non-`perf-ablations` builds unchanged), `DiskEngram::clear_row_cache()`, and `crates/qwen-llm/examples/v41_root_prefill_ab.rs` (`required-features = ["perf-ablations"]`). Built release on M5 Ultra at `e7dc70946` (`v41_root_prefill_ab` SHA256 `fbc182bdb7d20139ab61b791ec8fd95a889093b36d32619338c727a81edcc45a`).
+
+Protocol: load the model once (`shrinking_ced`, P4 4 GiB storage plan, `QWEN_V41_ENGRAM_ROW_CACHE_MB=0`, verified `nice=0`), pre-compile `compress_rows_exact`, fault the 155 GB backbone weights once with an untimed `pp4096` pass (`21.99 s`, `151.09 GB`, `141,112` pageins), then run 8 rounds in balanced `ABBA BAAB` order on fresh cold sessions (`synthetic_prompt_ids`, seed 1). Before every round: settle thermal `<=1` for 20 s (abort at `>=2`), purge the Engram companion in-process via `cache_probe::invalidate_file_cache` (`purge_pages_after == 0`), clear the in-process row cache, and verify bitwise endpoint logits (`blake3`) on every round. Held one `with-metal-lease --task v41-pub4k --for 45m` lease. Raw data: `metagross:~/qwen-runs/2026-12-14-v41-pub4k/inproc-pp49152.jsonl`.
+
+### `pp49152` (48K cold root, 8 rounds `ABBA BAAB`)
+
+| Round | Block (Order) | Arm (`pub4k`) | Wall ms (tok/s) | GPU ms | `Wall - GPU` ms | Disk read GB | Pageins | Thermal | Load 1m | Bitwise |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| 0 | 0 (`ABBA`) | A (`0`) | 29,709.95 (1,654.40) | 17,654.88 | 12,055.08 | 32.838 | 3 | 0->0 | 30.4->30.1 | exact |
+| 1 | 0 (`ABBA`) | B (`1`) | 31,278.07 (1,571.45) | 17,155.03 | 14,123.04 | 32.845 | 0 | 0->1 | 26.7->27.3 | exact |
+| 2 | 0 (`ABBA`) | B (`1`) | 27,443.31 (1,791.04) | 16,251.83 | 11,191.48 | 32.838 | 0 | 1->1 | 24.2->26.4 | exact |
+| 3 | 0 (`ABBA`) | A (`0`) | 32,718.65 (1,502.26) | 16,655.17 | 16,063.48 | 32.915 | 0 | 1->1 | 27.0->34.4 | exact |
+| 4 | 1 (`BAAB`) | B (`1`) | 36,193.49 (1,358.03) | 16,845.19 | 19,348.30 | 33.729 | 0 | 1->1 | 32.4->32.8 | exact |
+| 5 | 1 (`BAAB`) | A (`0`) | 34,965.29 (1,405.74) | 17,302.65 | 17,662.64 | 33.787 | 0 | 1->1 | 29.0->33.3 | exact |
+| 6 | 1 (`BAAB`) | A (`0`) | 32,828.80 (1,497.22) | 17,193.49 | 15,635.32 | 36.598 | 0 | 1->1 | 29.8->27.9 | exact |
+| 7 | 1 (`BAAB`) | B (`1`) | 32,930.46 (1,492.60) | 16,201.98 | 16,728.48 | 35.632 | 0 | 1->1 | 26.4->30.0 | exact |
+
+All 8 rounds produced the identical endpoint Blake3 hash `a18e9290c0adee9cfc2a1dc42743b8bec1e0e62a5e9b53e557c8fb49e53ef406`, `execution_shrinking_ced = true`, `thermal <= 1`, and `pageins = 0` on rounds 1–7 (`32.84–36.60 GB` Engram-only disk reads, confirming zero backbone weight eviction).
+
+### Stage 3 summary and noise-floor stop
+
+- **Per-arm wall medians & within-arm spread `(max - min) / median`:**
+  - Arm A (`pub=0`): median **`32,773.73 ms`** (`1,499.74 tok/s`), mean `32,555.68 ms`, range `29,710.0–34,965.3 ms`, spread **`16.04%`**.
+  - Arm B (`pub=1`): median **`32,104.27 ms`** (`1,531.01 tok/s`), mean `31,961.33 ms`, range `27,443.3–36,193.5 ms`, spread **`27.26%`**.
+- **Paired wall ratios by block (`A_mean / B_mean`):**
+  - Block 0 (`ABBA`): `31,214.30 / 29,360.69 ms` = **`1.06313x`** (`+1,853.6 ms`)
+  - Block 1 (`BAAB`): `33,897.05 / 34,561.98 ms` = **`0.98076x`** (`-664.9 ms`)
+  - Overall wall: median ratio **`1.02085x`** (`+669.5 ms`), mean ratio `1.01860x`, block geomean `1.02112x`; **`1/2` blocks positive** (sign does **not** agree on wall).
+- **GPU-time decomposition (clean signal underneath SSD/host noise):**
+  - Arm A `gpu_ms` median **`17,248.07 ms`** (range `16,655–17,655 ms`, spread `5.80%`); Arm B `gpu_ms` median **`16,548.51 ms`** (range `16,202–17,155 ms`, spread `5.76%`).
+  - GPU speedup: **`1.04227x` (`-699.6 ms`, `+4.23%`)**, with **`2/2` blocks positive** (Block 0: `17,155.0 / 16,703.4 ms = 1.0270x`; Block 1: `17,248.1 / 16,523.6 ms = 1.0438x`). This matches the Nov 12 isolated publication-chain reduction (`~167 ms/chunk × 4 late chunks = ~668 ms`).
+  - Meanwhile `wall_ms - gpu_ms` (exposed host + SSD read/decode of 33–37 GB purged cold Engram under host load `24–34`) swung from **`11.19 s` to `19.35 s` (`8.16 s` range)**, driving the `16–27%` within-arm wall spread.
+- **Early stop:** Because 48K within-arm wall spread (`16.04%` / `27.26%`) exceeded the `~3%` noise-floor threshold, the campaign stopped after `pp49152` without running `pp131072` per protocol.

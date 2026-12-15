@@ -855,7 +855,7 @@ fn engram_standard_codecs_gather_selected_rows_with_exact_strides() {
         );
         let p = plan(&g).unwrap();
         assert_eq!(p.bytes.disk_engram, payload.len() as u64);
-        let weights = ResidentWeights::load(&ctx, g).unwrap();
+        let mut weights = ResidentWeights::load(&ctx, g).unwrap();
         assert!(!weights.dense.keys().any(|key| key.contains("engram_embd")));
         let ids = [47, 0, 13, 1, 47];
         let actual = weights.engram.read_rows(0, &ids).unwrap();
@@ -889,6 +889,82 @@ fn engram_standard_codecs_gather_selected_rows_with_exact_strides() {
             );
         }
         assert!(weights.engram.decode_rows_batched(0, &[0, 48]).is_err());
+        // Direct parallel F_NOCACHE path must be bitwise identical to the
+        // baseline batched path on both cold/partial/warm cache states and
+        // preserve all bounds/layer errors.
+        let direct_warm = weights
+            .engram
+            .decode_rows_direct_parallel(0, &many)
+            .unwrap();
+        assert_eq!(direct_warm.len(), batched.len());
+        assert!(
+            direct_warm
+                .iter()
+                .zip(&batched)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{dtype:?} direct warm mismatch"
+        );
+        weights.engram.set_row_cache_bytes(0);
+        let direct_cold = weights
+            .engram
+            .decode_rows_direct_parallel(0, &many)
+            .unwrap();
+        assert!(
+            direct_cold
+                .iter()
+                .zip(&batched)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{dtype:?} direct cold mismatch"
+        );
+        // Partial cache hit: small cache holds subset of rows across calls.
+        weights.engram.set_row_cache_bytes(8 * 1024);
+        let _ = weights
+            .engram
+            .decode_rows_direct_parallel(0, &[0, 1, 2, 3])
+            .unwrap();
+        let direct_partial = weights
+            .engram
+            .decode_rows_direct_parallel(0, &many)
+            .unwrap();
+        assert!(
+            direct_partial
+                .iter()
+                .zip(&batched)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{dtype:?} direct partial mismatch"
+        );
+        assert!(
+            weights
+                .engram
+                .decode_rows_direct_parallel(0, &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            weights
+                .engram
+                .decode_rows_direct_parallel(0, &[0, 48])
+                .is_err()
+        );
+        assert!(
+            weights
+                .engram
+                .decode_rows_direct_parallel(0, &[u64::MAX])
+                .is_err()
+        );
+        assert!(weights.engram.decode_rows_direct_parallel(1, &[0]).is_err());
+        #[cfg(feature = "perf-ablations")]
+        {
+            let _guard = crate::env_flag::scope_bool("QWEN_V41_ENGRAM_DIRECT_IO", true);
+            let via_flag = weights.engram.decode_rows_batched(0, &many).unwrap();
+            assert!(
+                via_flag
+                    .iter()
+                    .zip(&batched)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{dtype:?} direct via env_flag scope mismatch"
+            );
+        }
         weights.engram.advise_rows(0, &[0, 47, 48, u64::MAX]);
         assert_eq!(weights.engram.decode_advised_rows(0, &ids).unwrap(), actual);
     }

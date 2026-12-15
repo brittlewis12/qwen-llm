@@ -204,6 +204,7 @@ pub struct DiskEngram {
     context: companion::TableContext,
     tables: BTreeMap<usize, TableView>,
     cache: Option<std::sync::Mutex<engram_cache::RowCache>>,
+    direct_files: std::sync::Mutex<BTreeMap<usize, Arc<crate::gguf::DirectShardFile>>>,
 }
 impl DiskEngram {
     pub fn new(gguf: Arc<GgufFile>) -> Result<Self, LoadError> {
@@ -227,6 +228,7 @@ impl DiskEngram {
                 .collect(),
             cache: (capacity > 0)
                 .then(|| std::sync::Mutex::new(engram_cache::RowCache::new(capacity))),
+            direct_files: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
     #[cfg(feature = "perf-ablations")]
@@ -379,7 +381,211 @@ impl DiskEngram {
     /// block reads slower than cached rows can (uncached rows are SSD round
     /// trips), read-ahead is queued for every remaining row at once.
     pub fn decode_rows_batched(&self, layer: usize, ids: &[u64]) -> Result<Vec<f32>, String> {
+        if direct_parallel_io_enabled() {
+            return self.decode_rows_direct_parallel(layer, ids);
+        }
         self.decode_rows_batched_with_policy(layer, ids, early_advice_enabled())
+    }
+    fn direct_shard(
+        &self,
+        shard_idx: usize,
+    ) -> Result<Arc<crate::gguf::DirectShardFile>, LoadError> {
+        let mut files = self
+            .direct_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = files.get(&shard_idx) {
+            return Ok(Arc::clone(existing));
+        }
+        let opened = Arc::new(self.source().open_direct_shard(shard_idx)?);
+        files.insert(shard_idx, Arc::clone(&opened));
+        Ok(opened)
+    }
+    /// Deduplicated, offset-sorted, multi-threaded aligned `F_NOCACHE` prefill
+    /// read path behind `QWEN_V41_ENGRAM_DIRECT_IO=1`. Delivers bitwise-identical
+    /// row bytes through the same codec while avoiding serial `F_RDADVISE`
+    /// stalls and UBC page-cache pollution.
+    pub(super) fn decode_rows_direct_parallel(
+        &self,
+        layer: usize,
+        ids: &[u64],
+    ) -> Result<Vec<f32>, String> {
+        self.revalidate_sources().map_err(|e| e.to_string())?;
+        let table = self
+            .tables
+            .get(&layer)
+            .ok_or_else(|| invalid("missing Engram layer").to_string())?;
+        if ids.iter().any(|&id| id >= table.row_count) {
+            return Err(invalid("Engram row outside table").to_string());
+        }
+        let t = &table.tensor;
+        let stride = row_stride(t).map_err(|e| e.to_string())?;
+        trace_read(layer, ids);
+        if ids.is_empty() {
+            self.revalidate_sources().map_err(|e| e.to_string())?;
+            return Ok(Vec::new());
+        }
+        if u32::try_from(ids.len()).is_err() {
+            return Err(invalid("Engram request exceeds u32 index range").to_string());
+        }
+
+        let active = crate::deepseek_v41::forward::profile::active();
+        let started = active.then(std::time::Instant::now);
+
+        // Sort (id, orig_pos) ascending so duplicate rows coalesce and disk
+        // reads proceed in ascending LBA/file-offset order.
+        let mut order: Vec<(u64, u32)> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i as u32))
+            .collect();
+        order.sort_unstable_by_key(|&(id, _)| id);
+
+        let mut unique_ids: Vec<u64> = Vec::with_capacity(order.len());
+        let mut orig_to_unique: Vec<u32> = vec![0u32; order.len()];
+        for &(id, orig) in &order {
+            if unique_ids.last() != Some(&id) {
+                unique_ids.push(id);
+            }
+            orig_to_unique[orig as usize] = (unique_ids.len() - 1) as u32;
+        }
+        drop(order);
+
+        let unique_count = unique_ids.len();
+        let mut unique_raw = Vec::new();
+        unique_raw
+            .try_reserve_exact(unique_count * stride)
+            .map_err(|e| format!("Engram packed allocation: {e}"))?;
+        unique_raw.resize(unique_count * stride, 0);
+
+        let mut misses: Vec<(u32, u64)> = Vec::new();
+        if let Some(cache) = &self.cache {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (u, &id) in unique_ids.iter().enumerate() {
+                let key = engram_cache::RowKey { layer, row: id };
+                if let Some(data) = guard.get(key) {
+                    if data.len() == stride {
+                        unique_raw[u * stride..(u + 1) * stride].copy_from_slice(data);
+                        continue;
+                    }
+                }
+                let offset = row_offset(table, stride, id).map_err(|e| e.to_string())?;
+                misses.push((u as u32, offset));
+            }
+        } else {
+            misses.reserve(unique_count);
+            for (u, &id) in unique_ids.iter().enumerate() {
+                let offset = row_offset(table, stride, id).map_err(|e| e.to_string())?;
+                misses.push((u as u32, offset));
+            }
+        }
+
+        let mut direct_io_bytes = 0u64;
+        if !misses.is_empty() {
+            let direct = self.direct_shard(t.shard_idx).map_err(|e| e.to_string())?;
+            if misses.len() == unique_count {
+                direct_io_bytes = parallel_direct_read(&direct, &misses, stride, &mut unique_raw)?;
+            } else {
+                let mut miss_raw = Vec::new();
+                miss_raw
+                    .try_reserve_exact(misses.len() * stride)
+                    .map_err(|e| format!("Engram miss buffer allocation: {e}"))?;
+                miss_raw.resize(misses.len() * stride, 0);
+                direct_io_bytes = parallel_direct_read(&direct, &misses, stride, &mut miss_raw)?;
+                for (m, &(u, _)) in misses.iter().enumerate() {
+                    let u = u as usize;
+                    unique_raw[u * stride..(u + 1) * stride]
+                        .copy_from_slice(&miss_raw[m * stride..(m + 1) * stride]);
+                }
+            }
+            if let Some(cache) = &self.cache {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for &(u, _) in &misses {
+                    let u = u as usize;
+                    let key = engram_cache::RowKey {
+                        layer,
+                        row: unique_ids[u],
+                    };
+                    guard.insert(key, &unique_raw[u * stride..(u + 1) * stride]);
+                }
+            }
+        }
+
+        let row = TensorDesc {
+            name: t.name.clone(),
+            shape: vec![ROW_WIDTH as u64, 1],
+            dtype: t.dtype,
+            shard_idx: t.shard_idx,
+            data_offset: 0,
+            n_bytes: stride as u64,
+        };
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(ids.len() * ROW_WIDTH)
+            .map_err(|e| format!("Engram output allocation: {e}"))?;
+        output.resize(ids.len() * ROW_WIDTH, 0.0);
+
+        let decode_parts =
+            (ids.len() / DIRECT_DECODE_ROWS_PER_THREAD).clamp(1, DIRECT_DECODE_THREADS);
+        let decode_chunk = ids.len().div_ceil(decode_parts);
+        let unique_raw_ref = &unique_raw;
+        let unique_ids_ref = &unique_ids;
+        let row_ref = &row;
+        let decode_res: Result<(), String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(decode_parts.saturating_sub(1));
+            let mut out_chunks = output.chunks_mut(decode_chunk * ROW_WIDTH);
+            let mut idx_chunks = orig_to_unique.chunks(decode_chunk);
+            let first_pair = out_chunks.next().zip(idx_chunks.next());
+            for (out_slice, idx_slice) in out_chunks.zip(idx_chunks) {
+                handles.push(scope.spawn(move || {
+                    decode_indexed_rows(
+                        row_ref,
+                        stride,
+                        unique_raw_ref,
+                        unique_ids_ref,
+                        idx_slice,
+                        out_slice,
+                    )
+                }));
+            }
+            let mut result = if let Some((out_slice, idx_slice)) = first_pair {
+                decode_indexed_rows(
+                    row_ref,
+                    stride,
+                    unique_raw_ref,
+                    unique_ids_ref,
+                    idx_slice,
+                    out_slice,
+                )
+            } else {
+                Ok(())
+            };
+            for handle in handles {
+                let worker = handle
+                    .join()
+                    .map_err(|_| "Engram decode worker panicked".to_string())?;
+                if result.is_ok() {
+                    result = worker;
+                }
+            }
+            result
+        });
+        decode_res?;
+
+        if let Some(started) = started {
+            crate::deepseek_v41::forward::profile::engram_read(
+                ids.len(),
+                (ids.len() as u64).saturating_mul(stride as u64),
+                direct_io_bytes,
+                started.elapsed(),
+            );
+        }
+        self.revalidate_sources().map_err(|e| e.to_string())?;
+        Ok(output)
     }
     pub(super) fn decode_rows_batched_with_policy(
         &self,
@@ -654,6 +860,100 @@ crate::env_flag!(
     default_on early_advice_enabled,
     "QWEN_V41_ENGRAM_EARLY_ADVISE"
 );
+
+crate::env_flag!(
+    /// Read batched prefill Engram rows using per-chunk deduplication,
+    /// ascending offset ordering, multi-threaded aligned F_NOCACHE direct
+    /// reads, and parallel dequantization. Default off; set to 1 to enable.
+    default_off direct_parallel_io_enabled,
+    "QWEN_V41_ENGRAM_DIRECT_IO"
+);
+
+const DIRECT_READ_THREADS: usize = 24;
+const DIRECT_ROWS_PER_THREAD: usize = 16;
+const DIRECT_DECODE_THREADS: usize = 16;
+const DIRECT_DECODE_ROWS_PER_THREAD: usize = 256;
+
+fn parallel_direct_read(
+    direct: &crate::gguf::DirectShardFile,
+    misses: &[(u32, u64)],
+    stride: usize,
+    raw_buf: &mut [u8],
+) -> Result<u64, String> {
+    let n = misses.len();
+    let parts = (n / DIRECT_ROWS_PER_THREAD).clamp(1, DIRECT_READ_THREADS);
+    let chunk = n.div_ceil(parts);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(parts.saturating_sub(1));
+        let mut miss_chunks = misses.chunks(chunk);
+        let mut raw_chunks = raw_buf.chunks_mut(chunk * stride);
+        let first_pair = miss_chunks.next().zip(raw_chunks.next());
+        for (miss_slice, raw_slice) in miss_chunks.zip(raw_chunks) {
+            handles.push(
+                scope.spawn(move || read_direct_slice(direct, miss_slice, stride, raw_slice)),
+            );
+        }
+        let mut total: Result<u64, String> = if let Some((miss_slice, raw_slice)) = first_pair {
+            read_direct_slice(direct, miss_slice, stride, raw_slice)
+        } else {
+            Ok(0)
+        };
+        for handle in handles {
+            let worker = handle
+                .join()
+                .map_err(|_| "Engram direct read worker panicked".to_string())?;
+            match (&mut total, worker) {
+                (Ok(sum), Ok(bytes)) => *sum = sum.saturating_add(bytes),
+                (Ok(_), Err(err)) => total = Err(err),
+                (Err(_), _) => {}
+            }
+        }
+        total
+    })
+}
+
+fn read_direct_slice(
+    direct: &crate::gguf::DirectShardFile,
+    misses: &[(u32, u64)],
+    stride: usize,
+    raw_slice: &mut [u8],
+) -> Result<u64, String> {
+    let mut reader = direct.reader();
+    let mut os_bytes = 0u64;
+    for (&(_, offset), dst) in misses.iter().zip(raw_slice.chunks_exact_mut(stride)) {
+        let n = reader
+            .read_exact_at(offset, dst)
+            .map_err(|e| e.to_string())?;
+        os_bytes = os_bytes.saturating_add(n);
+    }
+    Ok(os_bytes)
+}
+
+fn decode_indexed_rows(
+    row: &TensorDesc,
+    stride: usize,
+    unique_raw: &[u8],
+    unique_ids: &[u64],
+    orig_to_unique: &[u32],
+    output: &mut [f32],
+) -> Result<(), String> {
+    for (&u, destination) in orig_to_unique
+        .iter()
+        .zip(output.as_chunks_mut::<ROW_WIDTH>().0)
+    {
+        let u = u as usize;
+        let raw = &unique_raw[u * stride..(u + 1) * stride];
+        crate::codec::dequant_to_f32_in_place(row, raw, destination)
+            .map_err(|e| format!("Engram row decode {} {:?}: {e}", row.name, row.dtype))?;
+        if destination.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "non-finite Engram row: {} row {}",
+                row.name, unique_ids[u]
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// `QWEN_V41_ENGRAM_IO=serial` restores one blocking read per row with no
 /// read-ahead advice (A/B control).

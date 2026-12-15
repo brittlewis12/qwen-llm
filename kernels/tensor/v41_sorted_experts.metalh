@@ -150,7 +150,7 @@ inline void v41_iq_unit_fast(device const uchar *b, uint ib, threadgroup half *d
         float dl = d * (0.5f + float(scale)) * 0.25f;
         for (uint part = 0; part < 2; ++part) {
             uint word = uint(grid >> (part * 32));
-            float4 mag = float4(as_type<uchar4>(word));
+            float4 mag = float4(uint4(word, word >> 8, word >> 16, word >> 24) & 255);
             half4 value = half4(dl * mag);
             uint s = (signs >> (4 * part)) & 15;
             *(threadgroup half4 *)(dst + 8 * l + 4 * part) =

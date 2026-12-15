@@ -21,6 +21,18 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   - Stage 1 cross-process `qwen-bench suite` (`pp32768` control `1/3` positive, `1.020x`; `pp131072` default warmup runs 3×128K prefills/process and hit thermal 2 twice; `pp131072 --no-warmup` `2/3` positive, `1.0386x`, confounded by `222.8 GB` cold GGUF + Engram reads and ±13% order swing).
   - Stage 2 single warm-weight cross-process `pp131072 --no-warmup` valid pair (`68.33 / 68.11 GB` Engram-only reads, thermal `0/0/0`): `51,424.6 -> 65,839.1 ms` (**`0.78107x`**, `-14.41 s`, `0/1` positive while load doubled `6.9 -> 13.0`; Pairs 2–4 invalidated by `>80 GB` cold-weight reads after UBC reclaim during the 60 s settle).
 - **Verification:** `cargo fmt --check`, `scripts/check-contracts.sh`, and full `qwen-llm --lib` + `qwen-cli` suites pass on zekrom; `env_flag` override unit tests pass both with and without `--features perf-ablations`. [Full bench note](bench/2026-12-14-v41-publication-4k.md); raw captures at `metagross:~/qwen-runs/2026-12-14-v41-pub4k/`.
+## 2026-12-14 - V4.1 mHC Prefill: One-Pass Collapse+Norm and Folded Finite Check (`QWEN_V41_HC_COLLAPSE_NORM`, `QWEN_V41_HC_POST_FINITE`): Bitwise Exact, ~22-28 ms per 4K Root Chunk (1.43x on the Chain), Default Off
+
+- Same branch `perf/v41-producer-f16`; note `docs/bench/2026-12-14-v41-producer-f16.md` (stage 2).
+- Inventory of the 121 ms mHC ledger: projection (compute-bound tree) and the post (~0.9 TB/s) left alone; collapse -> store
+  -> rms norm fused into one pass (no collapsed intermediate, same per-thread elements and sum order) and the attention
+  `finite` pass folded into the post.
+- Exact: logits, full snapshot payload and next teacher step identical, flag 0 vs both flags, cold root 0..49152 and the
+  4K pruned chunk at 40960; plus GPU unit tests bitwise vs the unfused chains.
+- Isolated (dispatch census, nice 0, thermal <= 1 per cell, warmup + 3 pairs): cold-root chunk 94.30 -> 65.92 ms (1.430x,
+  -28.4 ms; collapse+norm+finite alone saves ~22-23 ms), 40-layer pruned chunk 173.53 -> 135.37 ms (1.282x, -38.2 ms).
+  The unchanged post kernel adds +-5 ms of run-to-run noise. No native walls by instruction.
+
 ## 2026-12-14 - V4.1 Producer-Written Grouped F16 (`QWEN_V41_PRODUCER_F16`): Bitwise Exact, 1.187x on the Affected Chain, Stage Gate (1.25x) Not Met, Default Off
 
 - Branch `perf/v41-producer-f16` (base `1a431ba84`), M5 Ultra, file A, `shrinking_ced`.

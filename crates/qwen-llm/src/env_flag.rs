@@ -274,6 +274,13 @@ mod override_state {
         }
     }
 
+    pub fn snapshot() -> Vec<(String, bool)> {
+        if COUNT.with(Cell::get) == 0 {
+            return Vec::new();
+        }
+        OVERRIDES.with(|map| map.borrow().iter().map(|(k, &v)| (k.clone(), v)).collect())
+    }
+
     pub fn scope_bool(name: impl Into<String>, enabled: bool) -> ScopeGuard {
         scope_bools([(name.into(), enabled)])
     }
@@ -313,6 +320,13 @@ pub fn override_bool(name: &str) -> Option<bool> {
 #[inline(always)]
 pub const fn override_bool(_name: &str) -> Option<bool> {
     None
+}
+
+/// Snapshot the current thread's active boolean overrides so scoped worker
+/// threads spawned during a profiled or A/B forward pass can inherit them.
+#[cfg(feature = "perf-ablations")]
+pub fn snapshot_overrides() -> Vec<(String, bool)> {
+    override_state::snapshot()
 }
 
 /// Scope a thread-local override for any boolean `env_flag!` knob by name
@@ -499,5 +513,25 @@ mod tests {
     fn env_flag_attributed_accessor_behaves_like_unattributed_accessor() {
         assert_eq!(attributed_flag(), un_attributed_flag());
         assert!(!attributed_flag());
+    }
+
+    #[cfg(feature = "perf-ablations")]
+    #[test]
+    fn snapshot_overrides_propagates_to_scoped_worker_thread() {
+        let _guard = scope_bool("QWEN_TEST_UNATTRIBUTED_FLAG", true);
+        let snap = snapshot_overrides();
+        assert!(
+            snap.iter()
+                .any(|(k, v)| k == "QWEN_TEST_UNATTRIBUTED_FLAG" && *v)
+        );
+        let seen = std::thread::scope(|s| {
+            s.spawn(move || {
+                let _child = scope_bools(snap);
+                un_attributed_flag()
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(seen);
     }
 }

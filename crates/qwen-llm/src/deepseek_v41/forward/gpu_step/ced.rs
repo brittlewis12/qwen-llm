@@ -844,7 +844,11 @@ impl Workspace {
             let (late_tx, rx) = std::sync::mpsc::channel();
             let engram_rows = &model.engram_rows;
             let layers = engram_layers.clone();
+            #[cfg(feature = "perf-ablations")]
+            let env_overrides = crate::env_flag::snapshot_overrides();
             scope.spawn(move || {
+                #[cfg(feature = "perf-ablations")]
+                let _env_guard = crate::env_flag::scope_bools(env_overrides);
                 for layer in layers {
                     let values = engram_rows.decode_tokens(layer, hashes);
                     if late_tx.send((layer, values)).is_err() {
@@ -1077,7 +1081,11 @@ impl Workspace {
         let next = next_hashes.map(|next_hashes| {
             let engram_rows = &model.engram_rows;
             let layers = engram_layers;
+            #[cfg(feature = "perf-ablations")]
+            let env_overrides = crate::env_flag::snapshot_overrides();
             scope.spawn(move || {
+                #[cfg(feature = "perf-ablations")]
+                let _env_guard = crate::env_flag::scope_bools(env_overrides);
                 let mut values = Vec::with_capacity(layers.len());
                 for layer in layers {
                     values.push((layer, engram_rows.decode_tokens(layer, next_hashes)));

@@ -68,6 +68,7 @@ struct State {
     consumed: Vec<u32>,
     poisoned: bool,
     unready: bool,
+    spike: Option<usize>,
 }
 struct Run {
     state: State,
@@ -92,6 +93,7 @@ struct Fake {
     prefills: Vec<usize>,
     reserves: Vec<u64>,
     commits: Vec<Vec<u32>>,
+    generations: Vec<Vec<i32>>,
     refuse: usize,
     fail: usize,
     clock: Option<Instant>,
@@ -105,7 +107,7 @@ struct Fake {
 }
 fn logits(s: &State) -> Vec<f32> {
     let mut v = vec![-100.; 256];
-    v[b'a' as usize + s.consumed.len() % 26] = 100.;
+    v[s.spike.unwrap_or(b'a' as usize + s.consumed.len() % 26)] = 100.;
     v
 }
 impl Runtime for Fake {
@@ -394,6 +396,7 @@ impl Runtime for Fake {
         );
         self.sampler_draws.push(r.sampler.draws());
         self.commits.push(r.state.consumed);
+        self.generations.push(g.tokens.clone());
         Ok(GenerationOutcome {
             end: GenerationEnd::TokenLimit,
             usage: Usage {
@@ -465,9 +468,20 @@ fn submit(
     credit: bool,
     reserve: u64,
 ) -> (Rc<RefCell<Seen>>, Arc<AtomicBool>) {
+    submit_max(d, prompt, 8, credit, reserve)
+}
+fn submit_max(
+    d: &mut Driver<Run>,
+    prompt: usize,
+    max_output_tokens: usize,
+    credit: bool,
+    reserve: u64,
+) -> (Rc<RefCell<Seen>>, Arc<AtomicBool>) {
     let profile = RequestProfile::test_qwen();
     let request = profile
-        .parse(&serde_json::json!({"model":"test","input":"x","max_output_tokens":8}))
+        .parse(
+            &serde_json::json!({"model":"test","input":"x","max_output_tokens":max_output_tokens}),
+        )
         .unwrap();
     let p = PreparedResponse {
         validated: profile.validate(request).unwrap(),
@@ -589,6 +603,39 @@ fn pooled_sampling_matches_agent_temperature_rng() {
     assert_eq!(pooled.1, serial.1);
     assert_eq!(pooled.2, serial.2);
     assert!(serial.1.iter().all(|&draws| draws > 0));
+}
+
+#[test]
+fn pooled_sampling_consumes_presampled_survivor_before_feedback_burst() {
+    let sampling = Some(SamplingConfig {
+        temperature: 1.,
+        top_k: 0,
+        top_p: 1.,
+        min_p: 0.,
+        seed: 42,
+    });
+    let mut d = Driver::new(2).with_sample_workers(1).unwrap();
+    let mut e = Fake {
+        sampling,
+        feedback_bursts: true,
+        ..Fake::default()
+    };
+    // The longer request is index 0; the shorter index 1 retires first in the
+    // shared decode round, leaving index 0 alone with its presampled token.
+    let survivor = submit_max(&mut d, 5, 8, true, 100);
+    let shorter = submit_max(&mut d, 3, 2, true, 100);
+    d.pump(&mut e);
+    d.pump(&mut e);
+    assert_eq!(d.active.len(), 2);
+    // Make the survivor's presampled draw a stop token.
+    d.active[0].run.as_mut().unwrap().state.spike = Some(0);
+    d.pump(&mut e);
+    assert_eq!(e.generations, vec![vec![97, 98], vec![97, 0]]);
+    assert_eq!(e.commits, vec![vec![97], vec![97]]);
+    assert_eq!(e.sampler_draws, vec![2, 2]);
+    assert_eq!(e.bursts, 0);
+    assert!(survivor.0.borrow().terminal.as_ref().unwrap().is_ok());
+    assert!(shorter.0.borrow().terminal.as_ref().unwrap().is_ok());
 }
 
 #[test]

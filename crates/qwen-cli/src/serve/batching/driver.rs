@@ -304,7 +304,9 @@ impl<R> Driver<R> {
                 crate::serve::output_memory::size_overflow("batch transport").into(),
             );
         };
-        let lone = self.active.len() == 1 && self.pending.is_empty();
+        // A token already drawn by pooled or device sampling must be consumed
+        // before a singleton burst may start its own sampling.
+        let lone = presampled.is_none() && self.active.len() == 1 && self.pending.is_empty();
         let a = &mut self.active[index];
         let _lifecycle = a.sink.lifecycle().enter();
         let run = a.run.as_mut().expect("decoding run");

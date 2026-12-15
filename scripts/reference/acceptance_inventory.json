@@ -6349,6 +6349,13 @@
     "reason": "Scripted batch members at GLM's released temperature-1/nucleus-0.95 settings compare pooled and owner sampling by tokens, RNG draw counts and step schedule; no Metal context, model or network."
   },
   {
+    "target": "qwen",
+    "name": "serve::batching::driver::tests::pooled_sampling_consumes_presampled_survivor_before_feedback_burst",
+    "class": "cpu",
+    "ignored": false,
+    "reason": "Scripted sampled batch where the shorter member retires first: the surviving member consumes its presampled stop token with the expected token stream and RNG draw count instead of starting a singleton burst; no Metal context, model or network."
+  },
+  {
     "target": "lib",
     "name": "deepseek_v41::forward::attention_gpu::tests::score_keys::score_keys_timing",
     "class": "timing",

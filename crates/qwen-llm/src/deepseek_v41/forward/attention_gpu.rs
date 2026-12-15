@@ -10,8 +10,6 @@ mod query_batch;
 pub(super) use ced::{
     GlobalKvMode, PublicationRows, QueryControlView, QueryControls, SeedRows, ced_group_cpu_bytes,
 };
-#[cfg(feature = "perf-ablations")]
-pub use query_batch::{publication_4k_override, publication_4k_scope};
 #[cfg(test)]
 pub(super) use query_batch::{with_f32_attention, with_old_host_loop};
 #[cfg(test)]

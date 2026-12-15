@@ -338,18 +338,33 @@ fn publication_policy_keeps_full_and_ced_on_the_same_pruned_row_geometry() {
     }
     #[cfg(feature = "perf-ablations")]
     {
-        assert_eq!(publication_4k_override(), None);
+        assert_eq!(
+            crate::env_flag::override_bool("QWEN_V41_PUBLICATION_4K"),
+            None
+        );
         {
-            let _on = publication_4k_scope(true);
-            assert_eq!(publication_4k_override(), Some(true));
+            let _on = crate::env_flag::scope_bool("QWEN_V41_PUBLICATION_4K", true);
+            assert_eq!(
+                crate::env_flag::override_bool("QWEN_V41_PUBLICATION_4K"),
+                Some(true)
+            );
             assert_eq!(publication_4k_enabled(), metal::bf16_split_k_enabled());
             {
-                let _off = publication_4k_scope(false);
-                assert_eq!(publication_4k_override(), Some(false));
+                let _off = crate::env_flag::scope_bool("QWEN_V41_PUBLICATION_4K", false);
+                assert_eq!(
+                    crate::env_flag::override_bool("QWEN_V41_PUBLICATION_4K"),
+                    Some(false)
+                );
                 assert!(!publication_4k_enabled());
             }
-            assert_eq!(publication_4k_override(), Some(true));
+            assert_eq!(
+                crate::env_flag::override_bool("QWEN_V41_PUBLICATION_4K"),
+                Some(true)
+            );
         }
-        assert_eq!(publication_4k_override(), None);
+        assert_eq!(
+            crate::env_flag::override_bool("QWEN_V41_PUBLICATION_4K"),
+            None
+        );
     }
 }

@@ -185,35 +185,7 @@ crate::env_flag!(
     "QWEN_V41_PUBLICATION_4K"
 );
 
-#[cfg(feature = "perf-ablations")]
-thread_local! {
-    static PUBLICATION_4K_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(feature = "perf-ablations")]
-pub fn publication_4k_override() -> Option<bool> {
-    PUBLICATION_4K_OVERRIDE.with(std::cell::Cell::get)
-}
-
-#[cfg(feature = "perf-ablations")]
-pub fn publication_4k_scope(enabled: bool) -> impl Drop {
-    struct Scope(Option<bool>, std::marker::PhantomData<std::rc::Rc<()>>);
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            PUBLICATION_4K_OVERRIDE.with(|v| v.set(self.0));
-        }
-    }
-    Scope(
-        PUBLICATION_4K_OVERRIDE.with(|v| v.replace(Some(enabled))),
-        std::marker::PhantomData,
-    )
-}
-
 pub(super) fn publication_4k_enabled() -> bool {
-    #[cfg(feature = "perf-ablations")]
-    if let Some(enabled) = publication_4k_override() {
-        return enabled && metal::bf16_split_k_enabled();
-    }
     #[cfg(feature = "perf-ablations")]
     if let Some(super::super::PrefillExperiment::Publication4k(enabled)) =
         super::super::PREFILL_EXPERIMENT.with(|s| s.get())

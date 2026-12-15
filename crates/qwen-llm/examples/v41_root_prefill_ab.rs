@@ -18,11 +18,10 @@ use anyhow::{Context, Result, bail, ensure};
 use qwen_llm::{
     cache_probe,
     deepseek_v41::{
-        forward::{
-            Forward, PrefillExecution, plan_cold_prefill_with_target, profile, publication_4k_scope,
-        },
+        forward::{Forward, PrefillExecution, plan_cold_prefill_with_target, profile},
         gguf::ResidentWeights,
     },
+    env_flag,
     gguf::GgufFile,
     metal::MetalContext,
 };
@@ -344,7 +343,7 @@ fn main() -> Result<()> {
         let load_before = load_avg_1m();
 
         let (logits, prefill_report, wall_ms, prof_report) = {
-            let _pub_guard = publication_4k_scope(pub4k);
+            let _pub_guard = env_flag::scope_bool("QWEN_V41_PUBLICATION_4K", pub4k);
             let scope = profile::Scope::begin().map_err(anyhow::Error::msg)?;
             let t0 = Instant::now();
             let (logits, prefill_report) = forward.prefill_with_execution(

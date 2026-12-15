@@ -228,6 +228,111 @@ pub const fn any_perf_ablation_enabled_with_prefixes_and_suffixes(
     false
 }
 
+#[cfg(feature = "perf-ablations")]
+mod override_state {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        marker::PhantomData,
+        rc::Rc,
+    };
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+        static OVERRIDES: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    }
+
+    #[inline]
+    pub fn get(name: &str) -> Option<bool> {
+        if COUNT.with(Cell::get) == 0 {
+            return None;
+        }
+        OVERRIDES.with(|map| map.borrow().get(name).copied())
+    }
+
+    pub struct ScopeGuard {
+        saved: Vec<(String, Option<bool>)>,
+        _not_send: PhantomData<Rc<()>>,
+    }
+
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            OVERRIDES.with(|map| {
+                let mut map = map.borrow_mut();
+                for (name, prev) in self.saved.drain(..).rev() {
+                    match prev {
+                        Some(v) => {
+                            map.insert(name, v);
+                        }
+                        None => {
+                            map.remove(&name);
+                        }
+                    }
+                    COUNT.with(|c| c.set(c.get().saturating_sub(1)));
+                }
+            });
+        }
+    }
+
+    pub fn scope_bool(name: impl Into<String>, enabled: bool) -> ScopeGuard {
+        scope_bools([(name.into(), enabled)])
+    }
+
+    pub fn scope_bools<I, S>(entries: I) -> ScopeGuard
+    where
+        I: IntoIterator<Item = (S, bool)>,
+        S: Into<String>,
+    {
+        let mut saved = Vec::new();
+        OVERRIDES.with(|map| {
+            let mut map = map.borrow_mut();
+            for (name, enabled) in entries {
+                let key = name.into();
+                let prev = map.insert(key.clone(), enabled);
+                saved.push((key, prev));
+                COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+        ScopeGuard {
+            saved,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+/// Thread-local boolean override consulted before the latched `OnceLock` in
+/// `env_flag!` accessors. Active only under `--features perf-ablations`.
+#[cfg(feature = "perf-ablations")]
+#[inline]
+pub fn override_bool(name: &str) -> Option<bool> {
+    override_state::get(name)
+}
+
+/// Production build stub: constant `None`, compiled out completely.
+#[cfg(not(feature = "perf-ablations"))]
+#[inline(always)]
+pub const fn override_bool(_name: &str) -> Option<bool> {
+    None
+}
+
+/// Scope a thread-local override for any boolean `env_flag!` knob by name
+/// (perf-ablations builds only). Restores the prior override on drop.
+#[cfg(feature = "perf-ablations")]
+pub fn scope_bool(name: impl Into<String>, enabled: bool) -> impl Drop {
+    override_state::scope_bool(name, enabled)
+}
+
+/// Scope thread-local overrides for one or more boolean `env_flag!` knobs by
+/// name (perf-ablations builds only). Restores all prior overrides on drop.
+#[cfg(feature = "perf-ablations")]
+pub fn scope_bools<I, S>(entries: I) -> impl Drop
+where
+    I: IntoIterator<Item = (S, bool)>,
+    S: Into<String>,
+{
+    override_state::scope_bools(entries)
+}
+
 /// Declare a cached env-flag accessor function. New declarations should carry
 /// a doc line inside the invocation stating the setting's observable behavior.
 ///
@@ -237,14 +342,19 @@ pub const fn any_perf_ablation_enabled_with_prefixes_and_suffixes(
 /// ```
 ///
 /// Expands to a `fn $name() -> bool` backed by a private `OnceLock<bool>`,
-/// byte-for-byte equivalent to the hand-rolled blocks it replaces. The
-/// polarity keyword is load-bearing documentation: it is now impossible to
-/// read a flag declaration without learning its default.
+/// byte-for-byte equivalent to the hand-rolled blocks it replaces. Under
+/// `--features perf-ablations`, `env_flag::override_bool($env)` is consulted
+/// before the latched `OnceLock` so in-process A/B harnesses can toggle any
+/// boolean knob via `env_flag::scope_bool` / `env_flag::scope_bools`. In
+/// production builds, `override_bool` is `const fn -> None` and compiles away.
 #[macro_export]
 macro_rules! env_flag {
     ($(#[$meta:meta])* default_on $fn_name:ident, $env:literal) => {
         $(#[$meta])*
         fn $fn_name() -> bool {
+            if let Some(enabled) = $crate::env_flag::override_bool($env) {
+                return enabled;
+            }
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ENABLED.get_or_init(|| $crate::env_flag::read_default_on($env))
         }
@@ -252,6 +362,9 @@ macro_rules! env_flag {
     ($(#[$meta:meta])* default_off $fn_name:ident, $env:literal) => {
         $(#[$meta])*
         fn $fn_name() -> bool {
+            if let Some(enabled) = $crate::env_flag::override_bool($env) {
+                return enabled;
+            }
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ENABLED.get_or_init(|| $crate::env_flag::read_default_off($env))
         }
@@ -294,6 +407,43 @@ mod tests {
         default_off attributed_flag,
         "QWEN_TEST_ATTRIBUTED_FLAG"
     );
+    crate::env_flag!(
+        /// Returns true while its test environment variable is unset.
+        default_on default_on_test_flag,
+        "QWEN_TEST_DEFAULT_ON_FLAG"
+    );
+
+    #[test]
+    fn env_flag_override_respects_feature_gate() {
+        // Latch both OnceLocks first so the override test proves precedence
+        // over already-latched environment values.
+        assert!(!un_attributed_flag());
+        assert!(default_on_test_flag());
+        assert_eq!(override_bool("QWEN_TEST_UNATTRIBUTED_FLAG"), None);
+
+        #[cfg(feature = "perf-ablations")]
+        {
+            {
+                let _on = scope_bool("QWEN_TEST_UNATTRIBUTED_FLAG", true);
+                assert_eq!(override_bool("QWEN_TEST_UNATTRIBUTED_FLAG"), Some(true));
+                assert!(un_attributed_flag());
+                assert!(default_on_test_flag());
+                {
+                    let _nested = scope_bools([
+                        ("QWEN_TEST_UNATTRIBUTED_FLAG", false),
+                        ("QWEN_TEST_DEFAULT_ON_FLAG", false),
+                    ]);
+                    assert!(!un_attributed_flag());
+                    assert!(!default_on_test_flag());
+                }
+                assert!(un_attributed_flag());
+                assert!(default_on_test_flag());
+            }
+            assert_eq!(override_bool("QWEN_TEST_UNATTRIBUTED_FLAG"), None);
+            assert!(!un_attributed_flag());
+            assert!(default_on_test_flag());
+        }
+    }
     #[test]
     fn startup_check_refuses_listed_variables_from_injected_environment() {
         let decode_route = PERF_ABLATION_ENV[6];

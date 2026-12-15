@@ -308,6 +308,18 @@ fn controlled_f32_attention_census_proves_both_pv_routes_and_matching_allocation
 
 #[test]
 fn publication_policy_keeps_full_and_ced_on_the_same_pruned_row_geometry() {
+    assert!(publication_row_geometry(
+        false, true, true, 32768, 4096, true, true
+    ));
+    assert!(!publication_row_geometry(
+        false, true, true, 32768, 4095, true, true
+    ));
+    assert!(!publication_row_geometry(
+        false, true, true, 32768, 4096, false, true
+    ));
+    assert!(!publication_row_geometry(
+        false, true, false, 32768, 4096, true, true
+    ));
     for (unpruned, long, m5, start, rows, enabled, expected) in [
         (true, false, false, 0, 4096, false, true),
         (false, true, true, 16384, 2048, true, false),
@@ -320,7 +332,7 @@ fn publication_policy_keeps_full_and_ced_on_the_same_pruned_row_geometry() {
         (false, true, true, 32768, 1024, false, false),
     ] {
         assert_eq!(
-            publication_row_geometry(unpruned, long, m5, start, rows, enabled),
+            publication_row_geometry(unpruned, long, m5, start, rows, enabled, false),
             expected
         );
     }

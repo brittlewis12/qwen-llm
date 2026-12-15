@@ -350,93 +350,96 @@ fn compress_rows_batches_pool_key_rope_and_stores() {
         let comp_norm_t = upload(&comp_norm);
         let key_norm_t = upload(&key_norm);
         let freq_t = upload(&freq);
-        let out_latent = tensor(&ctx, (group0 + groups) * head_dim, GgmlType::F32).unwrap();
-        let out_key = tensor(&ctx, (group0 + groups) * index_dim, GgmlType::F32).unwrap();
-        execute(&ctx, |enc| {
-            compress_publish_rows(
-                &ctx,
-                enc,
-                &value_t,
-                &gate_t,
-                &comp_norm_t,
-                &key_w,
-                &key_norm_t,
-                &freq_t,
-                &out_key,
-                &out_latent,
-                0,
-                group0,
-                groups,
-                ratio,
-                pairs,
-                eps,
-            )
-            .unwrap();
-        });
-        let actual_latent =
-            &f32_slice(&out_latent).unwrap()[group0 * head_dim..(group0 + groups) * head_dim];
-        let actual_key =
-            &f32_slice(&out_key).unwrap()[group0 * index_dim..(group0 + groups) * index_dim];
-        let mut want_latent = vec![0.0f32; groups * head_dim];
-        let mut want_key = vec![0.0f32; groups * index_dim];
-        for g in 0..groups {
-            let base = g * ratio;
-            let mut latent = vec![0.0f32; head_dim];
-            if ratio == 2 {
-                for d in 0..head_dim {
-                    let s0 = gate[base * head_dim + d];
-                    let s1 = gate[(base + 1) * head_dim + d];
-                    let m = s0.max(s1);
-                    let e0 = (s0 - m).exp();
-                    let e1 = (s1 - m).exp();
-                    let den = e0 + e1;
-                    latent[d] = value[base * head_dim + d] * (e0 / den)
-                        + value[(base + 1) * head_dim + d] * (e1 / den);
+        for exact in [false, true] {
+            let out_latent = tensor(&ctx, (group0 + groups) * head_dim, GgmlType::F32).unwrap();
+            let out_key = tensor(&ctx, (group0 + groups) * index_dim, GgmlType::F32).unwrap();
+            execute(&ctx, |enc| {
+                compress_publish_rows(
+                    &ctx,
+                    enc,
+                    &value_t,
+                    &gate_t,
+                    &comp_norm_t,
+                    &key_w,
+                    &key_norm_t,
+                    &freq_t,
+                    &out_key,
+                    &out_latent,
+                    0,
+                    group0,
+                    groups,
+                    ratio,
+                    pairs,
+                    eps,
+                    exact,
+                )
+                .unwrap();
+            });
+            let actual_latent =
+                &f32_slice(&out_latent).unwrap()[group0 * head_dim..(group0 + groups) * head_dim];
+            let actual_key =
+                &f32_slice(&out_key).unwrap()[group0 * index_dim..(group0 + groups) * index_dim];
+            let mut want_latent = vec![0.0f32; groups * head_dim];
+            let mut want_key = vec![0.0f32; groups * index_dim];
+            for g in 0..groups {
+                let base = g * ratio;
+                let mut latent = vec![0.0f32; head_dim];
+                if ratio == 2 {
+                    for d in 0..head_dim {
+                        let s0 = gate[base * head_dim + d];
+                        let s1 = gate[(base + 1) * head_dim + d];
+                        let m = s0.max(s1);
+                        let e0 = (s0 - m).exp();
+                        let e1 = (s1 - m).exp();
+                        let den = e0 + e1;
+                        latent[d] = value[base * head_dim + d] * (e0 / den)
+                            + value[(base + 1) * head_dim + d] * (e1 / den);
+                    }
+                } else {
+                    latent.copy_from_slice(&value[base * head_dim..(base + 1) * head_dim]);
                 }
-            } else {
-                latent.copy_from_slice(&value[base * head_dim..(base + 1) * head_dim]);
-            }
-            let sumsq: f32 = latent.iter().map(|x| x * x).sum();
-            let scale = (sumsq / head_dim as f32 + eps).sqrt().recip();
-            for d in 0..head_dim {
-                latent[d] = (latent[d] * scale) * comp_norm[d];
-            }
-            let mut key = vec![0.0f32; index_dim];
-            for out in 0..index_dim {
-                let mut sum = 0.0f32;
+                let sumsq: f32 = latent.iter().map(|x| x * x).sum();
+                let scale = (sumsq / head_dim as f32 + eps).sqrt().recip();
                 for d in 0..head_dim {
-                    let w = f32::from_bits((key_bits[out * head_dim + d] as u32) << 16);
-                    sum += w * latent[d];
+                    latent[d] = (latent[d] * scale) * comp_norm[d];
                 }
-                key[out] = sum;
+                let mut key = vec![0.0f32; index_dim];
+                for out in 0..index_dim {
+                    let mut sum = 0.0f32;
+                    for d in 0..head_dim {
+                        let w = f32::from_bits((key_bits[out * head_dim + d] as u32) << 16);
+                        sum += w * latent[d];
+                    }
+                    key[out] = sum;
+                }
+                let sumsq: f32 = key.iter().map(|x| x * x).sum();
+                let scale = (sumsq / index_dim as f32 + eps).sqrt().recip();
+                for d in 0..index_dim {
+                    key[d] = (key[d] * scale) * key_norm[d];
+                }
+                let position = (group0 + g) * ratio;
+                let mut rotated_latent = latent.clone();
+                for j in 0..pairs {
+                    let off = head_dim - 2 * pairs + 2 * j;
+                    let (s, c) = (position as f32 * freq[j]).sin_cos();
+                    let (u, v) = (latent[off], latent[off + 1]);
+                    rotated_latent[off] = u * c - v * s;
+                    rotated_latent[off + 1] = u * s + v * c;
+                }
+                let mut rotated_key = key.clone();
+                for j in 0..pairs {
+                    let off = index_dim - 2 * pairs + 2 * j;
+                    let (s, c) = (position as f32 * freq[j]).sin_cos();
+                    let (u, v) = (key[off], key[off + 1]);
+                    rotated_key[off] = u * c - v * s;
+                    rotated_key[off + 1] = u * s + v * c;
+                }
+                want_latent[g * head_dim..(g + 1) * head_dim].copy_from_slice(&rotated_latent);
+                want_key[g * index_dim..(g + 1) * index_dim].copy_from_slice(&rotated_key);
             }
-            let sumsq: f32 = key.iter().map(|x| x * x).sum();
-            let scale = (sumsq / index_dim as f32 + eps).sqrt().recip();
-            for d in 0..index_dim {
-                key[d] = (key[d] * scale) * key_norm[d];
-            }
-            let position = (group0 + g) * ratio;
-            let mut rotated_latent = latent.clone();
-            for j in 0..pairs {
-                let off = head_dim - 2 * pairs + 2 * j;
-                let (s, c) = (position as f32 * freq[j]).sin_cos();
-                let (u, v) = (latent[off], latent[off + 1]);
-                rotated_latent[off] = u * c - v * s;
-                rotated_latent[off + 1] = u * s + v * c;
-            }
-            let mut rotated_key = key.clone();
-            for j in 0..pairs {
-                let off = index_dim - 2 * pairs + 2 * j;
-                let (s, c) = (position as f32 * freq[j]).sin_cos();
-                let (u, v) = (key[off], key[off + 1]);
-                rotated_key[off] = u * c - v * s;
-                rotated_key[off + 1] = u * s + v * c;
-            }
-            want_latent[g * head_dim..(g + 1) * head_dim].copy_from_slice(&rotated_latent);
-            want_key[g * index_dim..(g + 1) * index_dim].copy_from_slice(&rotated_key);
+            close(actual_latent, &want_latent);
+            close(actual_key, &want_key);
         }
-        close(actual_latent, &want_latent);
-        close(actual_key, &want_key);
     }
 }
 

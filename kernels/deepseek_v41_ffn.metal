@@ -784,6 +784,54 @@ kernel void kernel_deepseek_v41_hc_projection_rows(
     }
 }
 
+// Prefill mHC collapse + weighted RMS norm for one row per threadgroup, in one
+// pass over the four residual streams. The collapsed values never leave
+// registers: each thread owns the same elements (i = tid + j * ntg) and sums
+// them in the same order as kernel_rms_norm_mul_rows_f32, with the collapse of
+// kernel_deepseek_v4_hc_collapse_batch (stream order, left to right) feeding
+// the sum of squares, so the result equals collapse -> store -> norm bitwise.
+// Launch with the rms-norm threadgroup width; n <= 8 * ntg.
+struct HcCollapseNormArgs { uint n; uint rows; float eps; };
+kernel void kernel_deepseek_v41_hc_collapse_norm_rows(
+    constant HcCollapseNormArgs &a [[buffer(0)]],
+    device const float *residual [[buffer(1)]],   // [rows, 4, n]
+    device const float *pre [[buffer(2)]],        // [rows, 4]
+    device const float *weight [[buffer(3)]],     // [n]
+    device float *y [[buffer(4)]],                // [rows, n]
+    threadgroup float *shmem [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]], uint tpitg [[thread_position_in_threadgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]], ushort tiisg [[thread_index_in_simdgroup]],
+    uint ntg [[threads_per_threadgroup]]) {
+    if (row >= a.rows) return;
+    device const float *r = residual + ulong(row) * 4ul * a.n;
+    device const float *gate = pre + ulong(row) * 4ul;
+    float collapsed[8];
+    float sumsq = 0.0f;
+    for (uint j = 0; j < 8; ++j) {
+        const uint i = tpitg + j * ntg;
+        if (i >= a.n) break;
+        float value = 0.0f;
+        for (uint source = 0; source < 4; ++source) {
+            value += r[source * a.n + i] * gate[source];
+        }
+        collapsed[j] = value;
+        sumsq += value * value;
+    }
+    sumsq = simd_sum(sumsq);
+    if (tiisg == 0) shmem[sgitg] = sumsq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumsq = (tiisg < (ntg + 31) / 32) ? shmem[tiisg] : 0.0f;
+    sumsq = simd_sum(sumsq);
+    const float mean = sumsq / float(a.n);
+    const float scale = rsqrt(mean + a.eps);
+    device float *out = y + ulong(row) * a.n;
+    for (uint j = 0; j < 8; ++j) {
+        const uint i = tpitg + j * ntg;
+        if (i >= a.n) break;
+        out[i] = (collapsed[j] * scale) * weight[i];
+    }
+}
+
 // Batched decode column copies: column c of the [n x cols] tensor `columns`
 // (each column contiguous) and the [n] vector bound at buffer 2 + c, for
 // cols <= 8 (unused slots may repeat a bound vector). 32-bit words are moved

@@ -365,6 +365,77 @@ pub fn encode_mhc4_collapse_rows(
     Ok(())
 }
 
+/// Collapse ([`encode_mhc4_collapse_rows`]) followed by the weighted RMS norm
+/// ([`encode_rms_norm_mul_rows_f32`]) in one pass over the residual, with no
+/// collapsed intermediate. Bitwise equal to the two dispatches (same elements
+/// per thread, same sum order). Returns `Ok(false)` without encoding when the
+/// geometry or the rms-norm threadgroup width cannot be matched.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mhc4_collapse_norm_rows(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    hidden: usize,
+    rows: usize,
+    residual: &MetalTensor,
+    pre: &MetalTensor,
+    weight: &MetalTensor,
+    eps: f32,
+    output: &MetalTensor,
+) -> Result<bool, MetalError> {
+    const K: &str = "mhc4_collapse_norm_rows";
+    require_serial(K, enc)?;
+    let (h, _) = residual_geometry(K, hidden)?;
+    let n = rows_u32(K, rows)?;
+    let r = rows as u64;
+    check_f32(K, residual, &[hidden as u64, 4, r], false, "residual")?;
+    check_f32(K, pre, &[4, r], false, "pre")?;
+    check_f32(K, weight, &[hidden as u64], false, "weight")?;
+    check_f32(K, output, &[hidden as u64, r], true, "output")?;
+    check_disjoint(
+        K,
+        output,
+        &[(residual, "residual"), (pre, "pre"), (weight, "weight")],
+    )?;
+    // The reduction tree is the baseline norm's: its threadgroup width, and
+    // eight elements per thread at most.
+    let baseline = ctx.pipeline("kernel_rms_norm_mul_rows_f32")?;
+    let pso = ctx.pipeline("kernel_deepseek_v41_hc_collapse_norm_rows")?;
+    let threads = baseline.maxTotalThreadsPerThreadgroup().min(1024);
+    if pso.maxTotalThreadsPerThreadgroup() < threads || hidden > 8 * threads {
+        return Ok(false);
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Args {
+        n: u32,
+        rows: u32,
+        eps: f32,
+    }
+    enc.set_pipeline(&pso);
+    enc.set_bytes(0, &Args { n: h, rows: n, eps });
+    enc.set_tensor(1, residual);
+    enc.set_tensor(2, pre);
+    enc.set_tensor(3, weight);
+    enc.set_tensor(4, output);
+    enc.set_threadgroup_memory(
+        0,
+        (threads.div_ceil(32) * std::mem::size_of::<f32>()).max(32),
+    );
+    enc.dispatch(
+        MTLSize {
+            width: rows,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: threads,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(true)
+}
+
 /// [`encode_mhc4_post`] for `rows` tokens; `output` must not alias `residual`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_mhc4_post_rows(

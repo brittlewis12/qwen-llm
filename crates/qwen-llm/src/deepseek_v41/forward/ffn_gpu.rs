@@ -1285,10 +1285,7 @@ impl Workspace {
             if tensor
                 && sorted_rows_geometry(c, n)
                 && layer.banks[0].dtype == layer.banks[1].dtype
-                && layer
-                    .banks
-                    .iter()
-                    .all(|b| metal::sorted_iq_supported(b.dtype))
+                && metal::sorted_banks_supported(layer.banks[0].dtype, layer.banks[2].dtype)
                 && !crate::half_telemetry::enabled()
                 && sorted_experts_enabled()
             {

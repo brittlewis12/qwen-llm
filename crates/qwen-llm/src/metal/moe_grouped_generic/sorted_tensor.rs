@@ -14,11 +14,31 @@ crate::env_flag!(
     "QWEN_V41_IQ_FAST_DECODE"
 );
 
+crate::env_flag!(
+    /// Admit Q3_K gate/up and Q3_K/IQ3_S/MXFP4 down banks into the V4.1 sorted expert path; off keeps the incumbent route.
+    default_off sorted_extended_enabled,
+    "QWEN_V41_SORTED_EXTENDED"
+);
+
 pub(crate) fn sorted_iq_supported(dtype: GgmlType) -> bool {
     matches!(
         dtype,
         GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS
     )
+}
+
+fn sorted_gu_supported(dtype: GgmlType) -> bool {
+    sorted_iq_supported(dtype) || dtype == GgmlType::Q3_K
+}
+
+fn sorted_down_supported(dtype: GgmlType) -> bool {
+    sorted_iq_supported(dtype)
+        || matches!(dtype, GgmlType::Q3_K | GgmlType::IQ3_S | GgmlType::MXFP4)
+}
+
+pub(crate) fn sorted_banks_supported(gu: GgmlType, down: GgmlType) -> bool {
+    (sorted_iq_supported(gu) && sorted_iq_supported(down))
+        || (sorted_extended_enabled() && sorted_gu_supported(gu) && sorted_down_supported(down))
 }
 
 #[derive(Clone, Copy)]
@@ -87,11 +107,11 @@ impl<'a> SortedExperts<'a> {
             || !g.clamp.is_finite()
             || g.clamp <= 0.0
             || banks[0].dtype != banks[1].dtype
-            || banks.iter().any(|w| !sorted_iq_supported(w.dtype))
+            || !sorted_banks_supported(banks[0].dtype, banks[2].dtype)
         {
             return Err(bad_shape(
                 KERNEL,
-                "unsupported sorted expert geometry or IQ types",
+                "unsupported sorted expert geometry or bank types",
             ));
         }
         let slots = extent(&[g.rows, g.topk])?;
@@ -181,16 +201,26 @@ impl<'a> SortedExperts<'a> {
         )?;
         check_disjoint(KERNEL, inner, &[(packed, "packed"), (output, "output")])?;
         let suffix = |w: &MetalTensor| moe_grouped_generic_layout(w.dtype).unwrap().suffix;
-        let tag = if iq_fast_decode_enabled() {
-            "fast_"
-        } else {
-            ""
+        let tag = |w: &MetalTensor| {
+            if iq_fast_decode_enabled() && sorted_iq_supported(w.dtype) {
+                "fast_"
+            } else {
+                ""
+            }
         };
         let pipelines = [
             ctx.tensor_pipeline("v41_sorted_plan")?,
             ctx.tensor_pipeline("v41_sorted_pack")?,
-            ctx.tensor_pipeline(&format!("v41_sorted_gu_{tag}{}", suffix(banks[0])))?,
-            ctx.tensor_pipeline(&format!("v41_sorted_down_{tag}{}", suffix(banks[2])))?,
+            ctx.tensor_pipeline(&format!(
+                "v41_sorted_gu_{}{}",
+                tag(banks[0]),
+                suffix(banks[0])
+            ))?,
+            ctx.tensor_pipeline(&format!(
+                "v41_sorted_down_{}{}",
+                tag(banks[2]),
+                suffix(banks[2])
+            ))?,
         ];
         for p in &pipelines[2..] {
             if p.threadExecutionWidth() != 32

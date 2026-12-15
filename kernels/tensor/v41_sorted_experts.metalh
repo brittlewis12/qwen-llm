@@ -185,7 +185,41 @@ inline void v41_dequantize_iq3_xxs_fast(device const uchar *blk_bytes, short il,
 
 template <int FORMAT, int BYTES,
           void (*DEQ)(device const uchar *, short, thread half4x4 &),
-          bool FAST = false>
+          bool FAST, int QBLOCK>
+inline void v41_sorted_decode_slab(device const uchar *w, uint k,
+                                   threadgroup half *dst) {
+    if (FORMAT < 3) {
+        if (FAST) {
+            v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, dst);
+            v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, dst + 32);
+        } else {
+            v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, dst);
+            v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, dst + 32);
+        }
+    } else if (FORMAT == 4) {
+        device const uchar *wb = w + (k / QBLOCK) * BYTES;
+        for (short b = 0; b < 2; ++b) {
+            for (short il = 0; il < 2; ++il) {
+                half4x4 q;
+                DEQ(wb + b * BYTES, il, q);
+                short chunk = b * 2 + il;
+                for (short v = 0; v < 4; ++v)
+                    *(threadgroup half4 *)(dst + chunk * 16 + v * 4) = q[v];
+            }
+        }
+    } else {
+        for (short j = 0; j < 4; ++j) {
+            half4x4 q;
+            DEQ(w + (k / 256) * BYTES, short((k % 256) / 16) + j, q);
+            for (short v = 0; v < 4; ++v)
+                *(threadgroup half4 *)(dst + j * 16 + v * 4) = q[v];
+        }
+    }
+}
+
+template <int FORMAT, int BYTES,
+          void (*DEQ)(device const uchar *, short, thread half4x4 &),
+          bool FAST = false, int QBLOCK = 256>
 kernel void v41_sorted_gu(constant uint4 &dims [[buffer(0)]],
                           device const uchar *gate [[buffer(1)]],
                           device const uchar *up [[buffer(2)]],
@@ -217,7 +251,7 @@ kernel void v41_sorted_gu(constant uint4 &dims [[buffer(0)]],
     int a0 = min(m0, int(routes.x) - 64), shift = m0 - a0;
     uint n0 = group.x * 64;
     uint row = n0 + tid % 64;
-    ulong row_bytes = ulong(dims.x / 256) * BYTES;
+    ulong row_bytes = ulong(dims.x / QBLOCK) * BYTES;
     device const uchar *w = (tid < 64 ? gate : up)
                          + (ulong(lo) * dims.y + row) * row_bytes;
     threadgroup half *wt = (threadgroup half *)scratch;
@@ -237,22 +271,7 @@ kernel void v41_sorted_gu(constant uint4 &dims [[buffer(0)]],
         metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
     for (ushort i = 0; i < c0.get_capacity(); ++i) { c0[i] = 0; c1[i] = 0; }
     for (uint k = 0; k < dims.x; k += KS) {
-        if (FORMAT < 3) {
-            if (FAST) {
-                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
-                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
-            } else {
-                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
-                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
-            }
-        } else {
-            for (short j = 0; j < 4; ++j) {
-                half4x4 q;
-                DEQ(w + (k / 256) * BYTES, short((k % 256) / 16) + j, q);
-                for (short v = 0; v < 4; ++v)
-                    *(threadgroup half4 *)(wt + tid * WS + j * 16 + v * 4) = q[v];
-            }
-        }
+        v41_sorted_decode_slab<FORMAT, BYTES, DEQ, FAST, QBLOCK>(w, k, wt + tid * WS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (shift < 32) { auto a0t = A.template slice<KS, 32>(k, a0); op.run(a0t, b, c0); }
         if (shift + live > 32) { auto a1t = A.template slice<KS, 32>(k, a0 + 32); op.run(a1t, b, c1); }
@@ -312,10 +331,11 @@ V41_SORTED_GU_FAST(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
 V41_SORTED_GU_FAST(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
 V41_SORTED_GU_FAST(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
 V41_SORTED_GU_FAST(iq3_xxs, 3, QT_IQ3_XXS_BYTES, v41_dequantize_iq3_xxs_fast)
+V41_SORTED_GU(q3_K, 3, QT_Q3_K_BYTES, qt_dequantize_q3_K)
 
 template <int FORMAT, int BYTES,
           void (*DEQ)(device const uchar *, short, thread half4x4 &),
-          bool FAST = false>
+          bool FAST = false, int QBLOCK = 256>
 kernel void v41_sorted_down(constant uint4 &dims [[buffer(0)]],
                           device const uchar *gate [[buffer(1)]],
                           device const half *x [[buffer(3)]],
@@ -344,7 +364,7 @@ kernel void v41_sorted_down(constant uint4 &dims [[buffer(0)]],
     int a0 = min(m0, int(routes.x) - 64), shift = m0 - a0;
     uint n0 = group.x * 128;
     uint row = n0 + tid;
-    ulong row_bytes = ulong(dims.x / 256) * BYTES;
+    ulong row_bytes = ulong(dims.x / QBLOCK) * BYTES;
     device const uchar *w = gate
                          + (ulong(lo) * dims.y + row) * row_bytes;
     threadgroup half *wt = (threadgroup half *)scratch;
@@ -364,22 +384,7 @@ kernel void v41_sorted_down(constant uint4 &dims [[buffer(0)]],
         metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
     for (ushort i = 0; i < c0.get_capacity(); ++i) { c0[i] = 0; c1[i] = 0; }
     for (uint k = 0; k < dims.x; k += KS) {
-        if (FORMAT < 3) {
-            if (FAST) {
-                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
-                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
-            } else {
-                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
-                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
-            }
-        } else {
-            for (short j = 0; j < 4; ++j) {
-                half4x4 q;
-                DEQ(w + (k / 256) * BYTES, short((k % 256) / 16) + j, q);
-                for (short v = 0; v < 4; ++v)
-                    *(threadgroup half4 *)(wt + tid * WS + j * 16 + v * 4) = q[v];
-            }
-        }
+        v41_sorted_decode_slab<FORMAT, BYTES, DEQ, FAST, QBLOCK>(w, k, wt + tid * WS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (shift < 32) { auto a0t = A.template slice<KS, 32>(k, a0); op.run(a0t, b, c0); }
         if (shift + live > 32) { auto a1t = A.template slice<KS, 32>(k, a0 + 32); op.run(a1t, b, c1); }
@@ -418,3 +423,7 @@ V41_SORTED_DOWN_FAST(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
 V41_SORTED_DOWN_FAST(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
 V41_SORTED_DOWN_FAST(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
 V41_SORTED_DOWN_FAST(iq3_xxs, 3, QT_IQ3_XXS_BYTES, v41_dequantize_iq3_xxs_fast)
+V41_SORTED_DOWN(q3_K, 3, QT_Q3_K_BYTES, qt_dequantize_q3_K)
+V41_SORTED_DOWN(iq3_s, 3, QT_IQ3_S_BYTES, qt_dequantize_iq3_s)
+template [[host_name("v41_sorted_down_mxfp4")]] kernel v41_sorted_down_t
+    v41_sorted_down<4, QT_MXFP4_BYTES, qt_dequantize_mxfp4, false, 32>;

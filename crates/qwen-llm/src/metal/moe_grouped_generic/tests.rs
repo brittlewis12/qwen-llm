@@ -5,6 +5,7 @@ mod flash_next;
 mod iq1;
 mod iq_fast_decode;
 mod sorted_experts;
+mod sorted_extended;
 mod staging_ownership;
 mod wide_activation_type;
 

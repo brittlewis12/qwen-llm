@@ -23,6 +23,7 @@
 //! Usage:
 //!   v41_root_prefill_ab MODEL PP [--rounds 8] [--seed 1] [--settle-s 30]
 //!                       [--engram warm|purge] [--knob ENV_NAME]... [--single-arm]
+//!                       [--prompt-file PATH]
 //!
 //! Requires `--features perf-ablations` and an active Metal lease.
 
@@ -36,8 +37,10 @@ use qwen_llm::{
     env_flag,
     gguf::GgufFile,
     metal::MetalContext,
+    tokenizer::NativeTokenizer,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     path::PathBuf,
@@ -79,12 +82,13 @@ struct Cli {
     engram_mode: EngramMode,
     knobs: Vec<String>,
     single_arm: bool,
+    prompt_file: Option<PathBuf>,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli> {
     let usage = || {
         format!(
-            "usage: {} MODEL PP [--rounds 8] [--seed 1] [--settle-s 30] [--engram warm|purge] [--knob ENV_NAME]... [--single-arm]",
+            "usage: {} MODEL PP [--rounds 8] [--seed 1] [--settle-s 30] [--engram warm|purge] [--knob ENV_NAME]... [--single-arm] [--prompt-file PATH]",
             args.first().map_or("v41_root_prefill_ab", String::as_str)
         )
     };
@@ -97,6 +101,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
     let mut engram_mode = EngramMode::Warm;
     let mut knobs: Vec<String> = Vec::new();
     let mut single_arm = false;
+    let mut prompt_file: Option<PathBuf> = None;
 
     let mut i = 3;
     while i < args.len() {
@@ -134,6 +139,11 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
             "--single-arm" => {
                 single_arm = true;
             }
+            "--prompt-file" => {
+                i += 1;
+                ensure!(i < args.len(), "--prompt-file needs a path");
+                prompt_file = Some(PathBuf::from(&args[i]));
+            }
             other => bail!("unknown argument {other:?}\n{}", usage()),
         }
         i += 1;
@@ -169,6 +179,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         engram_mode,
         knobs,
         single_arm,
+        prompt_file,
     })
 }
 
@@ -437,7 +448,43 @@ fn main() -> Result<()> {
 
     // Pre-compile exact publication pipeline so neither arm pays first-use JIT.
     let _ = ctx.pipeline("kernel_deepseek_v41_attention_compress_rows_exact")?;
-    let ids = synthetic_prompt_ids(cli.pp, weights.config.vocab, cli.seed);
+    let (ids, prompt_source, prompt_file_name, prompt_file_sha256, prompt_corpus_tokens) =
+        if let Some(ref path) = cli.prompt_file {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("read prompt file {}", path.display()))?;
+            let digest = Sha256::digest(text.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let tok = NativeTokenizer::from_gguf(&g).context("load GGUF tokenizer")?;
+            let encoded: Vec<u32> = tok
+                .encode(&text, false)?
+                .into_iter()
+                .map(|v| v as u32)
+                .collect();
+            ensure!(
+                encoded.len() >= cli.pp,
+                "prompt file {} tokenized to {} tokens, need at least {}",
+                path.display(),
+                encoded.len(),
+                cli.pp
+            );
+            (
+                encoded[..cli.pp].to_vec(),
+                "file",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string),
+                Some(hex),
+                Some(encoded.len()),
+            )
+        } else {
+            (
+                synthetic_prompt_ids(cli.pp, weights.config.vocab, cli.seed),
+                "synthetic",
+                None,
+                None,
+                None,
+            )
+        };
 
     // Warmup pass:
     // - `--engram warm`: one full untimed pass of `ids` so both backbone
@@ -469,6 +516,10 @@ fn main() -> Result<()> {
             "pp": cli.pp,
             "rounds": cli.rounds,
             "seed": cli.seed,
+            "prompt_source": prompt_source,
+            "prompt_file": prompt_file_name,
+            "prompt_file_sha256": prompt_file_sha256,
+            "prompt_corpus_tokens": prompt_corpus_tokens,
             "settle_s": cli.settle_s,
             "engram_mode": cli.engram_mode.as_str(),
             "single_arm": cli.single_arm,
@@ -610,6 +661,11 @@ fn main() -> Result<()> {
             "engram_row_cache_bytes": rc_bytes,
             "engram_row_cache_hits": rc_hits,
             "engram_row_cache_misses": rc_misses,
+            "engram_unique_row_fraction": if prof_report.engram_read_rows > 0 {
+                Some(rc_rows as f64 / prof_report.engram_read_rows as f64)
+            } else {
+                None
+            },
             "purge_pages_before": purge_before_pages,
             "purge_pages_after": purge_after_pages,
             "settle_wait_s": settled_waited_s,

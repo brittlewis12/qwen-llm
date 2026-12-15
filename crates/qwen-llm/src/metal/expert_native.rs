@@ -102,7 +102,7 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Use exact packed decoders and paired K tails for V4.1 singleton routed GEMVs on Apple10 when mixed decode specialization is enabled.
-    default_off v41_exact_routed_gemv, "QWEN_V41_EXACT_ROUTED_GEMV"
+    default_on v41_exact_routed_gemv, "QWEN_V41_EXACT_ROUTED_GEMV"
 );
 
 #[cfg(test)]

@@ -6,6 +6,12 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-15 - V4.1 1214 Exact Routed Decode GEMVs (+3.55% d0, Default Off)
+
+- `fc7d1f8f3` packs Q3_K and IQ3_XXS decoding, reuses gate/up activations and pairs K tails for routed down projections. It preserves the per-output F32 chains and final SIMD sum. All 128 full-vocabulary rows at d0 and d32K matched landed main bitwise.
+- On M5 Ultra, d0 `suite --tg 64` ABBAAB medians were **62.67 → 64.89 tok/s** (**+3.55%, 3/3 pairs**, 0.547 ms/token saved). Isolated effective bandwidth rose from **614 → 699 GB/s** for Q3_K gate/up and **758 → 885 GB/s** for MXFP4 down. The shared gate/up fusion reached 975 GB/s in isolation and added about 0.48 ms/token in the causal-wave estimate.
+- `QWEN_V41_EXACT_ROUTED_GEMV` remains default off. Physical paging and concurrent graphics invalidated the 32K alternation and GSQ control. [Per-format pricing, exactness and raw A/B](bench/2026-12-15-v41-decode-gemv.md).
+
 ## 2026-12-15 - V4.1 1214 Fixed-K Mixed Decode (+1.77% d0 / +1.47% d32K, Bitwise)
 
 - Enabled `QWEN_V41_MIXED_DECODE_SPEC` in `243dab309`, with `=0` rollback. The fixed-K route reuses activation loads across four rows for singleton Q3_K, IQ3_XXS gate/up and MXFP4 down, preserving the original F32 arithmetic. All 128 complete logit rows matched main bitwise over fixed greedy continuations at both depths.

@@ -6,6 +6,13 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-15 - DeepSeek V4.1 Sorted GU Direct Activation Loads: Rejected (Exact, Slower Than the Pack Pass It Removes)
+
+- Candidate `0f98c1a9b` (`QWEN_V41_SORTED_DIRECT_LOAD`, default off), reverted in the next commit: `v41_sorted_gu` reads routed activation rows through plan/ids instead of the `v41_sorted_pack` copy, with the incumbent tile math, K64 order, narrowing and accumulation unchanged.
+- **Exact:** complete signatures (endpoint logits, snapshot payload, following teacher step) identical, flag 0 vs 1, on GSQ IQ2_XS and 1214 UD-IQ3_XXS.
+- **Priced negative (paired dispatch census, 4,096-row chunk at depth 40960, nice 0, thermal <=1):** GSQ pack `83.33 ms` saved vs GU `627.09 -> 758.94 ms` (`+131.85`), net **`-48.51 ms`**; 1214 pack `104.57 ms` saved vs GU `761.81 -> 881.07 ms` (`+119.25`), net **`-14.68 ms`**. Scattered A-operand loads cost +10-23% per GU format (IQ2_XXS +22.8%, IQ2_S +20.5%, IQ3_XXS +18.2%, Q3_K +9.9%). No end-to-end A/B run.
+- `packed` is read only by `v41_sorted_gu` (aliased onto dead F32 `output` scratch), so a cheaper direct-load schedule would still delete the pass cleanly. Raw: `metagross:~/qwen-runs/2026-12-15-v41-sorted-pack/`.
+
 ## 2026-12-15 - DeepSeek V4.1 Sorted Experts: Unconditional IQ Fast Decode + Default-On Mixed Banks (`QWEN_V41_SORTED_EXTENDED`): Promoted Default-On (`+4.34%` 48K / `+4.10%` 128K 1214 GPU Time, Bitwise Exact)
 
 - Branch `perf/v41-iq-fast-decode` rebased onto `main` `8993ac7d0`; note `docs/bench/2026-12-15-v41-sorted-experts.md`; raw `metagross:~/qwen-runs/2026-12-15-v41-iq-decode/`.

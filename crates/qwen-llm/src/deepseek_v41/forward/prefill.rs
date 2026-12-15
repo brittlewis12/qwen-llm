@@ -1047,6 +1047,22 @@ fn hc_projection_rows_fused(projection: &Linear<'_>, c: &Config, x: &MetalTensor
         && x.offset.is_multiple_of(16)
 }
 
+crate::env_flag!(
+    /// Prefill mHC collapse and the weighted RMS norm run as one pass over the four residual streams, with no collapsed intermediate (same per-thread elements and sum order, bitwise equal). Default off; `=1` enables it where the rms-norm threadgroup width can be matched.
+    default_off hc_collapse_norm_env,
+    "QWEN_V41_HC_COLLAPSE_NORM"
+);
+
+fn hc_collapse_norm_enabled() -> bool {
+    #[cfg(feature = "perf-ablations")]
+    if let Some(super::PrefillExperiment::HcCollapseNorm(enabled)) =
+        super::PREFILL_EXPERIMENT.with(|s| s.get())
+    {
+        return enabled;
+    }
+    hc_collapse_norm_env()
+}
+
 pub(super) struct HcRows {
     pub(super) rows: usize,
     prefix_view: bool,
@@ -1201,6 +1217,21 @@ impl HcRows {
         x: &MetalTensor,
         incoming: &MetalTensor,
     ) -> std::result::Result<(), metal::MetalError> {
+        if hc_collapse_norm_enabled()
+            && metal::encode_mhc4_collapse_norm_rows(
+                ctx,
+                enc,
+                c.hidden,
+                self.rows,
+                x,
+                incoming,
+                norm,
+                c.norm_eps,
+                &self.normalized,
+            )?
+        {
+            return Ok(());
+        }
         metal::encode_mhc4_collapse_rows(
             ctx,
             enc,

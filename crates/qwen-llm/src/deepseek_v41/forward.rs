@@ -47,6 +47,7 @@ pub enum PrefillExperiment {
     MaskedReindexShort(bool),
     PvWide(bool),
     ProducerF16(bool),
+    HcCollapseNorm(bool),
     AttentionBundle(bool),
     MaskedIndexCompact(bool),
     RadixCoalesce(bool),

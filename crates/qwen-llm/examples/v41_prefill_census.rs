@@ -109,6 +109,7 @@ fn execute(
         use qwen_llm::deepseek_v41::forward::{PrefillExperiment as E, with_prefill_experiment};
         let e = match experiment {
             "baseline" => match control_for {
+                "publication-4k" => E::Publication4k(false),
                 "masked-reindex-mid" => E::MaskedReindexMid(false),
                 "attention-bundle" => E::AttentionBundle(false),
                 "masked-index-compact" => E::MaskedIndexCompact(false),
@@ -116,6 +117,7 @@ fn execute(
                 "index-radix" => E::IndexRadixCompose(false),
                 _ => E::Production,
             },
+            "publication-4k" => E::Publication4k(true),
             "masked-reindex-mid" => E::MaskedReindexMid(true),
             "attention-bundle" => E::AttentionBundle(true),
             "masked-index-compact" => E::MaskedIndexCompact(true),
@@ -160,6 +162,7 @@ fn main() -> Result<()> {
         matches!(
             candidate,
             "baseline"
+                | "publication-4k"
                 | "masked-reindex-mid"
                 | "attention-bundle"
                 | "masked-index-compact"

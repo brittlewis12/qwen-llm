@@ -2047,6 +2047,13 @@ impl Workspace {
             .schedule
             .owner_slot(id)
             .ok_or("missing publication owner")?];
+        let exact = rows == 4096
+            && start >= 32768
+            && ((start + rows) / ratio).div_ceil(c.candidate_block) > c.candidate_topk
+            && query_batch::publication_4k_qualified(ctx);
+        if exact && (!key.tensor.offset.is_multiple_of(16) || head != 0 || tail != 0) {
+            return Ok((0, 0, 0));
+        }
         compress_publish_rows(
             ctx,
             enc,
@@ -2064,7 +2071,28 @@ impl Workspace {
             ratio,
             c.rope_dim / 2,
             w.eps,
+            exact,
         )?;
+        if exact && ratio == 2 {
+            // The snapshot payload retains the last first-half inputs even at
+            // an even boundary. Match those bytes instead of weakening its
+            // exact comparison; odd head/tail batches keep the per-row chain.
+            let last_first = head + body - ratio;
+            copy(
+                ctx,
+                enc,
+                &prefill::row(value, c.head_dim, last_first),
+                &cache.pending_value,
+                c.head_dim,
+            )?;
+            copy(
+                ctx,
+                enc,
+                &prefill::row(gate, c.head_dim, last_first),
+                &cache.pending_gate,
+                c.head_dim,
+            )?;
+        }
         Ok((head, body, tail))
     }
 

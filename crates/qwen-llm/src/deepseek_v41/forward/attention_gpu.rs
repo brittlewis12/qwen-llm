@@ -2152,11 +2152,29 @@ fn compress_publish_rows(
     ratio: usize,
     pairs: usize,
     eps: f32,
+    exact: bool,
 ) -> Result<()> {
     if groups == 0 {
         return Ok(());
     }
-    pipeline(ctx, enc, "compress_rows")?;
+    if exact {
+        op::require(
+            ctx.pipeline("kernel_rms_norm_mul_f32")
+                .map_err(|e| e.to_string())?
+                .maxTotalThreadsPerThreadgroup()
+                >= 512,
+            "exact publication needs the qualified RMS tree",
+        )?;
+    }
+    pipeline(
+        ctx,
+        enc,
+        if exact {
+            "compress_rows_exact"
+        } else {
+            "compress_rows"
+        },
+    )?;
     enc.set_bytes(
         0,
         &CompressRowsArgs {

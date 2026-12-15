@@ -179,6 +179,25 @@ fn masked_reindex_mid_enabled() -> bool {
     masked_reindex_mid_env()
 }
 
+crate::env_flag!(
+    /// Fuse the pruned-depth 4096-row compressor/key publication chain with the per-row RMS reduction tree on M5 Ultra; experimental, default off.
+    default_off publication_4k_env,
+    "QWEN_V41_PUBLICATION_4K"
+);
+pub(super) fn publication_4k_enabled() -> bool {
+    let enabled = publication_4k_env();
+    #[cfg(feature = "perf-ablations")]
+    let enabled = match super::super::PREFILL_EXPERIMENT.with(|s| s.get()) {
+        Some(super::super::PrefillExperiment::Publication4k(enabled)) => enabled,
+        _ => enabled,
+    };
+    enabled && metal::bf16_split_k_enabled()
+}
+
+pub(super) fn publication_4k_qualified(ctx: &MetalContext) -> bool {
+    ctx.device_facts().name == "Apple M5 Ultra" && publication_4k_enabled()
+}
+
 #[cfg(test)]
 thread_local! {
     static OLD_HOST_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -222,8 +241,14 @@ fn publication_row_geometry(
     start: usize,
     rows: usize,
     long_enabled: bool,
+    wide_enabled: bool,
 ) -> bool {
-    unpruned || long && m5 && start >= 32768 && (512..=2048).contains(&rows) && long_enabled
+    unpruned
+        || long
+            && m5
+            && start >= 32768
+            && ((512..=2048).contains(&rows) || rows == 4096 && wide_enabled)
+            && long_enabled
 }
 
 const HIER_K: usize = 512;
@@ -1159,6 +1184,7 @@ impl Workspace {
             start,
             rows,
             compress_long_rows_enabled(),
+            publication_4k_enabled(),
         ) && mode == GlobalKvMode::Ordinary
             && self.schedule.owns_kv(id)
             && compress_rows_enabled()

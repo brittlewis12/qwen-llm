@@ -42,6 +42,7 @@ pub mod profile;
 #[derive(Clone, Copy, Debug)]
 pub enum PrefillExperiment {
     Production,
+    Publication4k(bool),
     MaskedReindexMid(bool),
     MaskedReindexShort(bool),
     PvWide(bool),

@@ -229,6 +229,16 @@ impl DiskEngram {
                 .then(|| std::sync::Mutex::new(engram_cache::RowCache::new(capacity))),
         }
     }
+    #[cfg(feature = "perf-ablations")]
+    pub fn clear_row_cache(&self) {
+        if let Some(cache) = &self.cache {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let capacity = guard.stats().capacity_bytes;
+            *guard = engram_cache::RowCache::new(capacity);
+        }
+    }
     #[cfg(test)]
     pub(crate) fn set_row_cache_bytes(&mut self, bytes: usize) {
         self.cache = (bytes > 0).then(|| std::sync::Mutex::new(engram_cache::RowCache::new(bytes)));

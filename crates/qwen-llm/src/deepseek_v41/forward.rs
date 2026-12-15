@@ -36,6 +36,9 @@ mod planning;
 pub use planning::{PrefillAdmission, PrefillGeometry, PrefillIntent, RequestPlan};
 pub mod profile;
 
+#[cfg(feature = "perf-ablations")]
+pub use attention_gpu::{publication_4k_override, publication_4k_scope};
+
 /// Exact prefill dataflow experiments scoped to the encoding thread.
 /// Paired probes build their prefix on the production path.
 #[cfg(feature = "perf-ablations")]

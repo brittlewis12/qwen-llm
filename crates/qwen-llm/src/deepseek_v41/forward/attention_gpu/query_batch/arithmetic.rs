@@ -336,4 +336,20 @@ fn publication_policy_keeps_full_and_ced_on_the_same_pruned_row_geometry() {
             expected
         );
     }
+    #[cfg(feature = "perf-ablations")]
+    {
+        assert_eq!(publication_4k_override(), None);
+        {
+            let _on = publication_4k_scope(true);
+            assert_eq!(publication_4k_override(), Some(true));
+            assert_eq!(publication_4k_enabled(), metal::bf16_split_k_enabled());
+            {
+                let _off = publication_4k_scope(false);
+                assert_eq!(publication_4k_override(), Some(false));
+                assert!(!publication_4k_enabled());
+            }
+            assert_eq!(publication_4k_override(), Some(true));
+        }
+        assert_eq!(publication_4k_override(), None);
+    }
 }

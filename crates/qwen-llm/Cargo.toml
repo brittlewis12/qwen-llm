@@ -172,3 +172,7 @@ required-features = ["perf-ablations"]
 [[example]]
 name = "v41_root_prefill_ab"
 required-features = ["perf-ablations"]
+
+[[example]]
+name = "v41_decode_ab"
+required-features = ["perf-ablations"]

@@ -621,6 +621,25 @@ fn tensor_arithmetic(mma: bool, logical_arity: usize) -> bool {
     mma && logical_arity >= 128
 }
 
+/// Whether a tile with this logical arity takes the wide PV writeback. The
+/// same predicate as the tensor/tensor64 chain in `sink_tile`, shared with
+/// the producer pre-walk so both agree.
+fn pv_wide_tile(c: &Config, ctx: &MetalContext, rows: usize, logical_arity: usize) -> bool {
+    let mma = mma_geometry(c);
+    let tensor = tensor_arithmetic(mma, logical_arity)
+        && metal::moe_grouped_tensor_selected(ctx)
+        && std::env::var_os("QWEN_V41_SINK_TENSOR").is_none_or(|v| v != "0");
+    let tensor64 = tensor
+        && c.heads == 64
+        && c.head_dim == 512
+        && std::env::var_os("QWEN_V41_SINK_TENSOR64").is_none_or(|v| v != "0");
+    mma && tensor64
+        && c.rope_dim == 64
+        && (128..=4096).contains(&rows)
+        && ctx.device_facts().name == "Apple M5 Ultra"
+        && pv_wide_enabled()
+}
+
 pub(super) struct Scratch {
     pub(super) history: MetalTensor,
     pub(super) scores: MetalTensor,
@@ -1760,8 +1779,9 @@ impl Workspace {
         rows: &Rows,
     ) -> Result<()> {
         metal::dispatch_profile_label("attention_tiles", Some(id));
-        rows.producer_rows.set(0);
         let tile = tile_rows();
+        rows.producer
+            .set(self.producer_f16_chunk(ctx, id, start, rows)?);
         let mut first = 0;
         while first < rows.rows {
             let position = start.checked_add(first).ok_or("query position overflow")?;
@@ -1771,6 +1791,35 @@ impl Workspace {
             first += n;
         }
         Ok(())
+    }
+
+    /// True when the chunk may skip the F32 attention output: the flag is on,
+    /// every output_a reads halves (checked at prepare), and every tile takes
+    /// the wide PV path, so each tile's epilogue stores the grouped F16 rows.
+    /// Nothing else reads the F32 output; one tile off the wide path keeps
+    /// the whole chunk on the unchanged group_rows + convert route.
+    fn producer_f16_chunk(
+        &self,
+        ctx: &MetalContext,
+        id: usize,
+        start: usize,
+        rows: &Rows,
+    ) -> Result<bool> {
+        if !producer_f16_enabled() || !rows.grouped_f16_ok.get() || rows.rows == 0 {
+            return Ok(false);
+        }
+        let tile = tile_rows();
+        let mut first = 0;
+        while first < rows.rows {
+            let position = start.checked_add(first).ok_or("query position overflow")?;
+            let (n, arity) =
+                self.query_rows_span(id, start, rows.rows, position, rows.rows - first, tile)?;
+            if !pv_wide_tile(&self.config, ctx, rows.rows, arity) {
+                return Ok(false);
+            }
+            first += n;
+        }
+        Ok(true)
     }
 
     fn query_rows_span(
@@ -2018,17 +2067,12 @@ impl Workspace {
             },
         );
         if mma {
-            let wide = tensor64
-                && c.rope_dim == 64
-                && (128..=4096).contains(&rows.rows)
-                && ctx.device_facts().name == "Apple M5 Ultra"
-                && pv_wide_enabled();
-            // The epilogue can also emit the grouped F16 output_a input. The
-            // tile only counts as produced once its dispatch is encoded.
-            let producer = wide
-                && producer_f16_enabled()
-                && rows.half.is_some()
-                && rows.grouped_f16_geometry(c);
+            let wide = pv_wide_tile(c, ctx, rows.rows, logical_arity);
+            // The chunk was pre-checked (encode_rows_tiles) so that every tile
+            // takes the wide path and the epilogue writes the grouped F16
+            // output_a input instead of the F32 attention output.
+            let producer = rows.producer.get();
+            op::require(!producer || wide, "producer F16 tile left the wide PV path")?;
             if wide {
                 let pso = tensor_pipeline(
                     ctx,
@@ -2079,9 +2123,6 @@ impl Workspace {
                 },
             );
             if wide {
-                if producer {
-                    rows.producer_rows.set(rows.producer_rows.get() + n);
-                }
                 return Ok(());
             }
             let pso = pipeline(ctx, enc, "normalize_rows")?;

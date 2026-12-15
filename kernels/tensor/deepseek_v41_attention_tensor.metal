@@ -1171,15 +1171,17 @@ kernel void kernel_deepseek_v41_attention_pv_tensor64_wide_rope(
 }
 
 // Producer-format variant of kernel_deepseek_v41_attention_pv_tensor64_wide_rope.
-// The F32 writeback is unchanged; the epilogue also stores the grouped F16 copy
-// that the output_a projections read (replaces group_rows + F32->F16 convert).
+// The normalized, inverse-RoPE'd F32 pair is computed exactly as before but is
+// stored as the grouped F16 copy the output_a projections read, instead of F32
+// (replaces the F32 store, group_rows and the F32->F16 convert; nothing else
+// reads the F32 attention output).
 // g = {first tile row, total chunk rows, 0, groups}. Adapted cooperative-pair
 // epilogue: see the notice above the unchanged variant.
 kernel void kernel_deepseek_v41_attention_pv_tensor64_wide_rope_grouped(
     constant uint4 &a [[buffer(0)]], constant uint4 &b [[buffer(1)]],
     device const float *raw [[buffer(3)]], device const float *compressed [[buffer(4)]],
     device const uint *ids [[buffer(5)]], device const float *scores [[buffer(7)]],
-    device float *output [[buffer(2)]], device const float *freq [[buffer(9)]],
+    device const float *freq [[buffer(9)]],
     device atomic_uint *status [[buffer(10)]], constant uint4 &m [[buffer(11)]],
     constant uint &pairs [[buffer(12)]],
     device half *grouped [[buffer(13)]], constant uint4 &g [[buffer(14)]],
@@ -1257,9 +1259,7 @@ kernel void kernel_deepseek_v41_attention_pv_tensor64_wide_rope_grouped(
                 x = float(u) * c - float(v) * sn;
                 y = float(u) * sn + float(v) * c;
             }
-            device float *dst = output + (ulong(r) * m.y + h) * a.x + d;
-            dst[0] = x; dst[1] = y;
-            // Same F32 values, same round-to-nearest-even half conversion as
+            // Same F32 x/y values, same round-to-nearest-even half conversion as
             // kernel_scatter_offset_f32_to_f16, in the grouped row order of
             // kernel_deepseek_v41_group_rows: [group][row][width].
             const uint width = (m.y * a.x) / g.w;

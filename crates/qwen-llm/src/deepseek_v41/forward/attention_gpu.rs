@@ -385,9 +385,12 @@ pub(super) struct Rows {
     arithmetic: RowsArithmetic,
     controls: Option<QueryControlView>,
     history: std::cell::Cell<Option<ced::HistoryRange>>,
-    /// Rows of the current chunk whose grouped F16 output_a input the wide PV
-    /// epilogue already stored (see `grouped_f16`); `finish_rows` consumes it.
-    producer_rows: std::cell::Cell<usize>,
+    /// Set at prepare when every output_a would read halves and the producer
+    /// geometry holds; `encode_rows_tiles` turns it into `producer` for the chunk.
+    grouped_f16_ok: std::cell::Cell<bool>,
+    /// The wide PV epilogue stores the grouped F16 output_a input (see
+    /// `grouped_f16`) and no F32 attention output exists; `finish_rows` consumes it.
+    producer: std::cell::Cell<bool>,
 }
 
 impl Rows {
@@ -558,7 +561,8 @@ impl Rows {
             },
             controls,
             history: std::cell::Cell::new(None),
-            producer_rows: std::cell::Cell::new(0),
+            grouped_f16_ok: std::cell::Cell::new(false),
+            producer: std::cell::Cell::new(false),
         };
         scratch.half_required = scratch.half.is_some();
         Ok(scratch)
@@ -654,7 +658,8 @@ impl Rows {
             arithmetic: RowsArithmetic::Packed,
             controls: Some(controls.clone()),
             history: std::cell::Cell::new(None),
-            producer_rows: std::cell::Cell::new(0),
+            grouped_f16_ok: std::cell::Cell::new(false),
+            producer: std::cell::Cell::new(false),
         })
     }
 
@@ -3031,6 +3036,14 @@ impl Workspace {
             c.head_dim,
             w.eps,
         )?;
+        rows.grouped_f16_ok.set(
+            query_batch::producer_f16_enabled()
+                && rows.half.is_some()
+                && rows.grouped_f16_geometry(c)
+                && w.output_a
+                    .iter()
+                    .all(|a| a.tensor_rows_selected_with_arithmetic(rows.rows, rows.arithmetic)),
+        );
         let mut rank_consumers = vec![&w.query_b];
         rank_consumers.extend(index.map(|index| &index.query));
         let rank_half = rows.half_input(ctx, enc, &rows.rank, c.query_rank, &rank_consumers)?;
@@ -3194,14 +3207,19 @@ impl Workspace {
         let group_width = c.heads * c.head_dim / c.groups;
         let output_a: Vec<&Linear<'_>> = w.output_a.iter().collect();
         // The wide PV epilogue stored the grouped F16 rows for every row of
-        // the chunk: no F32 grouped copy exists, so every output_a must read
-        // halves, exactly as the convert route would give them.
-        let produced = rows.producer_rows.replace(0) == rows.rows
-            && rows.rows > 0
-            && rows.half.is_some()
-            && output_a
-                .iter()
-                .all(|w| w.tensor_rows_selected_with_arithmetic(rows.rows, rows.arithmetic));
+        // the chunk and no F32 copy exists, so every output_a reads halves,
+        // exactly as the convert route would give them.
+        rows.grouped_f16_ok.set(false);
+        let produced = rows.producer.replace(false);
+        if produced {
+            op::require(
+                rows.half.is_some()
+                    && output_a.iter().all(|w| {
+                        w.tensor_rows_selected_with_arithmetic(rows.rows, rows.arithmetic)
+                    }),
+                "producer F16 chunk needs tensor-route output_a",
+            )?;
+        }
         let grouped_half = if produced {
             Some(rows.grouped_f16(c)?)
         } else {

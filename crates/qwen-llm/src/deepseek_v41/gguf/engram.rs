@@ -230,6 +230,16 @@ impl DiskEngram {
         }
     }
     #[cfg(feature = "perf-ablations")]
+    pub fn row_cache_capacity_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |cache| {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stats()
+                .capacity_bytes
+        })
+    }
+    #[cfg(feature = "perf-ablations")]
     pub fn clear_row_cache(&self) {
         if let Some(cache) = &self.cache {
             let mut guard = cache

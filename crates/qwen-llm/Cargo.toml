@@ -168,3 +168,7 @@ required-features = ["perf-ablations"]
 [[example]]
 name = "v41_prefill_yield_witness"
 required-features = ["perf-ablations"]
+
+[[example]]
+name = "v41_root_prefill_ab"
+required-features = ["perf-ablations"]

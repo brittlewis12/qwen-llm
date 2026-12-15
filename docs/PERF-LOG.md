@@ -21,6 +21,24 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   - Stage 1 cross-process `qwen-bench suite` (`pp32768` control `1/3` positive, `1.020x`; `pp131072` default warmup runs 3×128K prefills/process and hit thermal 2 twice; `pp131072 --no-warmup` `2/3` positive, `1.0386x`, confounded by `222.8 GB` cold GGUF + Engram reads and ±13% order swing).
   - Stage 2 single warm-weight cross-process `pp131072 --no-warmup` valid pair (`68.33 / 68.11 GB` Engram-only reads, thermal `0/0/0`): `51,424.6 -> 65,839.1 ms` (**`0.78107x`**, `-14.41 s`, `0/1` positive while load doubled `6.9 -> 13.0`; Pairs 2–4 invalidated by `>80 GB` cold-weight reads after UBC reclaim during the 60 s settle).
 - **Verification:** `cargo fmt --check`, `scripts/check-contracts.sh`, and full `qwen-llm --lib` + `qwen-cli` suites pass on zekrom; `env_flag` override unit tests pass both with and without `--features perf-ablations`. [Full bench note](bench/2026-12-14-v41-publication-4k.md); raw captures at `metagross:~/qwen-runs/2026-12-14-v41-pub4k/`.
+## 2026-12-14 - V4.1 Producer-Written Grouped F16 (`QWEN_V41_PRODUCER_F16`): Bitwise Exact, 1.187x on the Affected Chain, Stage Gate (1.25x) Not Met, Default Off
+
+- Branch `perf/v41-producer-f16` (base `1a431ba84`), M5 Ultra, file A, `shrinking_ced`.
+  Note: `docs/bench/2026-12-14-v41-producer-f16.md`; raw
+  `metagross:~/qwen-runs/2026-12-14-v41-f16-producer/`.
+- Inventory of the 4,096-row chunk's 140 `scatter_offset_f32_to_f16` and 40
+  `group_rows` (7 conversions and 2 groupings per layer): only the grouped
+  attention output (`group_rows` #1 + its convert, ~37% of conversion bytes) has a
+  producer that can emit it without dense-tile work, the wide PV epilogue. The
+  Q-half (~37%), `low` (~9%) and the HC/shared inputs (~15%) were left.
+- Wide PV variant stores `half(x), half(y)` of the same F32 pair at the
+  `group_rows` position (no F32 output, no extra buffer); unchanged path is
+  the default and the fallback.
+- Exact: logits, full snapshot payload and next teacher step identical, flag 0
+  vs 1, cold root 0..49152 (5 pairs) and a 4K pruned chunk at 40960.
+- Isolated (dispatch census, warmup + 3 interleaved pairs): chain 176.95 -> 149.06
+  ms per 4K chunk, **1.187x** (< 1.25x); the removed dispatches cost 37.8 ms but the
+  PV epilogue adds ~8.7 ms. Native cold walls were not run (gate).
 
 ## 2026-12-06 - Qwen4 M5 Ultra Packed Prefill: Five Bitwise-Exact Routes Enabled, +26.6% to +48.3% (`1,565 -> 2,320 tok/s` at `pp32K`, Strict Beat)
 

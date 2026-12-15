@@ -869,9 +869,10 @@ crate::env_flag!(
     "QWEN_V41_ENGRAM_DIRECT_IO"
 );
 
-const DIRECT_READ_THREADS: usize = 24;
+const DIRECT_READ_THREADS: usize = 16;
 const DIRECT_ROWS_PER_THREAD: usize = 16;
-const DIRECT_DECODE_THREADS: usize = 16;
+const DIRECT_READ_TILE_ROWS: usize = 256;
+const DIRECT_DECODE_THREADS: usize = 8;
 const DIRECT_DECODE_ROWS_PER_THREAD: usize = 256;
 
 fn parallel_direct_read(
@@ -882,22 +883,43 @@ fn parallel_direct_read(
 ) -> Result<u64, String> {
     let n = misses.len();
     let parts = (n / DIRECT_ROWS_PER_THREAD).clamp(1, DIRECT_READ_THREADS);
-    let chunk = n.div_ceil(parts);
+    if parts == 1 {
+        return read_direct_slice(direct, misses, stride, raw_buf);
+    }
+    let tile = (n / (parts * 4)).clamp(DIRECT_ROWS_PER_THREAD, DIRECT_READ_TILE_ROWS);
+    let queue = std::sync::Mutex::new(misses.chunks(tile).zip(raw_buf.chunks_mut(tile * stride)));
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let worker_fn = || -> Result<u64, String> {
+        let mut reader = direct.reader();
+        let mut os_bytes = 0u64;
+        loop {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(os_bytes);
+            }
+            let next = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .next();
+            let Some((miss_slice, raw_slice)) = next else {
+                return Ok(os_bytes);
+            };
+            for (&(_, offset), dst) in miss_slice.iter().zip(raw_slice.chunks_exact_mut(stride)) {
+                match reader.read_exact_at(offset, dst) {
+                    Ok(n) => os_bytes = os_bytes.saturating_add(n),
+                    Err(e) => {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+    };
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(parts.saturating_sub(1));
-        let mut miss_chunks = misses.chunks(chunk);
-        let mut raw_chunks = raw_buf.chunks_mut(chunk * stride);
-        let first_pair = miss_chunks.next().zip(raw_chunks.next());
-        for (miss_slice, raw_slice) in miss_chunks.zip(raw_chunks) {
-            handles.push(
-                scope.spawn(move || read_direct_slice(direct, miss_slice, stride, raw_slice)),
-            );
+        for _ in 1..parts {
+            handles.push(scope.spawn(worker_fn));
         }
-        let mut total: Result<u64, String> = if let Some((miss_slice, raw_slice)) = first_pair {
-            read_direct_slice(direct, miss_slice, stride, raw_slice)
-        } else {
-            Ok(0)
-        };
+        let mut total = worker_fn();
         for handle in handles {
             let worker = handle
                 .join()

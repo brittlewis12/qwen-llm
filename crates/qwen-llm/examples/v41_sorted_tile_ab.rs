@@ -46,7 +46,7 @@ fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
 fn half_pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut pat = Vec::with_capacity(1 << 18);
     let mut s = seed | 1;
-    for _ in 0..(1u16 << 16) {
+    for _ in 0..(1usize << 16) {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;

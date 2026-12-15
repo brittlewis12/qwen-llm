@@ -6,6 +6,12 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-15 - V4.1 1214 Fixed-K Mixed Decode (+1.77% d0 / +1.47% d32K, Bitwise)
+
+- Enabled `QWEN_V41_MIXED_DECODE_SPEC` in `243dab309`, with `=0` rollback. The fixed-K route reuses activation loads across four rows for singleton Q3_K, IQ3_XXS gate/up and MXFP4 down, preserving the original F32 arithmetic. All 128 complete logit rows matched main bitwise over fixed greedy continuations at both depths.
+- M5 release same-binary ABBAAB medians **62.02 → 63.13 tok/s** at d0 and **58.57 → 59.43** at 32K. Both depths improved in **3/3** pairs. The same-route GSQ control was **79.39 → 79.46** and **75.53 → 75.59**. Accepted timings had nice 0 and thermal pressure 0.
+- GGUF and logical KV/index payloads put 1214 at **11.867 / 12.109 GB/token** and GSQ at **7.952 / 8.193**. At 1,175 GB/s, the 1214 floor is **10.100 / 10.305 ms**. [Stage ledger and A/B](bench/2026-12-15-v41-1214-decode.md).
+
 ## 2026-12-15 - DeepSeek V4.1 Sorted GU Direct Activation Loads: Rejected (Exact, Slower Than the Pack Pass It Removes)
 
 - Candidate `0f98c1a9b` (`QWEN_V41_SORTED_DIRECT_LOAD`, default off), reverted in the next commit: `v41_sorted_gu` reads routed activation rows through plan/ids instead of the `v41_sorted_pack` copy, with the incumbent tile math, K64 order, narrowing and accumulation unchanged.

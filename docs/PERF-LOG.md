@@ -6,6 +6,16 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-14 - DeepSeek V4.1 Exact Late-4K Publication (`QWEN_V41_PUBLICATION_4K`): Bitwise Exact on Main, Purged `qwen-bench suite` 128K Inconclusive Under Cold-GGUF Paging + Load Variance
+
+- Restored `QWEN_V41_PUBLICATION_4K` (default off) on branch `perf/v41-publication-4k` (base `1a431ba84`, measurement build `cca986949`), including `kernel_deepseek_v41_attention_compress_rows_exact`, retained pending-byte copies at even ratio-2 boundaries, and restored unit tests. Local `scripts/check-contracts.sh`, `qwen-llm --lib`, and `qwen-cli` suites pass with zero failures.
+- **M5 Ultra bitwise exactness (pass):** paired `v41_prefill_census` (`paired-publication-4k`, `0` vs `1`) matches bitwise on full endpoint logits, entire stored snapshot payload, and following teacher step on both 4K@40K Full (all 40 layers) and 48K CED root (`40960..45056` dispatch witness: `51,085 -> 1,943` dispatches, `overflow = 0`, `compress_rows_exact`: `0 -> 4`).
+- **M5 Ultra purged native `qwen-bench suite` (`shrinking_ced`, seed 1, nice 0, Engram `msync(MS_INVALIDATE)` to 0 pages before every arm, thermal `<=1`, host load `20–55` with `~/ghost` + concurrent Metal lanes):**
+  - **`pp32768` (inactive control, `0/8` chunks past 32K, default warmup, 3 pairs `AB/BA/AB`):** `12,359.51 -> 12,116.38 ms` (`2,651.24 -> 2,704.44 tok/s`, mean `1.02007x`, geomean `1.02174x`, **`1/3` positive**; Pair 3 at load `22–25`: `2,963.12` vs `2,957.67 tok/s`, `0.99816x`). Disk reads `23.3–180.5 GB`.
+  - **`pp131072` default warmup:** executes 3×131,072-token prefills per process (`model warm-up` + `row warmup` + `timed`); hit thermal pressure `2` twice during the second warmup pass (`144.5 s` / `251.9 GB`, `128.1 s` / `222.9 GB`; aborted).
+  - **`pp131072 --no-warmup` (active target, `24/32` chunks past 32K, 3 pairs `AB/BA/AB`):** `88,082.31 -> 84,808.98 ms` (`1,488.06 -> 1,545.50 tok/s`, mean `1.03860x`, geomean `1.02874x`, **`2/3` positive**; pairs `AB +13.00%`, `BA -13.33%`, `AB +11.16%`; disk reads `222.83–222.85 GB` per arm). Position 1 beat position 0 by `11–15%` in all 3 pairs regardless of arm (balanced AB+BA geomean `0.98–0.99x`); 155 GB of lazily-paged cold GGUF shards inside `--no-warmup` plus shared load (`20–52`) swamped the expected `~3.6 s` publication savings.
+- **Status / recommendation:** kept default-off on branch; hold off on a purged served stage until a symmetric-GGUF-warmed, Engram-purged native 128K ABBA resolves the cold-GGUF paging confound. [Full bench note](bench/2026-12-14-v41-publication-4k.md); raw captures at `metagross:~/qwen-runs/2026-12-14-v41-pub4k/`.
+
 ## 2026-12-06 - Qwen4 M5 Ultra Packed Prefill: Five Bitwise-Exact Routes Enabled, +26.6% to +48.3% (`1,565 -> 2,320 tok/s` at `pp32K`, Strict Beat)
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 16Q/2KV, 256 experts

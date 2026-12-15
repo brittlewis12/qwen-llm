@@ -1,7 +1,7 @@
 //! Opt-in synchronous forward measurements. CPU intervals are inclusive wall
 //! times, not additive CPU work or claims about CPU/GPU overlap.
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::{
     cell::RefCell,
     marker::PhantomData,
@@ -32,6 +32,7 @@ struct EngramCounters {
     advise_page_bytes: u64,
     advise_wall_ns: u64,
 }
+static ACTIVE_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static ENGRAM_ROWS: AtomicU64 = AtomicU64::new(0);
 static ENGRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 static ENGRAM_PAGE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -67,10 +68,11 @@ fn engram_delta(before: EngramCounters) -> EngramCounters {
     }
 }
 
-/// Whether a profiling scope is active on this thread. Engram source
-/// instrumentation checks this before touching global counters.
+/// Whether any profiling scope is active in the process. Engram source
+/// instrumentation checks this before touching global counters so worker
+/// threads spawned inside a profiled forward pass are counted too.
 pub(crate) fn active() -> bool {
-    ACTIVE.with(|slot| slot.borrow().is_some())
+    ACTIVE_SCOPES.load(Ordering::Relaxed) > 0
 }
 
 /// Record one Engram read operation's logical rows/bytes, page-touch upper
@@ -190,6 +192,7 @@ impl Scope {
                 return Err("nested forward profiling scope".into());
             }
             *slot = Some(Vec::new());
+            ACTIVE_SCOPES.fetch_add(1, Ordering::Relaxed);
             Ok(Self {
                 before: crate::pid_metrics::PidSnapshot::now().ok(),
                 engram_before: engram_snapshot(),
@@ -230,6 +233,7 @@ impl Scope {
 }
 impl Drop for Scope {
     fn drop(&mut self) {
+        ACTIVE_SCOPES.fetch_sub(1, Ordering::Relaxed);
         ACTIVE.with(|slot| *slot.borrow_mut() = None);
         STAGES.with(|enabled| enabled.set(false));
         DISPATCHES.with(|d| *d.borrow_mut() = None);

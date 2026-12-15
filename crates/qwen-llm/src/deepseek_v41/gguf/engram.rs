@@ -249,6 +249,51 @@ impl DiskEngram {
             *guard = engram_cache::RowCache::new(capacity);
         }
     }
+    #[cfg(feature = "perf-ablations")]
+    pub fn row_cache_stats(&self) -> (usize, usize, u64, u64) {
+        self.cache.as_ref().map_or((0, 0, 0, 0), |cache| {
+            let s = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stats();
+            (s.rows, s.bytes, s.hits, s.misses)
+        })
+    }
+    /// Distinct shard file paths backing the Engram lookup tables (auxiliary
+    /// companion shard if present, otherwise the inline backbone shard(s)).
+    #[cfg(feature = "perf-ablations")]
+    pub fn table_shard_paths(&self) -> Vec<std::path::PathBuf> {
+        let stamps = if self.context.auxiliary.is_some() {
+            &self.context.stamps.auxiliary
+        } else {
+            &self.context.stamps.backbone
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut paths = Vec::new();
+        for table in self.tables.values() {
+            if seen.insert(table.tensor.shard_idx) {
+                if let Some(stamp) = stamps.get(table.tensor.shard_idx) {
+                    paths.push(stamp.path.clone());
+                }
+            }
+        }
+        paths
+    }
+    /// Summary of each Engram table: `(layer, dtype, row_count, row_stride_bytes)`.
+    #[cfg(feature = "perf-ablations")]
+    pub fn table_summary(&self) -> Vec<(usize, String, u64, usize)> {
+        self.tables
+            .values()
+            .map(|table| {
+                (
+                    table.layer,
+                    table.tensor.dtype.wire_name().to_string(),
+                    table.row_count,
+                    row_stride(&table.tensor).unwrap_or(0),
+                )
+            })
+            .collect()
+    }
     #[cfg(test)]
     pub(crate) fn set_row_cache_bytes(&mut self, bytes: usize) {
         self.cache = (bytes > 0).then(|| std::sync::Mutex::new(engram_cache::RowCache::new(bytes)));

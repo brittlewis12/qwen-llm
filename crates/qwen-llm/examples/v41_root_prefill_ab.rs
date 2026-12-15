@@ -22,7 +22,7 @@
 //!
 //! Usage:
 //!   v41_root_prefill_ab MODEL PP [--rounds 8] [--seed 1] [--settle-s 30]
-//!                       [--engram warm|purge] [--knob ENV_NAME]...
+//!                       [--engram warm|purge] [--knob ENV_NAME]... [--single-arm]
 //!
 //! Requires `--features perf-ablations` and an active Metal lease.
 
@@ -78,12 +78,13 @@ struct Cli {
     settle_s: u64,
     engram_mode: EngramMode,
     knobs: Vec<String>,
+    single_arm: bool,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli> {
     let usage = || {
         format!(
-            "usage: {} MODEL PP [--rounds 8] [--seed 1] [--settle-s 30] [--engram warm|purge] [--knob ENV_NAME]...",
+            "usage: {} MODEL PP [--rounds 8] [--seed 1] [--settle-s 30] [--engram warm|purge] [--knob ENV_NAME]... [--single-arm]",
             args.first().map_or("v41_root_prefill_ab", String::as_str)
         )
     };
@@ -95,6 +96,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
     let mut settle_s = 30u64;
     let mut engram_mode = EngramMode::Warm;
     let mut knobs: Vec<String> = Vec::new();
+    let mut single_arm = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -129,20 +131,34 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
                 ensure!(!args[i].is_empty(), "--knob name cannot be empty");
                 knobs.push(args[i].clone());
             }
+            "--single-arm" => {
+                single_arm = true;
+            }
             other => bail!("unknown argument {other:?}\n{}", usage()),
         }
         i += 1;
     }
 
-    if knobs.is_empty() {
-        knobs.push("QWEN_V41_PUBLICATION_4K".to_string());
+    if single_arm {
+        ensure!(
+            knobs.is_empty(),
+            "--single-arm cannot be combined with --knob"
+        );
+        ensure!(
+            (1..=32).contains(&rounds),
+            "ROUNDS must be in 1..=32 for --single-arm, got {rounds}"
+        );
+    } else {
+        if knobs.is_empty() {
+            knobs.push("QWEN_V41_PUBLICATION_4K".to_string());
+        }
+        ensure!(
+            rounds >= 4 && rounds.is_multiple_of(4) && rounds <= 32,
+            "ROUNDS must be a multiple of 4 in 4..=32, got {rounds}"
+        );
     }
 
     ensure!((2..=196_608).contains(&pp), "PP out of bounds: {pp}");
-    ensure!(
-        rounds >= 4 && rounds.is_multiple_of(4) && rounds <= 32,
-        "ROUNDS must be a multiple of 4 in 4..=32, got {rounds}"
-    );
 
     Ok(Cli {
         model_path,
@@ -152,6 +168,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         settle_s,
         engram_mode,
         knobs,
+        single_arm,
     })
 }
 
@@ -397,19 +414,26 @@ fn main() -> Result<()> {
     let request_plan = forward.plan_request_from_cold(&planned)?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1e3;
 
-    let engram_paths: Vec<PathBuf> = weights
-        .engram
-        .source_groups()
-        .auxiliary
-        .iter()
-        .map(|s| s.path.clone())
-        .collect();
+    let engram_paths = weights.engram.table_shard_paths();
     if cli.engram_mode == EngramMode::Purge {
         ensure!(
             !engram_paths.is_empty(),
-            "expected an auxiliary Engram companion file for --engram purge"
+            "expected at least one Engram table shard file for --engram purge"
         );
     }
+    let engram_tables: Vec<Value> = weights
+        .engram
+        .table_summary()
+        .into_iter()
+        .map(|(layer, dtype, rows, stride)| {
+            json!({
+                "layer": layer,
+                "dtype": dtype,
+                "rows": rows,
+                "row_stride_bytes": stride,
+            })
+        })
+        .collect();
 
     // Pre-compile exact publication pipeline so neither arm pays first-use JIT.
     let _ = ctx.pipeline("kernel_deepseek_v41_attention_compress_rows_exact")?;
@@ -447,9 +471,11 @@ fn main() -> Result<()> {
             "seed": cli.seed,
             "settle_s": cli.settle_s,
             "engram_mode": cli.engram_mode.as_str(),
+            "single_arm": cli.single_arm,
             "knobs": cli.knobs,
             "vocab": weights.config.vocab,
             "engram_files": engram_paths.iter().map(|p| p.file_name().and_then(|s| s.to_str()).unwrap_or("")).collect::<Vec<_>>(),
+            "engram_tables": engram_tables,
             "engram_row_cache_capacity_bytes": weights.engram.row_cache_capacity_bytes(),
             "load_ms": load_ms,
             "warm_tokens": warm_tokens,
@@ -462,10 +488,16 @@ fn main() -> Result<()> {
         }));
     }
 
-    let schedule = abba_schedule(cli.rounds);
+    let schedule: Vec<(usize, usize, bool)> = if cli.single_arm {
+        (0..cli.rounds).map(|r| (0, r, false)).collect()
+    } else {
+        abba_schedule(cli.rounds)
+    };
     let mut expected_hash: Option<String> = None;
     let mut wall_samples: Vec<(usize, bool, f64)> = Vec::with_capacity(cli.rounds);
     let mut gpu_samples: Vec<(usize, bool, f64)> = Vec::with_capacity(cli.rounds);
+    let mut wall_minus_gpu_samples: Vec<f64> = Vec::with_capacity(cli.rounds);
+    let mut disk_samples: Vec<f64> = Vec::with_capacity(cli.rounds);
 
     for (round_idx, &(block, pos, candidate)) in schedule.iter().enumerate() {
         ensure!(!CANCEL.load(Ordering::Relaxed), "cancelled");
@@ -546,24 +578,38 @@ fn main() -> Result<()> {
         };
 
         let gpu_ms = total_gpu_ms(&prof_report);
+        let wall_minus_gpu_ms = gpu_ms.map(|g| wall_ms - g);
         let tok_s = cli.pp as f64 * 1000.0 / wall_ms;
         let gpu_tok_s = gpu_ms.map(|g| cli.pp as f64 * 1000.0 / g);
         let execution_ok = prefill_report.execution == PrefillExecution::ShrinkingCed
             && prefill_report.fallback.is_none();
+        let (rc_rows, rc_bytes, rc_hits, rc_misses) = weights.engram.row_cache_stats();
 
         emit(json!({
             "kind": "round",
             "round": round_idx,
             "block": block,
             "pos": pos,
-            "arm": if candidate { "B" } else { "A" },
+            "arm": if cli.single_arm { "single" } else if candidate { "B" } else { "A" },
             "candidate": candidate,
             "gpu_ms": gpu_ms,
             "gpu_tok_s": gpu_tok_s,
             "wall_ms": wall_ms,
+            "wall_minus_gpu_ms": wall_minus_gpu_ms,
             "tok_s": tok_s,
             "disk_read_bytes": prof_report.process_disk_read_bytes,
             "pageins": prof_report.process_pageins,
+            "engram_read_rows": prof_report.engram_read_rows,
+            "engram_read_bytes": prof_report.engram_read_bytes,
+            "engram_read_page_bytes": prof_report.engram_read_page_bytes,
+            "engram_read_wall_ms": prof_report.engram_read_wall_ms,
+            "engram_advise_rows": prof_report.engram_advise_rows,
+            "engram_advise_page_bytes": prof_report.engram_advise_page_bytes,
+            "engram_advise_wall_ms": prof_report.engram_advise_wall_ms,
+            "engram_row_cache_rows": rc_rows,
+            "engram_row_cache_bytes": rc_bytes,
+            "engram_row_cache_hits": rc_hits,
+            "engram_row_cache_misses": rc_misses,
             "purge_pages_before": purge_before_pages,
             "purge_pages_after": purge_after_pages,
             "settle_wait_s": settled_waited_s,
@@ -593,28 +639,62 @@ fn main() -> Result<()> {
         wall_samples.push((block, candidate, wall_ms));
         if let Some(g) = gpu_ms {
             gpu_samples.push((block, candidate, g));
+            wall_minus_gpu_samples.push(wall_ms - g);
+        }
+        if let Some(d) = prof_report.process_disk_read_bytes {
+            disk_samples.push(d as f64);
         }
     }
 
-    let gpu_summary = if gpu_samples.len() == cli.rounds {
-        Some(summarize_metric(cli.rounds, &gpu_samples))
-    } else {
-        None
+    let primary_metric = match cli.engram_mode {
+        EngramMode::Warm => "gpu_ms",
+        EngramMode::Purge => "wall_ms",
     };
-    let wall_summary = summarize_metric(cli.rounds, &wall_samples);
 
-    emit(json!({
-        "kind": "summary",
-        "primary_metric": "gpu_ms",
-        "pp": cli.pp,
-        "rounds": cli.rounds,
-        "engram_mode": cli.engram_mode.as_str(),
-        "knobs": cli.knobs,
-        "gpu": gpu_summary,
-        "wall": wall_summary,
-        "all_exact": true,
-        "logit_hash": expected_hash,
-    }));
+    if cli.single_arm {
+        let walls: Vec<f64> = wall_samples.iter().map(|(_, _, v)| *v).collect();
+        let gpus: Vec<f64> = gpu_samples.iter().map(|(_, _, v)| *v).collect();
+        emit(json!({
+            "kind": "summary",
+            "mode": "single_arm",
+            "primary_metric": primary_metric,
+            "pp": cli.pp,
+            "rounds": cli.rounds,
+            "engram_mode": cli.engram_mode.as_str(),
+            "wall_median_ms": median(&walls),
+            "wall_mean_ms": mean(&walls),
+            "wall_spread_pct": spread_pct(&walls),
+            "gpu_median_ms": (!gpus.is_empty()).then(|| median(&gpus)),
+            "gpu_mean_ms": (!gpus.is_empty()).then(|| mean(&gpus)),
+            "gpu_spread_pct": (!gpus.is_empty()).then(|| spread_pct(&gpus)),
+            "wall_minus_gpu_median_ms": (!wall_minus_gpu_samples.is_empty()).then(|| median(&wall_minus_gpu_samples)),
+            "wall_minus_gpu_mean_ms": (!wall_minus_gpu_samples.is_empty()).then(|| mean(&wall_minus_gpu_samples)),
+            "disk_read_bytes_median": (!disk_samples.is_empty()).then(|| median(&disk_samples)),
+            "all_exact": true,
+            "logit_hash": expected_hash,
+        }));
+    } else {
+        let gpu_summary = if gpu_samples.len() == cli.rounds {
+            Some(summarize_metric(cli.rounds, &gpu_samples))
+        } else {
+            None
+        };
+        let wall_summary = summarize_metric(cli.rounds, &wall_samples);
+
+        emit(json!({
+            "kind": "summary",
+            "mode": "abba",
+            "primary_metric": primary_metric,
+            "pp": cli.pp,
+            "rounds": cli.rounds,
+            "engram_mode": cli.engram_mode.as_str(),
+            "knobs": cli.knobs,
+            "gpu": gpu_summary,
+            "wall": wall_summary,
+            "all_exact": true,
+            "logit_hash": expected_hash,
+        }));
+    }
 
     Ok(())
 }

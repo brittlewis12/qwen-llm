@@ -180,8 +180,8 @@ fn masked_reindex_mid_enabled() -> bool {
 }
 
 crate::env_flag!(
-    /// Fuse the pruned-depth 4096-row compressor/key publication chain with the per-row RMS reduction tree on M5 Ultra; experimental, default off.
-    default_off publication_4k_env,
+    /// Fuse the pruned-depth 4096-row compressor/key publication chain with the per-row RMS reduction tree on M5 Ultra; qualified bitwise and GPU-time A/B default on, set to 0 to restore per-row publication.
+    default_on publication_4k_env,
     "QWEN_V41_PUBLICATION_4K"
 );
 

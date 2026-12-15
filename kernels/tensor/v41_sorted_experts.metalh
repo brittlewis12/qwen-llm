@@ -269,6 +269,133 @@ kernel void v41_sorted_gu(constant uint4 &dims [[buffer(0)]],
     }
 }
 
+template <int FORMAT, int BYTES,
+          void (*DEQ)(device const uchar *, short, thread half4x4 &),
+          int QBLOCK = 256>
+kernel void v41_sorted_gu_direct(constant uint4 &dims [[buffer(0)]],
+                          device const uchar *gate [[buffer(1)]],
+                          device const uchar *up [[buffer(2)]],
+                          device const half *x [[buffer(3)]],
+                          device const int *plan [[buffer(4)]],
+                          device const int *ids [[buffer(5)]],
+                          constant uint2 &routes [[buffer(7)]],
+                          constant float &limit [[buffer(8)]],
+                          device const float *weights [[buffer(9)]],
+                          device half *sorted_inner [[buffer(10)]],
+                          threadgroup uchar *scratch [[threadgroup(0)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          ushort tid [[thread_index_in_threadgroup]],
+                          ushort sg [[simdgroup_index_in_threadgroup]]) {
+    // dims = K, M, E, N; routes = slots, topk.
+    constexpr int KS = 64, WS = 72;
+    const device int *offs = plan;
+    const device int *tiles = plan + dims.z + 1;
+    int tile = group.y;
+    if (tile >= tiles[dims.z]) return;
+    int lo = 0, hi = int(dims.z) - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (tiles[mid] <= tile) lo = mid; else hi = mid - 1;
+    }
+    int m0 = offs[lo] + (tile - tiles[lo]) * 64;
+    int live = min(64, offs[lo + 1] - m0);
+    // Device tensor slices must fit, including the final partial run.
+    int a0 = min(m0, int(routes.x) - 64), shift = m0 - a0;
+    uint n0 = group.x * 64;
+    uint row = n0 + tid % 64;
+    ulong row_bytes = ulong(dims.x / QBLOCK) * BYTES;
+    device const uchar *w = (tid < 64 ? gate : up)
+                         + (ulong(lo) * dims.y + row) * row_bytes;
+    threadgroup half *wt = (threadgroup half *)scratch;
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        32, 32, KS, false, true, true,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    threadgroup half *at = wt + 128 * WS;
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> A(
+        at, dextents<int, 2>(KS, 64), array<int, 2>{1, 64});
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> B(
+        wt + 32 * sg * WS, dextents<int, 2>(KS, 32), array<int, 2>{1, WS});
+    auto a_lo = A.template slice<KS, 32>(0, 0);
+    auto a_hi = A.template slice<KS, 32>(0, 32);
+    auto b = B.template slice<KS, 32>(0, 0);
+    auto c0 = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a_lo)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    auto c1 = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a_lo)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < c0.get_capacity(); ++i) { c0[i] = 0; c1[i] = 0; }
+    for (uint k = 0; k < dims.x; k += KS) {
+        v41_sorted_decode_slab<FORMAT, BYTES, DEQ, QBLOCK>(w, k, wt + tid * WS);
+        const int r = int(tid & 63);
+        const int seg = int(tid >> 6);
+        const int rs = a0 + r;
+        int slot = -1;
+        if (rs >= m0 && rs < m0 + live)
+            slot = ids[lo * dims.w + rs - offs[lo]];
+        threadgroup half *adst = at + r * 64 + seg * 32;
+        if (slot >= 0 && uint(slot) < routes.x) {
+            device const half *asrc = x + ulong(slot / int(routes.y)) * dims.x + k + seg * 32;
+            for (int c = 0; c < 8; ++c)
+                *(threadgroup half4 *)(adst + 4 * c) = *(device const half4 *)(asrc + 4 * c);
+        } else {
+            for (int c = 0; c < 8; ++c)
+                *(threadgroup half4 *)(adst + 4 * c) = half4(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (shift < 32) op.run(a_lo, b, c0);
+        if (shift + live > 32) op.run(a_hi, b, c1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float *stage = (threadgroup float *)scratch;
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> C(
+        stage + 1024 * sg, dextents<int, 2>(32, 32), array<int, 2>{1, 32});
+    for (int h = 0; h < 2; ++h) {
+        int r0 = max(32 * h, shift), r1 = min(32 * h + 32, shift + live);
+        if (r0 >= r1) continue;
+        if (h == 0) c0.store(C); else c1.store(C);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 32 * 64; i += 128) {
+            int r = 32 * h + int(i / 64);
+            uint col = i % 64;
+            if (r < r0 || r >= r1) continue;
+            uint at = (col / 32) * 1024 + uint(r - 32 * h) * 32 + col % 32;
+            float g = min(stage[at], limit);
+            float u = clamp(stage[2048 + at], -limit, limit);
+            stage[at] = g / (1.0f + exp(-g)) * u;
+        }
+        // Preserve the two F32 rounding boundaries of the incumbent chain:
+        // raw SwiGLU, then weighted activation, then the F16 conversion. A
+        // shared barrier prevents reassociation across either stored value.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 32 * 64; i += 128) {
+            int r = 32 * h + int(i / 64);
+            uint col = i % 64;
+            if (r < r0 || r >= r1) continue;
+            uint at = (col / 32) * 1024 + uint(r - 32 * h) * 32 + col % 32;
+            int slot = ids[lo * dims.w + a0 + r - offs[lo]];
+            if (slot >= 0 && uint(slot) < routes.x) stage[at] = stage[at] * weights[slot];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 32 * 64; i += 128) {
+            int r = 32 * h + int(i / 64);
+            uint col = i % 64;
+            if (r < r0 || r >= r1) continue;
+            uint at = (col / 32) * 1024 + uint(r - 32 * h) * 32 + col % 32;
+            sorted_inner[ulong(a0 + r) * dims.y + n0 + col] = half(stage[at]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+typedef decltype(v41_sorted_gu_direct<2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s>) v41_sorted_gu_direct_t;
+#define V41_SORTED_GU_DIRECT(suffix, FORMAT, BYTES, DEQ) \
+    template [[host_name("v41_sorted_gu_direct_" #suffix)]] kernel v41_sorted_gu_direct_t v41_sorted_gu_direct<FORMAT, BYTES, DEQ>;
+V41_SORTED_GU_DIRECT(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
+V41_SORTED_GU_DIRECT(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
+V41_SORTED_GU_DIRECT(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
+V41_SORTED_GU_DIRECT(iq3_xxs, 3, QT_IQ3_XXS_BYTES, v41_dequantize_iq3_xxs_fast)
+V41_SORTED_GU_DIRECT(q3_K, 3, QT_Q3_K_BYTES, qt_dequantize_q3_K)
+
 typedef decltype(v41_sorted_gu<2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s>) v41_sorted_gu_t;
 #define V41_SORTED_GU(suffix, FORMAT, BYTES, DEQ) \
     template [[host_name("v41_sorted_gu_" #suffix)]] kernel v41_sorted_gu_t v41_sorted_gu<FORMAT, BYTES, DEQ>;

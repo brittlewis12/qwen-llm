@@ -1,6 +1,6 @@
 # DeepSeek V4.1 exact late-4K publication re-measurement — 2026-12-14
 
-Status: restored behind default-off `QWEN_V41_PUBLICATION_4K=1` on branch `perf/v41-publication-4k` (base `1a431ba84`, measurement build `cca986949`). Bitwise exactness passes on all signatures; purged native `qwen-bench suite` walls do **not** establish sign agreement at `pp131072` under cold GGUF paging + shared-host load (`2/3` positive, order-dominated ±13% swing).
+Status: promoted default-on (`QWEN_V41_PUBLICATION_4K=0` rollback) at `09932b907` on branch `perf/v41-publication-4k` (base `1a431ba84`). Decision basis: 100% bitwise exact across all signatures and rounds; in-process GPU-time A/B positive in `2/2` blocks at both `pp49152` (`-700 ms`, `+4.23%`) and `pp131072` (`-2.04 s` mean / `-1.93 s` median, `+4.42%` / `+4.16%`); wall and served gates confounded by cold Engram SSD I/O on a shared host (`~/ghost`). Prior unresolved observations (Nov 12 unpurged served BA `0.8797x` and Stage 2 single warm-weight cross-process pair `0.7811x`) remain retained below.
 
 ## Build and artifact
 
@@ -130,3 +130,33 @@ All 8 rounds produced the identical endpoint Blake3 hash `a18e9290c0adee9cfc2a1d
   - GPU speedup: **`1.04227x` (`-699.6 ms`, `+4.23%`)**, with **`2/2` blocks positive** (Block 0: `17,155.0 / 16,703.4 ms = 1.0270x`; Block 1: `17,248.1 / 16,523.6 ms = 1.0438x`). This matches the Nov 12 isolated publication-chain reduction (`~167 ms/chunk × 4 late chunks = ~668 ms`).
   - Meanwhile `wall_ms - gpu_ms` (exposed host + SSD read/decode of 33–37 GB purged cold Engram under host load `24–34`) swung from **`11.19 s` to `19.35 s` (`8.16 s` range)**, driving the `16–27%` within-arm wall spread.
 - **Early stop:** Because 48K within-arm wall spread (`16.04%` / `27.26%`) exceeded the `~3%` noise-floor threshold, the campaign stopped after `pp49152` without running `pp131072` per protocol.
+
+## Stage 4: generic `env_flag!` override, 128K `--engram warm` GPU confirmation, and default-on promotion
+
+Moved the `perf-ablations` thread-local override into `crate::env_flag!` (`override_bool` / `scope_bool` / `scope_bools`, `83d19c332`; `const fn -> None` zero-cost stub in production builds) and removed the bespoke `publication_4k_override`/`publication_4k_scope`. Extended `v41_root_prefill_ab` (`179434994`) with `--engram warm|purge`, repeatable `--knob ENV_NAME`, and GPU-time as the primary metric. Built release on M5 Ultra at `179434994` (`v41_root_prefill_ab` SHA256 `4a5fa869370a854f29d8e21e296cbfef82ba940bdf257fc404c12682253a685d`).
+
+### `pp131072 --engram warm` (128K cold root, 8 rounds `ABBA BAAB`, single `45m` lease)
+
+Pre-settled thermal to `<= 1` for 60 s (`100.3 s` wait), ran one untimed full `pp131072` warmup pass (`95.23 s` wall, `50,253.97 ms` GPU, `78.59 GB` disk read, `0` pageins), then 8 rounds (`settle_s = 45`, `QWEN_V41_ENGRAM_ROW_CACHE_MB=0`, verified `nice = 0`). Raw data: `metagross:~/qwen-runs/2026-12-14-v41-pub4k/inproc-pp131072-warm.jsonl`.
+
+| Round | Block (Order) | Arm (`pub4k`) | GPU ms (GPU tok/s) | Wall ms (wall tok/s) | Disk read GB | Pageins | Thermal | Load 1m | Bitwise |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| 0 | 0 (`ABBA`) | A (`0`) | 47,713.81 (2,747.05) | 93,651.79 (1,399.57) | 70.390 | 0 | 1->1 | 44.9->41.4 | exact |
+| 1 | 0 (`ABBA`) | B (`1`) | 46,708.93 (2,806.14) | 109,791.23 (1,193.83) | 83.875 | 0 | 1->1 | 43.5->38.7 | exact |
+| 2 | 0 (`ABBA`) | B (`1`) | 46,910.18 (2,794.11) | 102,649.01 (1,276.89) | 84.491 | 0 | 1->1 | 37.9->45.3 | exact |
+| 3 | 0 (`ABBA`) | A (`0`) | 48,801.78 (2,685.80) | 89,764.41 (1,460.18) | 80.795 | 0 | 1->1 | 36.9->35.7 | exact |
+| 4 | 1 (`BAAB`) | B (`1`) | 45,951.52 (2,852.40) | 76,074.51 (1,722.94) | 75.326 | 0 | 1->1 | 27.4->24.2 | exact |
+| 5 | 1 (`BAAB`) | A (`0`) | 49,040.56 (2,672.73) | 84,828.44 (1,545.14) | 77.222 | 0 | 1->1 | 26.2->23.2 | exact |
+| 6 | 1 (`BAAB`) | A (`0`) | 46,989.18 (2,789.41) | 71,241.38 (1,839.83) | 86.191 | 0 | 1->1 | 26.5->20.4 | exact |
+| 7 | 1 (`BAAB`) | B (`1`) | 44,826.01 (2,924.02) | 59,871.88 (2,189.21) | 65.044 | 0 | 1->0 | 16.1->15.1 | exact |
+
+- **Bitwise witness:** **8/8 rounds exact** (`logit_hash = 4d745e415748885a09a428fca337ae4f3f59dd6e603948f7f03fbf3deba209f5`), `pageins = 0` on all 8 rounds, `execution_shrinking_ced = true`, thermal `<= 1` throughout.
+- **Primary metric — GPU time (`gpu_ms`):**
+  - Arm A (`pub=0`): median **`48,257.79 ms`** (`2,716.08 GPU tok/s`), mean **`48,136.33 ms`**, spread **`4.25%`**.
+  - Arm B (`pub=1`): median **`46,330.22 ms`** (`2,829.08 GPU tok/s`), mean **`46,099.16 ms`**, spread **`4.50%`**.
+  - Ratios (`A / B`): median **`1.04161x`** (`+4.16%`, **`-1,927.6 ms`**), mean **`1.04419x`** (`+4.42%`, **`-2,037.2 ms`**), block geomean **`1.04431x`** (`+4.43%`).
+  - Block sign agreement: **`2/2` blocks positive (`sign_agrees = true`)** — Block 0 (`ABBA`): `48,257.79 / 46,809.55 ms = 1.03094x` (`-1,448.2 ms`); Block 1 (`BAAB`): `48,014.87 / 45,388.77 ms = 1.05786x` (`-2,626.1 ms`).
+- **Secondary metric — wall time (`wall_ms`):**
+  - Arm A median `87,296.42 ms` (mean `84,871.51 ms`, spread `25.67%`); Arm B median `89,361.76 ms` (mean `87,096.66 ms`, spread `55.86%`); median ratio `0.97689x`, block geomean `0.99558x` (`1/2` blocks positive: Block 0 `0.8634x` at load `37–45`, Block 1 `1.1480x` at load `15–27`).
+  - Even with `--engram warm`, `155 GB` resident weights + `78 GB` Engram + `12 GB` scratch (~245 GB / 256 GB RAM) caused `65–86 GB` of Engram `pread` disk reads per round under `~/ghost` memory/load pressure, so wall time tracked host load (`109.8 s -> 59.9 s` as load fell `45 -> 15`) while GPU time remained steady (`4.25% / 4.50%` spread) and cleanly isolated the `2/2`-block speedup.
+- **Promotion:** Promoted `QWEN_V41_PUBLICATION_4K` default-on (`=0` rollback) at `09932b907` with unchanged M5 Ultra device/shape qualification and regenerated `docs/ENV.md`.

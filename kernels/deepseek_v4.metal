@@ -5214,6 +5214,38 @@ kernel void kernel_deepseek_v4_hc_post_batch(
     output[index] = value;
 }
 
+// kernel_deepseek_v4_hc_post_batch that also folds the finite check of the
+// block output (bit 4 of `status`, as kernel_deepseek_v41_attention_finite) into
+// the post, saving that kernel's separate pass over the block. The value of
+// every output element is computed exactly as in hc_post_batch.
+kernel void kernel_deepseek_v41_hc_post_batch_finite(
+        constant ds4_hc_batch_args & args [[buffer(0)]],
+        device const float * block [[buffer(1)]],
+        device const float * residual [[buffer(2)]],
+        device const float * post [[buffer(3)]],
+        device const float * combination [[buffer(4)]],
+        device float * output [[buffer(5)]],
+        device atomic_uint * status [[buffer(6)]],
+        uint index [[thread_position_in_grid]]) {
+    const uint residual_width = args.hidden_size * DS4_CONNECTIONS;
+    const uint total = args.n_tokens * residual_width;
+    if (index >= total) return;
+    const uint token = index / residual_width;
+    const uint within = index % residual_width;
+    const uint destination = within / args.hidden_size;
+    const uint dimension = within % args.hidden_size;
+    const uint combination_start = token * DS4_CONNECTIONS * DS4_CONNECTIONS;
+    const float b = block[token * args.hidden_size + dimension];
+    if (destination == 0u && !isfinite(b)) atomic_fetch_or_explicit(status, 4u, memory_order_relaxed);
+    float value = b
+        * post[token * DS4_CONNECTIONS + destination];
+    for (uint source = 0; source < DS4_CONNECTIONS; ++source) {
+        value += combination[combination_start + source * DS4_CONNECTIONS + destination]
+            * residual[token * residual_width + source * args.hidden_size + dimension];
+    }
+    output[index] = value;
+}
+
 kernel void kernel_deepseek_v4_pack_attention_group(
         constant ds4_group_pack_args & args [[buffer(0)]],
         device const float * input [[buffer(1)]],

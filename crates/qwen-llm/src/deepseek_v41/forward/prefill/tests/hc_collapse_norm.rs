@@ -50,3 +50,60 @@ fn collapse_norm_rows_match_separate_dispatches_bitwise() {
         }
     }
 }
+
+fn read_status(t: &MetalTensor) -> i32 {
+    assert_eq!(t.dtype, GgmlType::I32);
+    unsafe {
+        *t.buffer
+            .contents()
+            .as_ptr()
+            .cast::<i32>()
+            .add((t.offset / 4) as usize)
+    }
+}
+
+#[test]
+fn post_rows_finite_matches_post_rows_and_flags_non_finite_blocks() {
+    let _lease = crate::metal::acquire_metal_benchmark_lease().expect("production GPU lease");
+    let ctx = MetalContext::new().unwrap();
+    let (hidden, rows) = (5120usize, 37usize);
+    let x = upload(
+        &ctx,
+        &fill(4 * hidden * rows, 11, 40.0),
+        vec![hidden as u64, 4, rows as u64],
+    )
+    .unwrap();
+    let post = upload(&ctx, &fill(4 * rows, 13, 2.0), vec![4, rows as u64]).unwrap();
+    let comb = upload(&ctx, &fill(16 * rows, 17, 2.0), vec![4, 4, rows as u64]).unwrap();
+    for poison in [None, Some(f32::NAN), Some(f32::NEG_INFINITY)] {
+        let mut block_values = fill(hidden * rows, 19, 10.0);
+        if let Some(value) = poison {
+            block_values[hidden * 9 + 1234] = value;
+        }
+        let block = upload(&ctx, &block_values, vec![hidden as u64, rows as u64]).unwrap();
+        let expected = allocate(&ctx, 4 * hidden, rows, GgmlType::F32)
+            .unwrap()
+            .view_bytes(0, vec![hidden as u64, 4, rows as u64]);
+        let actual = allocate(&ctx, 4 * hidden, rows, GgmlType::F32)
+            .unwrap()
+            .view_bytes(0, vec![hidden as u64, 4, rows as u64]);
+        let status = allocate(&ctx, 1, 1, GgmlType::I32).unwrap();
+        let command = ctx.queue.commandBuffer().unwrap();
+        let enc = KernelEncoder::begin(&command);
+        metal::encode_mhc4_post_rows(
+            &ctx, &enc, hidden, rows, &block, &x, &post, &comb, &expected,
+        )
+        .unwrap();
+        metal::encode_mhc4_post_rows_finite(
+            &ctx, &enc, hidden, rows, &block, &x, &post, &comb, &actual, &status,
+        )
+        .unwrap();
+        enc.end();
+        metal::commit_and_wait(&command).unwrap();
+        let (expected, actual) = (f32_slice(&expected).unwrap(), f32_slice(&actual).unwrap());
+        for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "poison {poison:?} element {i}");
+        }
+        assert_eq!(read_status(&status), if poison.is_some() { 4 } else { 0 });
+    }
+}

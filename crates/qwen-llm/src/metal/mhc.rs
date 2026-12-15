@@ -487,6 +487,64 @@ pub fn encode_mhc4_post_rows(
     Ok(())
 }
 
+/// [`encode_mhc4_post_rows`] that also ORs bit 4 into `status` (one I32 word)
+/// when any element of `block_output` is non-finite, replacing the separate
+/// finite pass over the block. Output values are bitwise those of the plain post.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mhc4_post_rows_finite(
+    ctx: &MetalContext,
+    enc: &KernelEncoder,
+    hidden: usize,
+    rows: usize,
+    block_output: &MetalTensor,
+    residual: &MetalTensor,
+    post: &MetalTensor,
+    comb: &MetalTensor,
+    output: &MetalTensor,
+    status: &MetalTensor,
+) -> Result<(), MetalError> {
+    const K: &str = "mhc4_post_rows_finite";
+    require_serial(K, enc)?;
+    let (h, len) = residual_geometry(K, hidden)?;
+    let n = rows_u32(K, rows)?;
+    let r = rows as u64;
+    check_f32(K, block_output, &[hidden as u64, r], false, "block output")?;
+    check_f32(K, residual, &[hidden as u64, 4, r], false, "residual")?;
+    check_f32(K, post, &[4, r], false, "post")?;
+    check_f32(K, comb, &[4, 4, r], false, "combination")?;
+    check_f32(K, output, &[hidden as u64, 4, r], true, "output")?;
+    check_disjoint(
+        K,
+        output,
+        &[
+            (block_output, "block output"),
+            (residual, "residual"),
+            (post, "post"),
+            (comb, "combination"),
+        ],
+    )?;
+    if status.dtype != GgmlType::I32 || status.n_elements() == 0 || !status.is_writable() {
+        return Err(bad(K, "status must be a writable I32 word".to_string()));
+    }
+    let pso = ctx.pipeline("kernel_deepseek_v41_hc_post_batch_finite")?;
+    enc.set_pipeline(&pso);
+    enc.set_bytes(
+        0,
+        &RowsArgs {
+            hidden_size: h,
+            n_tokens: n,
+        },
+    );
+    enc.set_tensor(1, block_output);
+    enc.set_tensor(2, residual);
+    enc.set_tensor(3, post);
+    enc.set_tensor(4, comb);
+    enc.set_tensor(5, output);
+    enc.set_tensor(6, status);
+    dispatch_linear(enc, len * rows);
+    Ok(())
+}
+
 /// `output = silu(min(gate, clamp)) * clamp(up, -clamp, clamp)` elementwise.
 /// `output` may be exactly `gate` or exactly `up` (same bytes); any other
 /// overlap is refused.

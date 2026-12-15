@@ -9,14 +9,8 @@ use crate::metal::checks::{
 };
 
 crate::env_flag!(
-    /// Use the bitwise-identical cheaper IQ decoders in the V4.1 sorted expert tiles; off keeps the incumbent decoder.
-    default_off iq_fast_decode_enabled,
-    "QWEN_V41_IQ_FAST_DECODE"
-);
-
-crate::env_flag!(
-    /// Admit Q3_K gate/up and Q3_K/IQ3_S/MXFP4 down banks into the V4.1 sorted expert path; off keeps the incumbent route.
-    default_off sorted_extended_enabled,
+    /// Route Q3_K gate/up and Q3_K/IQ3_S/MXFP4 down banks through the V4.1 sorted expert path; 0 restores the incumbent route.
+    default_on sorted_extended_enabled,
     "QWEN_V41_SORTED_EXTENDED"
 );
 
@@ -37,12 +31,15 @@ fn sorted_down_supported(dtype: GgmlType) -> bool {
 }
 
 pub(crate) fn sorted_banks_supported(gu: GgmlType, down: GgmlType) -> bool {
-    (sorted_iq_supported(gu) && sorted_iq_supported(down))
-        || (sorted_extended_enabled() && sorted_gu_supported(gu) && sorted_down_supported(down))
+    if sorted_extended_enabled() {
+        sorted_gu_supported(gu) && sorted_down_supported(down)
+    } else {
+        sorted_iq_supported(gu) && sorted_iq_supported(down)
+    }
 }
 
 #[derive(Clone, Copy)]
-pub struct SortedExpertGeometry {
+pub(crate) struct SortedExpertGeometry {
     pub hidden: usize,
     pub inner: usize,
     pub experts: usize,
@@ -65,7 +62,7 @@ fn extent(dims: &[usize]) -> Result<usize, MetalError> {
 /// cells; plan occupies a disjoint 2(E+1)-cell tail in that same allocation.
 /// `packed` may alias `output`: only GU reads packed, and down starts afterward.
 /// Every other output/scratch binding must be disjoint from live inputs.
-pub struct SortedExperts<'a> {
+pub(crate) struct SortedExperts<'a> {
     pipelines: [Pipeline; 4],
     banks: [&'a MetalTensor; 3],
     x: &'a MetalTensor,
@@ -82,7 +79,7 @@ pub struct SortedExperts<'a> {
 
 impl<'a> SortedExperts<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(
+    pub(crate) fn prepare(
         ctx: &MetalContext,
         enc: &KernelEncoder,
         banks: [&'a MetalTensor; 3],
@@ -201,26 +198,11 @@ impl<'a> SortedExperts<'a> {
         )?;
         check_disjoint(KERNEL, inner, &[(packed, "packed"), (output, "output")])?;
         let suffix = |w: &MetalTensor| moe_grouped_generic_layout(w.dtype).unwrap().suffix;
-        let tag = |w: &MetalTensor| {
-            if iq_fast_decode_enabled() && sorted_iq_supported(w.dtype) {
-                "fast_"
-            } else {
-                ""
-            }
-        };
         let pipelines = [
             ctx.tensor_pipeline("v41_sorted_plan")?,
             ctx.tensor_pipeline("v41_sorted_pack")?,
-            ctx.tensor_pipeline(&format!(
-                "v41_sorted_gu_{}{}",
-                tag(banks[0]),
-                suffix(banks[0])
-            ))?,
-            ctx.tensor_pipeline(&format!(
-                "v41_sorted_down_{}{}",
-                tag(banks[2]),
-                suffix(banks[2])
-            ))?,
+            ctx.tensor_pipeline(&format!("v41_sorted_gu_{}", suffix(banks[0])))?,
+            ctx.tensor_pipeline(&format!("v41_sorted_down_{}", suffix(banks[2])))?,
         ];
         for p in &pipelines[2..] {
             if p.threadExecutionWidth() != 32
@@ -249,7 +231,7 @@ impl<'a> SortedExperts<'a> {
     }
 
     /// Plan, pack, then fused clipped SwiGLU/weight/half store. No host readback.
-    pub fn encode_gate_up(&self, enc: &KernelEncoder) {
+    pub(crate) fn encode_gate_up(&self, enc: &KernelEncoder) {
         let g = self.g;
         enc.set_pipeline(&self.pipelines[0]);
         enc.set_tensor(0, self.counts);
@@ -317,7 +299,7 @@ impl<'a> SortedExperts<'a> {
         self.dispatch(enc, g.inner / 64);
     }
 
-    pub fn encode_down(&self, enc: &KernelEncoder) {
+    pub(crate) fn encode_down(&self, enc: &KernelEncoder) {
         let g = self.g;
         enc.set_pipeline(&self.pipelines[3]);
         enc.set_bytes(

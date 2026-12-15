@@ -1,3 +1,6 @@
+// Exhaustive bit-equality checks: the reference arithmetic below is the
+// test-only old decoder (float sign multiply, shifts/masks), compared against
+// the production sorted-tile decoders' unpack and sign-XOR forms.
 const QUANT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../kernels/quant_tiles.h"

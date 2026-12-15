@@ -35,10 +35,10 @@ fn sorted_extended_host_instantiations_match_generic_dequant() {
         );
     }
     assert!(V41_SORTED.contains("host_name(\"v41_sorted_down_mxfp4\")"));
-    assert!(
-        V41_SORTED.contains("v41_sorted_down<4, QT_MXFP4_BYTES, qt_dequantize_mxfp4, false, 32>")
-    );
+    assert!(V41_SORTED.contains("v41_sorted_down<4, QT_MXFP4_BYTES, qt_dequantize_mxfp4, 32>"));
     assert!(QUANT_TILES_H.contains("inline void qt_dequantize_mxfp4("));
+    assert!(!V41_SORTED.contains("v41_sorted_gu_fast_"));
+    assert!(!V41_SORTED.contains("v41_sorted_down_fast_"));
 
     let layout = |dtype| {
         MOE_GROUPED_GENERIC_LAYOUTS

@@ -2801,6 +2801,20 @@
   },
   {
     "target": "lib",
+    "name": "deepseek_v41::forward::prefill::tests::hc_collapse_norm::collapse_norm_rows_match_separate_dispatches_bitwise",
+    "class": "gpu",
+    "ignored": false,
+    "reason": "Metal context, allocation or dispatch witness; parent GPU lane only."
+  },
+  {
+    "target": "lib",
+    "name": "deepseek_v41::forward::prefill::tests::hc_collapse_norm::post_rows_finite_matches_post_rows_and_flags_non_finite_blocks",
+    "class": "gpu",
+    "ignored": false,
+    "reason": "Metal context, allocation or dispatch witness; parent GPU lane only."
+  },
+  {
+    "target": "lib",
     "name": "deepseek_v41::forward::prefill::tests::headless_prefill_skips_head_including_single_row_and_tail",
     "class": "gpu",
     "ignored": false,

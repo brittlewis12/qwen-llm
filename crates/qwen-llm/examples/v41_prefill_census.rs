@@ -30,6 +30,30 @@ fn thermal() -> Result<u32> {
     ensure!(level < 3, "thermal pressure >=3");
     Ok(level)
 }
+/// `QWEN_CENSUS_SETTLE_S=N`: before every cell, wait until thermal pressure has
+/// stayed <= 1 for N seconds (polled every 5 s, bounded at ten minutes).
+fn settle() -> Result<()> {
+    let need: u64 = std::env::var("QWEN_CENSUS_SETTLE_S")
+        .ok()
+        .map_or(Ok(0), |v| v.parse())?;
+    if need == 0 {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let mut calm = None;
+    loop {
+        if thermal()? <= 1 {
+            let since = *calm.get_or_insert_with(Instant::now);
+            if since.elapsed().as_secs() >= need {
+                return Ok(());
+            }
+        } else {
+            calm = None;
+        }
+        ensure!(started.elapsed().as_secs() < 600, "thermal did not settle");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
 fn cold(f: &Forward<'_>, s: &mut State, ids: &[u32]) -> Result<Vec<f32>> {
     cold_profiled(f, s, ids, None, 0)
 }
@@ -257,6 +281,7 @@ fn main() -> Result<()> {
         } else {
             candidate
         };
+        settle()?;
         let mut s = f.new_state(context)?;
         f.restore_snapshot(&mut s, &snap)?;
         let scope = if mode == "stages" {

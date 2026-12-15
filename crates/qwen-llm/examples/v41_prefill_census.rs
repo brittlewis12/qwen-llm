@@ -136,6 +136,7 @@ fn execute(
         const HC_NORM: &str = "QWEN_V41_HC_COLLAPSE_NORM";
         const HC_POST: &str = "QWEN_V41_HC_POST_FINITE";
         const SORTED: &str = "QWEN_V41_SORTED_EXPERT";
+        const SORTED_EXTENDED: &str = "QWEN_V41_SORTED_EXTENDED";
         let knobs: &[&str] = match if experiment == "baseline" {
             control_for
         } else {
@@ -147,6 +148,7 @@ fn execute(
             "hc-bundle" => &[HC_NORM, HC_POST],
             "f16-bundle" => &[PRODUCER, HC_NORM, HC_POST],
             "sorted-expert" => &[SORTED],
+            "sorted-extended" => &[SORTED_EXTENDED],
             _ => &[],
         };
         let _knobs =
@@ -168,7 +170,7 @@ fn execute(
             "radix-coalesce" => E::RadixCoalesce(true),
             "index-radix" => E::IndexRadixCompose(true),
             "producer-f16" | "hc-collapse-norm" | "hc-post-finite" | "hc-bundle" | "f16-bundle"
-            | "sorted-expert" => E::Production,
+            | "sorted-expert" | "sorted-extended" => E::Production,
             _ => anyhow::bail!("experiment"),
         };
         with_prefill_experiment(e, run)
@@ -217,6 +219,7 @@ fn main() -> Result<()> {
                 | "hc-bundle"
                 | "f16-bundle"
                 | "sorted-expert"
+                | "sorted-extended"
                 | "masked-index-compact"
                 | "radix-coalesce"
                 | "index-radix"

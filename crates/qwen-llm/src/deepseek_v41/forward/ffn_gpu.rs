@@ -10,10 +10,10 @@ pub(super) mod tests;
 #[path = "ffn_gpu/tests/arithmetic.rs"]
 mod arithmetic_tests;
 
-/// Sorted native-IQ K64 tensor experts for qualified V4.1 prefill rows
-/// (1024..4096). Fuses clipped gate/up, weights and half storage, then sorted
-/// down; reuses existing scratch. Set to 0 for rectangular tiles. Decode,
-/// short rows and telemetry retain the incumbent path.
+// Sorted native-IQ K64 tensor experts for qualified V4.1 prefill rows
+// (1024..4096). Fuses clipped gate/up, weights and half storage, then sorted
+// down; reuses existing scratch. Set to 0 for rectangular tiles. Decode,
+// short rows and telemetry retain the incumbent path.
 crate::env_flag!(
     /// Default-on sorted native-IQ tensor experts for 1024..4096 V4.1 rows; 0 restores rectangular tiles. Existing half operands and F32 staging.
     default_on sorted_experts_enabled,

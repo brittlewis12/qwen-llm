@@ -1169,3 +1169,105 @@ kernel void kernel_deepseek_v41_attention_pv_tensor64_wide_rope(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// Producer-format variant of kernel_deepseek_v41_attention_pv_tensor64_wide_rope.
+// The F32 writeback is unchanged; the epilogue also stores the grouped F16 copy
+// that the output_a projections read (replaces group_rows + F32->F16 convert).
+// g = {first tile row, total chunk rows, 0, groups}. Adapted cooperative-pair
+// epilogue: see the notice above the unchanged variant.
+kernel void kernel_deepseek_v41_attention_pv_tensor64_wide_rope_grouped(
+    constant uint4 &a [[buffer(0)]], constant uint4 &b [[buffer(1)]],
+    device const float *raw [[buffer(3)]], device const float *compressed [[buffer(4)]],
+    device const uint *ids [[buffer(5)]], device const float *scores [[buffer(7)]],
+    device float *output [[buffer(2)]], device const float *freq [[buffer(9)]],
+    device atomic_uint *status [[buffer(10)]], constant uint4 &m [[buffer(11)]],
+    constant uint &pairs [[buffer(12)]],
+    device half *grouped [[buffer(13)]], constant uint4 &g [[buffer(14)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half vblk[V41_TT64_KEYS * V41_PV_WIDE_DIM];
+    threadgroup half pblk[V41_TT64_HEADS * V41_TT64_KEYS];
+    const uint r = group.y;
+    const uint4 rr = attention_row_raw(a, b, r);
+    const uint length = attention_row_length(b, r);
+    const uint selected = min(length, a.z);
+    const uint count = rr.y + selected;
+    device const uint *row_ids = ids + r * a.z;
+    device const float *srow = scores + r * m.y * a.w;
+    const bool invalid = srow[a.w - 1] == -1.0f;
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        V41_TT64_HEADS, V41_PV_WIDE_DIM, V41_TT64_KEYS, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroups<16>> op;
+    using p_t = tensor<threadgroup half, extents<int, V41_TT64_KEYS, V41_TT64_HEADS>, tensor_inline>;
+    using v_t = tensor<threadgroup half, extents<int, V41_PV_WIDE_DIM, V41_TT64_KEYS>, tensor_inline>;
+    p_t pt(pblk, extents<int, V41_TT64_KEYS, V41_TT64_HEADS>());
+    v_t vt(vblk, extents<int, V41_PV_WIDE_DIM, V41_TT64_KEYS>());
+
+    for (uint dc = 0; dc < 2; ++dc) {
+        auto acc = op.get_destination_cooperative_tensor<p_t, v_t, float>();
+#pragma clang loop unroll(full)
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            acc[i] = 0.0f;
+        }
+        if (!invalid) {
+            for (uint k0 = 0; k0 < count; k0 += V41_TT64_KEYS) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint e = tid; e < V41_TT64_KEYS * V41_PV_WIDE_DIM / 4; e += 512) {
+                    const uint key = e / (V41_PV_WIDE_DIM / 4), c4 = e % (V41_PV_WIDE_DIM / 4);
+                    const uint i = k0 + key;
+                    float4 v = float4(0.0f);
+                    if (i < count) {
+                        const device float *krow =
+                            attention_row_key(rr, raw, compressed, row_ids, i);
+                        v = ((device const float4 *)(krow + dc * V41_PV_WIDE_DIM))[c4];
+                    }
+                    ((threadgroup half4 *)vblk)[e] = half4(v);
+                }
+                for (uint e = tid; e < V41_TT64_HEADS * V41_TT64_KEYS; e += 512) {
+                    const uint h = e / V41_TT64_KEYS, kk = e % V41_TT64_KEYS;
+                    pblk[e] = half(k0 + kk < count ? srow[h * a.w + k0 + kk] : 0.0f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                op.run(pt, vt, acc);
+            }
+        }
+        // The cooperative destination assigns adjacent D coordinates in pairs.
+        // Keep each normalized quotient rounded to F32 before applying RoPE,
+        // matching normalize_rows followed by rope_rows under fast math.
+#pragma clang loop unroll(full)
+        for (ushort i = 0; i < acc.get_capacity(); i += 2) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto ij = acc.get_multidimensional_index(i);
+            const auto next = acc.get_multidimensional_index(i + 1);
+            const uint d = dc * V41_PV_WIDE_DIM + uint(ij[0]), h = uint(ij[1]);
+            if (next[0] != ij[0] + 1 || next[1] != ij[1]) {
+                atomic_fetch_or_explicit(status, 4u, memory_order_relaxed);
+                continue;
+            }
+            const float denom = srow[h * a.w + a.w - 1];
+            volatile float u = denom == -1.0f ? 0.0f : acc[i] / denom;
+            volatile float v = denom == -1.0f ? 0.0f : acc[i + 1] / denom;
+            if (!isfinite(float(u)) || !isfinite(float(v)))
+                atomic_fetch_or_explicit(status, 4u, memory_order_relaxed);
+            float x = float(u), y = float(v);
+            if (d >= a.x - 2 * pairs) {
+                const float angle = float(b.x + r) * freq[(d - (a.x - 2 * pairs)) / 2] * -1.0f;
+                const float c = cos(angle), sn = sin(angle);
+                x = float(u) * c - float(v) * sn;
+                y = float(u) * sn + float(v) * c;
+            }
+            device float *dst = output + (ulong(r) * m.y + h) * a.x + d;
+            dst[0] = x; dst[1] = y;
+            // Same F32 values, same round-to-nearest-even half conversion as
+            // kernel_scatter_offset_f32_to_f16, in the grouped row order of
+            // kernel_deepseek_v41_group_rows: [group][row][width].
+            const uint width = (m.y * a.x) / g.w;
+            const uint flat = h * a.x + d;
+            const uint grp = flat / width;
+            *(device half2 *)(grouped + (ulong(grp) * g.y + g.x + r) * width + (flat - grp * width)) =
+                half2(half(x), half(y));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

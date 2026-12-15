@@ -1844,3 +1844,5 @@ EXPERT_NATIVE_SPEC("iq4_xs", "2560", "4", QT_IQ4_XS_BYTES, QT_IQ4_XS_NL, latent_
 EXPERT_NATIVE_SPEC("q2_0", "640", "4", QT_Q2_0_BYTES, QT_Q2_0_NL, latent_dequantize_q2_0, 640, 4)
 EXPERT_NATIVE_SPEC("iq4_nl", "640", "4", QT_IQ4_NL_BYTES, QT_IQ4_NL_NL, latent_dequantize_iq4_nl, 640, 4)
 EXPERT_NATIVE_SPEC("q8_0", "640", "4", QT_Q8_0_BYTES, QT_Q8_0_NL, latent_dequantize_q8_0, 640, 4)
+
+#include "v41_exact_routed_gemv.metalh"

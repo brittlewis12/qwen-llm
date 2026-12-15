@@ -100,9 +100,15 @@ crate::env_flag!(
     default_on v41_mixed_decode_spec, "QWEN_V41_MIXED_DECODE_SPEC"
 );
 
+crate::env_flag!(
+    /// Use exact packed decoders and paired K tails for V4.1 singleton routed GEMVs on Apple10 when mixed decode specialization is enabled.
+    default_off v41_exact_routed_gemv, "QWEN_V41_EXACT_ROUTED_GEMV"
+);
+
 #[cfg(test)]
 thread_local! {
     static V41_MIXED_DECODE_SPEC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static V41_EXACT_ROUTED_GEMV_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn v41_mixed_decode_spec_enabled() -> bool {
@@ -217,6 +223,55 @@ fn preferred_native_spec_pipeline(
     } else {
         None
     }
+}
+
+struct V41RoutedDispatch {
+    kernel: &'static str,
+    channels: usize,
+    threads: usize,
+}
+
+fn v41_exact_routed_gemv_enabled(ctx: &MetalContext) -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = V41_EXACT_ROUTED_GEMV_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    ctx.device_facts().gpu_families.apple10 && v41_exact_routed_gemv()
+}
+
+fn v41_exact_routed_dispatch(
+    ctx: &MetalContext,
+    dtype: GgmlType,
+    args: &NativeArgs,
+    input: &MetalTensor,
+    rows: Option<usize>,
+    operands: NativeOperands,
+    fused: bool,
+) -> Option<V41RoutedDispatch> {
+    if rows.is_some()
+        || args.experts != 384
+        || args.top_k != 6
+        || !matches!(operands, NativeOperands::F32)
+        || !input.offset.is_multiple_of(16)
+    {
+        return None;
+    }
+    let (kernel, channels, threads, rows_per_simdgroup) = match (dtype, args.n_in, fused) {
+        (GgmlType::Q3_K, 5120, true) => ("kernel_expert_native_v41_q3_K_gu_exact", 4, 64, 2),
+        (GgmlType::IQ3_XXS, 5120, true) => ("kernel_expert_native_v41_iq3_xxs_gu_exact", 2, 64, 2),
+        (GgmlType::Q3_K, 2304, false) => ("kernel_expert_native_v41_q3_K_down_exact", 16, 128, 4),
+        (GgmlType::IQ3_S, 2304, false) => ("kernel_expert_native_v41_iq3_s_down_exact", 8, 64, 4),
+        (GgmlType::MXFP4, 2304, false) => ("kernel_expert_native_v41_mxfp4_down_exact", 4, 64, 2),
+        _ => return None,
+    };
+    (args.n_out.is_multiple_of(rows_per_simdgroup)
+        && v41_mixed_decode_spec_enabled()
+        && v41_exact_routed_gemv_enabled(ctx))
+    .then_some(V41RoutedDispatch {
+        kernel,
+        channels,
+        threads,
+    })
 }
 
 /// GLM batch decode schedule: (pipeline, channels per threadgroup, threads per
@@ -1250,8 +1305,13 @@ fn encode_gate_up_with_batch_tile(
     };
     let mut fused = fused.map(|pso| (pso, native_channels_per_threadgroup(gate_bank.dtype) / 2));
     let mut width = 128;
-    if fused.is_some()
-        && let Some((name, channels)) = preferred_native_spec_pipeline(
+    if fused.is_some() {
+        if let Some(exact) =
+            v41_exact_routed_dispatch(ctx, gate_bank.dtype, &args, input, rows, operands, true)
+        {
+            fused = Some((ctx.pipeline(exact.kernel)?, exact.channels));
+            width = exact.threads;
+        } else if let Some((name, channels)) = preferred_native_spec_pipeline(
             gate_bank.dtype,
             &args,
             input,
@@ -1259,9 +1319,9 @@ fn encode_gate_up_with_batch_tile(
             operands,
             true,
             spec,
-        )
-    {
-        fused = Some((ctx.pipeline(&name)?, channels));
+        ) {
+            fused = Some((ctx.pipeline(&name)?, channels));
+        }
     }
     if batch_tile
         && matches!(operands, NativeOperands::F32)
@@ -1623,13 +1683,19 @@ fn encode_down_with_batch_tile(
     check_device(ctx, enc, K, &[bank, input, ids, status, output])?;
     let (pso, row_bytes) = bank_pipeline(ctx, K, bank, &args, "down bank")?;
     check_disjoint(K, output, &[(bank, "down bank")])?;
-    let pso =
+    let mut width = 128;
+    let pso = if let Some(exact) =
+        v41_exact_routed_dispatch(ctx, bank.dtype, &args, input, rows, operands, false)
+    {
+        width = exact.threads;
+        (ctx.pipeline(exact.kernel)?, exact.channels)
+    } else {
         match preferred_native_spec_pipeline(bank.dtype, &args, input, rows, operands, false, spec)
         {
             Some((name, channels)) => (ctx.pipeline(&name)?, channels),
             None => (pso, native_channels_per_threadgroup(bank.dtype)),
-        };
-    let mut width = 128;
+        }
+    };
     let pso = if batch_tile
         && matches!(operands, NativeOperands::F32)
         && (2..=4).contains(&rows.unwrap_or(1))

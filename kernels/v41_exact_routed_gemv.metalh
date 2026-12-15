@@ -1,0 +1,177 @@
+// Fixed-shape, exact-order DeepSeek V4.1 singleton expert projections.
+#pragma once
+
+inline float4 v41_exact_iq3_value4(uint grid, float scale, uint signs) {
+    const float4 sign = select(float4(1), float4(-1), (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
+    return (scale * float4(as_type<uchar4>(grid))) * sign;
+}
+
+inline void v41_exact_iq3_vec(device const uchar *blk, short il, thread float4x4 &out) {
+    const uint pair = uint(il) >> 1;
+    const uint half_row = uint(il) & 1;
+    const device uchar *codes = blk + 2 + 8 * pair + 4 * half_row;
+    const device ushort *aux = (const device ushort *)(blk + 66) + 2 * pair;
+    const uint packed = uint(aux[0]) | (uint(aux[1]) << 16);
+    const float scale = float(*(const device half *)blk) * (0.5f + float(packed >> 28)) * 0.5f;
+    const uint s0 = qt_ksigns_iq2xs[(packed >> (14 * half_row)) & 127u];
+    const uint s1 = qt_ksigns_iq2xs[(packed >> (14 * half_row + 7)) & 127u];
+    out[0] = v41_exact_iq3_value4(qt_iq3xxs_grid[codes[0]], scale, s0);
+    out[1] = v41_exact_iq3_value4(qt_iq3xxs_grid[codes[1]], scale, s0 >> 4);
+    out[2] = v41_exact_iq3_value4(qt_iq3xxs_grid[codes[2]], scale, s1);
+    out[3] = v41_exact_iq3_value4(qt_iq3xxs_grid[codes[3]], scale, s1 >> 4);
+}
+
+inline uint v41_exact_word_align2(const device uchar *p) {
+    return as_type<uint>(ushort2(*(const device packed_ushort2 *)p));
+}
+
+inline void v41_exact_q3_packed(device const uchar *blk, short il, thread float4x4 &out) {
+    const uint sub = uint(il);
+    const uint q_offset = 32u * (sub >> 3) + 16u * (sub & 1u);
+    const uint h_offset = 16u * (sub & 1u);
+    const uint shift = ((sub >> 1) & 3u) * 2u;
+    const uint h_shift = sub >> 1;
+    const float scale = float(*(const device half *)(blk + 108)) * float(qt_q3_K_scale_int(blk + 96, sub));
+    QT_FOR_UNROLL (uint i = 0; i < 4; ++i) {
+        const uint low = (v41_exact_word_align2(blk + 32 + q_offset + 4 * i) >> shift) & 0x03030303u;
+        const uint high = (v41_exact_word_align2(blk + h_offset + 4 * i) >> h_shift) & 0x01010101u;
+        // Each byte of high is 0 or 1. The multiply therefore has no
+        // inter-byte carry, and 0xfc supplies the sign extension for q-4.
+        const uint neg = (high * 0xfcu) ^ 0xfcfcfcfcu;
+        out[i] = scale * float4(as_type<char4>(low | neg));
+    }
+}
+
+
+template <void (*DEQ)(device const uchar *, short, thread float4x4 &), bool MXFP4>
+inline void v41_exact_accumulate16(const device uchar *packed, short il,
+                                 thread const float *xv, thread float &sum) {
+    if (MXFP4 && packed[0] <= 1u) {
+        const float scale = as_type<float>((uint(packed[0]) + 23u) << 23u);
+        // Rescale the input exactly as in the incumbent MXFP4 kernel.
+        QT_FOR_UNROLL (uint i = 0; i < 16; ++i) {
+            const uint code = (uint(packed[1 + i]) >> (4u * uint(il))) & 15u;
+            const float w = expert_mxfp4_values[code] * scale;
+            sum = fma(w, ldexp(xv[i], -24), sum);
+        }
+        return;
+    }
+    float4x4 decoded;
+    DEQ(packed, il, decoded);
+    QT_FOR_UNROLL (uint i = 0; i < 16; ++i) {
+        sum = fma(decoded[i / 4][i % 4], xv[i], sum);
+    }
+}
+
+// Each output uses the incumbent 16-element fragments, FMA order and
+// SIMD sum. For gate/up, DUAL reuses the activation registers across banks.
+template <uint BYTES, uint NL, void (*DEQ)(device const uchar *, short, thread float4x4 &),
+          uint K, uint ROWS, uint SG, bool FUSED, bool DUAL, bool MXFP4, bool PAIRED_TAIL>
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kernel_v41_exact_routed_gemv(
+    constant expert_native_args &args [[buffer(0)]],
+    const device uchar *bank [[buffer(1)]],
+    const device float *input [[buffer(2)]],
+    const device int *ids [[buffer(3)]],
+    const device int *status [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    const device uchar *up_bank [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]]) {
+    static_assert(!PAIRED_TAIL || (K % 512 == 256 && ROWS % 2 == 0),
+                  "paired tail requires 16 active lanes and pairs of output rows");
+    constexpr uint GROUPS_PER_BANK = (FUSED && !DUAL) ? SG / 2 : SG;
+    constexpr uint ROW_BYTES = (K / (16 * NL)) * BYTES;
+    threadgroup float ups[GROUPS_PER_BANK * ROWS];
+    const bool up = FUSED && !DUAL && simd >= GROUPS_PER_BANK;
+    const uint sg = uint(simd) % GROUPS_PER_BANK;
+    const uint first = (group.x * GROUPS_PER_BANK + sg) * ROWS;
+    const uint slot = group.y;
+    const uint token = group.z;
+    const ulong selected = ulong(token) * args.top_k + slot;
+    const bool active = first < args.n_out && slot < args.top_k;
+    const bool ready = active && status[token] == 1;
+    const int expert = ready ? ids[selected] : -1;
+    const bool valid = ready && expert >= 0 && uint(expert) < args.experts;
+    float sums[ROWS] = {};
+    float paired[ROWS] = {};
+    if (valid) {
+        const ulong offset = (ulong(expert) * args.n_out + first) * ROW_BYTES;
+        const device uchar *row = (up ? up_bank : bank) + offset;
+        const device float *x = input + (FUSED ? ulong(token) : selected) * K;
+        constexpr uint limit = PAIRED_TAIL ? K - 256 : K;
+        #pragma clang loop unroll(disable)
+        for (uint k = uint(lane) * 16u; k < limit; k += 512u) {
+            float xv[16];
+            expert_load_x16(x + k, xv);
+            const uint block = k / (16 * NL) * BYTES;
+            const short il = short((k / 16) % NL);
+            QT_FOR_UNROLL (uint r = 0; r < ROWS; ++r) {
+                const uint off = r * ROW_BYTES + block;
+                v41_exact_accumulate16<DEQ, MXFP4>(row + off, il, xv, sums[r]);
+                if (DUAL) {
+                    v41_exact_accumulate16<DEQ, false>(up_bank + offset + off, il, xv, paired[r]);
+                }
+            }
+        }
+        if (PAIRED_TAIL) {
+            const uint k = K - 256 + uint(lane & 15u) * 16;
+            const uint block = k / (16 * NL) * BYTES;
+            const short il = short((k / 16) % NL);
+            float xv[16];
+            expert_load_x16(x + k, xv);
+            QT_FOR_UNROLL (uint r = 0; r < ROWS; r += 2) {
+                // Run the second row's tail on the high lanes, with its
+                // previous FMA accumulator from the corresponding low lane.
+                const float other = simd_shuffle_xor(sums[r + 1], 16);
+                const bool high = lane >= 16;
+                float partial = high ? other : sums[r];
+                const uint channel = r + uint(high);
+                v41_exact_accumulate16<DEQ, MXFP4>(
+                    row + channel * ROW_BYTES + block, il, xv, partial);
+                const float restore = simd_shuffle_xor(partial, 16);
+                if (!high) {
+                    sums[r] = partial;
+                    sums[r + 1] = restore;
+                }
+            }
+        }
+    }
+    QT_FOR_UNROLL (uint r = 0; r < ROWS; ++r) {
+        sums[r] = simd_sum(sums[r]);
+        if (DUAL) paired[r] = simd_sum(paired[r]);
+        if (FUSED && !DUAL && up && lane == 0) ups[sg * ROWS + r] = sums[r];
+    }
+    if (FUSED && !DUAL) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!up && active && lane == 0) {
+        QT_FOR_UNROLL (uint r = 0; r < ROWS; ++r) {
+            const ulong i = selected * args.n_out + first + r;
+            float value = sums[r];
+            if (FUSED) {
+                const float g = min(value, args.clamp);
+                const float u = clamp(DUAL ? paired[r] : ups[sg * ROWS + r], -args.clamp, args.clamp);
+                value = (g / (1.0f + exp(-g))) * u;
+            }
+            out[i] = valid ? value : 0.0f;
+        }
+    }
+}
+
+
+#define V41_EXACT_GEMV(NAME, BYTES, NL, DEQ, K, ROWS, SG, FUSED, DUAL, MXFP4, PAIRED_TAIL) \
+    template [[host_name("kernel_expert_native_v41_" NAME)]] kernel void \
+        kernel_v41_exact_routed_gemv<BYTES, NL, DEQ, K, ROWS, SG, FUSED, DUAL, MXFP4, PAIRED_TAIL>( \
+        constant expert_native_args &, const device uchar *, const device float *, const device int *, \
+        const device int *, device float *, const device uchar *, uint3, ushort, ushort);
+V41_EXACT_GEMV("q3_K_gu_exact", QT_Q3_K_BYTES, QT_Q3_K_NL, v41_exact_q3_packed,
+               5120, 2, 2, true, true, false, false)
+V41_EXACT_GEMV("iq3_xxs_gu_exact", QT_IQ3_XXS_BYTES, QT_IQ3_XXS_NL, v41_exact_iq3_vec,
+               5120, 2, 2, true, false, false, false)
+V41_EXACT_GEMV("q3_K_down_exact", QT_Q3_K_BYTES, QT_Q3_K_NL, v41_exact_q3_packed,
+               2304, 4, 4, false, false, false, true)
+V41_EXACT_GEMV("iq3_s_down_exact", QT_IQ3_S_BYTES, QT_IQ3_S_NL, latent_dequantize_iq3_s,
+               2304, 4, 2, false, false, false, true)
+V41_EXACT_GEMV("mxfp4_down_exact", 17, 2, expert_dequantize_mxfp4,
+               2304, 2, 2, false, false, true, true)
+#undef V41_EXACT_GEMV

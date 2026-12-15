@@ -4,31 +4,56 @@ const BANKS: usize = 384;
 const ROUTES: [i32; 6] = [383, 0, 383, -1, 384, 271];
 const CHANNELS: usize = 12;
 
-fn select_mixed_spec(enabled: bool) -> impl Drop {
-    struct Restore(Option<bool>);
+fn select_v41_specs(mixed: bool, exact: bool) -> impl Drop {
+    struct Restore(Option<bool>, Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
             V41_MIXED_DECODE_SPEC_OVERRIDE.with(|mode| mode.set(self.0));
+            V41_EXACT_ROUTED_GEMV_OVERRIDE.with(|mode| mode.set(self.1));
         }
     }
-    Restore(V41_MIXED_DECODE_SPEC_OVERRIDE.with(|mode| mode.replace(Some(enabled))))
+    Restore(
+        V41_MIXED_DECODE_SPEC_OVERRIDE.with(|mode| mode.replace(Some(mixed))),
+        V41_EXACT_ROUTED_GEMV_OVERRIDE.with(|mode| mode.replace(Some(exact))),
+    )
 }
 
 #[test]
 fn native_v41_mixed_specs_match_incumbent_bits_and_codec() {
+    check_v41_specs(
+        &[
+            (GgmlType::Q3_K, 5120, Some(true)),
+            (GgmlType::Q3_K, 5120, Some(false)),
+            (GgmlType::IQ3_XXS, 5120, Some(true)),
+            (GgmlType::IQ3_XXS, 5120, Some(false)),
+            (GgmlType::Q3_K, 2304, None),
+            (GgmlType::MXFP4, 2304, None),
+        ],
+        false,
+    );
+}
+
+#[test]
+fn native_v41_exact_routed_gemvs_match_incumbent_bits_and_codec() {
+    check_v41_specs(
+        &[
+            (GgmlType::Q3_K, 5120, Some(true)),
+            (GgmlType::IQ3_XXS, 5120, Some(true)),
+            (GgmlType::Q3_K, 2304, None),
+            (GgmlType::IQ3_S, 2304, None),
+            (GgmlType::MXFP4, 2304, None),
+        ],
+        true,
+    );
+}
+
+fn check_v41_specs(cases: &[(GgmlType, usize, Option<bool>)], exact: bool) {
     let _lease = test_lease();
     let Some(ctx) = metal_test_context() else {
         return;
     };
     let ids = i32_view(&ctx, &ROUTES);
-    for (dtype, k, fuse) in [
-        (GgmlType::Q3_K, 5120, Some(true)),
-        (GgmlType::Q3_K, 5120, Some(false)),
-        (GgmlType::IQ3_XXS, 5120, Some(true)),
-        (GgmlType::IQ3_XXS, 5120, Some(false)),
-        (GgmlType::Q3_K, 2304, None),
-        (GgmlType::MXFP4, 2304, None),
-    ] {
+    for &(dtype, k, fuse) in cases {
         let mut bytes = bank_bytes_for_experts(dtype, k, CHANNELS, 3, BANKS);
         let up_bytes = bank_bytes_for_experts(dtype, k, CHANNELS, 7, BANKS);
         let mut x = values(k * if fuse.is_none() { ROUTES.len() } else { 1 }, 9);
@@ -36,11 +61,13 @@ fn native_v41_mixed_specs_match_incumbent_bits_and_codec() {
             for row in bytes.chunks_exact_mut(k / 32 * 17) {
                 row[0] = 0;
                 row[17] = 1;
+                row[(k / 32 - 2) * 17] = 0;
+                row[(k / 32 - 1) * 17] = 1;
             }
-            for value in &mut x[..64] {
+            x[64..k - 64].fill(0.0);
+            for value in x[..k].iter_mut() {
                 *value *= 2.0f32.powi(120);
             }
-            x[64..k].fill(0.0);
         }
         let bank = |bytes: &[u8]| {
             offset_tensor(
@@ -64,7 +91,7 @@ fn native_v41_mixed_specs_match_incumbent_bits_and_codec() {
             let status = i32_view(&ctx, &[route_state]);
             let mut results = Vec::new();
             for specialized in [false, true] {
-                let _mode = select_mixed_spec(specialized);
+                let _mode = select_v41_specs(exact || specialized, exact && specialized);
                 let out = f32_view(
                     &ctx,
                     &[f32::NAN; CHANNELS * ROUTES.len()],
@@ -115,10 +142,11 @@ fn native_v41_mixed_specs_match_incumbent_bits_and_codec() {
                 .unwrap();
                 let census = dispatch_census_take();
                 assert_eq!(census.len(), if fuse == Some(false) { 2 } else { 1 });
+                let suffix = if exact { "_exact" } else { "_r4" };
                 assert!(
                     census
                         .iter()
-                        .all(|row| row.kernel.ends_with("_r4") == specialized)
+                        .all(|row| row.kernel.ends_with(suffix) == specialized)
                 );
                 assert_offset_guards(&out, 20, 16);
                 results.push(tensor_f32_at_offset(&out));

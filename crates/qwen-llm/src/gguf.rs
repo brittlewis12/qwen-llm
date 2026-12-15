@@ -434,6 +434,45 @@ impl GgufFile {
         Ok(())
     }
 
+    /// Open a separate direct-I/O (`F_NOCACHE` on macOS) file descriptor for
+    /// `shard_idx`, verifying via `fstat` that it refers to the exact vnode
+    /// and size retained by the parsed GGUF. If the display path is no longer
+    /// linked to the retained vnode (e.g., an unlinked temporary test file),
+    /// falls back to the retained `shard.file` descriptor without setting
+    /// `F_NOCACHE` so the shared mapping's flags are untouched.
+    pub(crate) fn open_direct_shard(&self, shard_idx: usize) -> Result<DirectShardFile, GgufError> {
+        let Some(shard) = self.shards.get(shard_idx) else {
+            return Err(GgufError::Decode(format!(
+                "range references missing shard {shard_idx}"
+            )));
+        };
+        let retained = source_stamp(shard.file.as_ref()).map_err(GgufError::Io)?;
+        if retained != shard.source_stamp || retained.size != shard.mmap.len() as u64 {
+            return Err(GgufError::Decode(format!(
+                "retained GGUF shard {shard_idx} changed after load"
+            )));
+        }
+        if let Ok(file) = File::open(&shard.path) {
+            if let Ok(current) = source_stamp(&file) {
+                if current == shard.source_stamp && current.size == shard.mmap.len() as u64 {
+                    let block_size = configure_direct_io(&file);
+                    return Ok(DirectShardFile {
+                        file: Arc::new(file),
+                        block_size,
+                        file_len: shard.mmap.len() as u64,
+                        shard_idx,
+                    });
+                }
+            }
+        }
+        Ok(DirectShardFile {
+            file: Arc::clone(&shard.file),
+            block_size: 0,
+            file_len: shard.mmap.len() as u64,
+            shard_idx,
+        })
+    }
+
     /// Revalidate and report the exact retained descriptor for every shard.
     ///
     /// This uses `fstat` through each retained `File`; it never re-resolves the
@@ -1573,6 +1612,160 @@ fn bounds_check(mmap: &[u8], p: usize, n: usize) -> Result<(), GgufError> {
         )));
     }
     Ok(())
+}
+
+/// Buffer capacity for block-aligned `F_NOCACHE` reads (16 KiB covers up to
+/// four 4 KiB APFS blocks, easily holding any straddling Engram row).
+const DIRECT_BLOCK_BUF_LEN: usize = 16384;
+
+#[repr(C, align(16384))]
+struct AlignedDirectBuf([u8; DIRECT_BLOCK_BUF_LEN]);
+
+/// Separate open file description for bypassing the OS page cache (`F_NOCACHE`)
+/// on random positional reads from a validated GGUF shard.
+pub(crate) struct DirectShardFile {
+    file: Arc<File>,
+    block_size: u64,
+    file_len: u64,
+    shard_idx: usize,
+}
+
+impl DirectShardFile {
+    pub(crate) fn reader(&self) -> DirectShardReader<'_> {
+        DirectShardReader {
+            shard: self,
+            cached_lo: u64::MAX,
+            cached_len: 0,
+            buf: AlignedDirectBuf([0u8; DIRECT_BLOCK_BUF_LEN]),
+        }
+    }
+}
+
+/// Per-thread stateful reader over a [`DirectShardFile`] that aligns `pread`s
+/// to the filesystem block size and reuses the last read block when sorted
+/// consecutive offsets share a block.
+pub(crate) struct DirectShardReader<'a> {
+    shard: &'a DirectShardFile,
+    cached_lo: u64,
+    cached_len: usize,
+    buf: AlignedDirectBuf,
+}
+
+impl DirectShardReader<'_> {
+    /// Read `dst.len()` exact bytes at `offset`, returning the OS bytes read
+    /// (`0` if served from the cached last block).
+    pub(crate) fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<u64, GgufError> {
+        let len = dst.len();
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = offset.checked_add(len as u64).ok_or_else(|| {
+            GgufError::Decode(format!(
+                "range endpoint overflows: offset={offset} length={len}"
+            ))
+        })?;
+        if end > self.shard.file_len {
+            return Err(GgufError::Decode(format!(
+                "range [{offset}..{end}) exceeds shard {} length {}",
+                self.shard.shard_idx, self.shard.file_len
+            )));
+        }
+
+        if self.cached_len > 0
+            && offset >= self.cached_lo
+            && end <= self.cached_lo.saturating_add(self.cached_len as u64)
+        {
+            let skip = (offset - self.cached_lo) as usize;
+            dst.copy_from_slice(&self.buf.0[skip..skip + len]);
+            return Ok(0);
+        }
+
+        let block = self.shard.block_size;
+        if block > 0 {
+            let lo = offset & !(block - 1);
+            let hi = end
+                .checked_add(block - 1)
+                .map(|v| v & !(block - 1))
+                .ok_or_else(|| GgufError::Decode("direct read alignment overflow".to_string()))?;
+            let span = (hi - lo) as usize;
+            if span <= DIRECT_BLOCK_BUF_LEN {
+                let skip = (offset - lo) as usize;
+                let need = skip + len;
+                let mut got = 0usize;
+                while got < need {
+                    let read_off = lo + got as u64;
+                    match self
+                        .shard
+                        .file
+                        .read_at(&mut self.buf.0[got..span], read_off)
+                    {
+                        Ok(0) => {
+                            return Err(GgufError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "unexpected EOF in direct shard {} at {read_off}",
+                                    self.shard.shard_idx
+                                ),
+                            )));
+                        }
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(GgufError::Io(e)),
+                    }
+                }
+                dst.copy_from_slice(&self.buf.0[skip..need]);
+                self.cached_lo = lo;
+                self.cached_len = got;
+                return Ok(got as u64);
+            }
+        }
+
+        let mut got = 0usize;
+        while got < len {
+            let read_off = offset + got as u64;
+            match self.shard.file.read_at(&mut dst[got..], read_off) {
+                Ok(0) => {
+                    return Err(GgufError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "unexpected EOF in direct shard {} at {read_off}",
+                            self.shard.shard_idx
+                        ),
+                    )));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(GgufError::Io(e)),
+            }
+        }
+        Ok(got as u64)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_direct_io(file: &File) -> u64 {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return 0;
+    }
+    let b = st.f_bsize as u64;
+    if !(512..=4096).contains(&b) || !b.is_power_of_two() {
+        return 0;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } == -1 {
+        return 0;
+    }
+    unsafe {
+        libc::fcntl(fd, libc::F_RDAHEAD, 0);
+    }
+    b
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_direct_io(_file: &File) -> u64 {
+    0
 }
 
 #[cfg(test)]
@@ -3048,5 +3241,65 @@ mod tests {
         assert!(error.to_string().contains("changed"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn direct_shard_reader_matches_exact_bytes_across_block_boundaries() {
+        let dir = temp_split_dir();
+        let path = dir.join("direct.gguf");
+        // Write a 12 KiB file with a deterministic byte pattern (> 2x 4 KiB blocks)
+        // plus a small GGUF header via `build_split_shard` won't be 12 KiB, so
+        // test `DirectShardFile` directly on a synthetic file of non-block-multiple size.
+        let file_len = 10_000usize;
+        let payload: Vec<u8> = (0..file_len)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        write_file(&path, &payload);
+        let file = File::open(&path).unwrap();
+        let block_size = configure_direct_io(&file);
+        let direct = DirectShardFile {
+            file: Arc::new(file),
+            block_size,
+            file_len: file_len as u64,
+            shard_idx: 0,
+        };
+        let mut reader = direct.reader();
+
+        // Offsets covering start, same-block coalescing, 4 KiB straddle, and near-EOF.
+        let cases: &[(u64, usize)] = &[
+            (0, 144),
+            (144, 144),
+            (2048, 210),
+            (4000, 210), // straddles 4096 boundary
+            (4210, 144), // coalesces into [4096..8192)
+            (8100, 210), // straddles 8192 boundary
+            (9790, 210), // ends exactly at EOF (10_000), shorter than 4096-aligned hi
+        ];
+        let mut total_os_bytes = 0u64;
+        for &(off, len) in cases {
+            let mut got = vec![0u8; len];
+            let os_bytes = reader.read_exact_at(off, &mut got).unwrap();
+            assert_eq!(got, &payload[off as usize..off as usize + len]);
+            total_os_bytes += os_bytes;
+        }
+        // Coalescing check when block_size == 4096: (0,144)+(144,144)+(2048,210) share block 0!
+        if block_size == 4096 {
+            let mut r2 = direct.reader();
+            let mut a = vec![0u8; 144];
+            let mut b = vec![0u8; 144];
+            let n1 = r2.read_exact_at(0, &mut a).unwrap();
+            let n2 = r2.read_exact_at(144, &mut b).unwrap();
+            assert_eq!(n1, 4096);
+            assert_eq!(n2, 0, "second row in same block should coalesce");
+            assert_eq!(a, &payload[0..144]);
+            assert_eq!(b, &payload[144..288]);
+        }
+        assert!(total_os_bytes > 0);
+
+        // Out-of-bounds must be rejected.
+        let mut oob = vec![0u8; 16];
+        assert!(reader.read_exact_at(file_len as u64 - 8, &mut oob).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

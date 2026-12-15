@@ -1,7 +1,6 @@
 //! FFN component of the full GPU graph. No CPU routes or intermediate readbacks.
 use super::prefill::RowsArithmetic;
 use super::*;
-use crate::env_flag::read_default_on;
 use objc2_metal::MTLSize;
 
 #[cfg(test)]
@@ -15,12 +14,11 @@ mod arithmetic_tests;
 /// (1024..4096). Fuses clipped gate/up, weights and half storage, then sorted
 /// down; reuses existing scratch. Set to 0 for rectangular tiles. Decode,
 /// short rows and telemetry retain the incumbent path.
-fn sorted_experts_enabled() -> bool {
-    // Read at the encode boundary so same-process diagnostics can keep the
-    // untimed cold prefix identical while measuring a fresh append.
-    // Default-on sorted native-IQ tensor experts for 1024..4096 V4.1 rows; 0 restores rectangular tiles. Existing half operands and F32 staging.
-    read_default_on("QWEN_V41_SORTED_EXPERT")
-}
+crate::env_flag!(
+    /// Default-on sorted native-IQ tensor experts for 1024..4096 V4.1 rows; 0 restores rectangular tiles. Existing half operands and F32 staging.
+    default_on sorted_experts_enabled,
+    "QWEN_V41_SORTED_EXPERT"
+);
 
 fn sorted_rows_geometry(c: &Config, rows: usize) -> bool {
     (1024..=4096).contains(&rows)

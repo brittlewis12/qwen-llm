@@ -391,6 +391,10 @@ pub(super) struct Rows {
     /// The wide PV epilogue stores the grouped F16 output_a input (see
     /// `grouped_f16`) and no F32 attention output exists; `finish_rows` consumes it.
     producer: std::cell::Cell<bool>,
+    /// The caller folds this chunk's output finite check into its mHC post
+    /// (`defer_finite`); `finite_pending` marks one owed (`take_finite_pending`).
+    defer_finite: std::cell::Cell<bool>,
+    finite_pending: std::cell::Cell<bool>,
 }
 
 impl Rows {
@@ -563,6 +567,8 @@ impl Rows {
             history: std::cell::Cell::new(None),
             grouped_f16_ok: std::cell::Cell::new(false),
             producer: std::cell::Cell::new(false),
+            defer_finite: std::cell::Cell::new(false),
+            finite_pending: std::cell::Cell::new(false),
         };
         scratch.half_required = scratch.half.is_some();
         Ok(scratch)
@@ -660,6 +666,8 @@ impl Rows {
             history: std::cell::Cell::new(None),
             grouped_f16_ok: std::cell::Cell::new(false),
             producer: std::cell::Cell::new(false),
+            defer_finite: std::cell::Cell::new(false),
+            finite_pending: std::cell::Cell::new(false),
         })
     }
 
@@ -682,6 +690,18 @@ impl Rows {
         view.dtype = GgmlType::F16;
         view.shape = vec![elements as u64];
         Ok(view)
+    }
+
+    /// Leave the next `finish_rows` output finite check (bit 4 of the
+    /// workspace status for any non-finite element) to the caller's mHC post.
+    pub(super) fn defer_finite(&self) {
+        self.defer_finite.set(true);
+    }
+
+    /// Whether a deferred finite check is owed; clears it and any unused deferral.
+    pub(super) fn take_finite_pending(&self) -> bool {
+        self.defer_finite.set(false);
+        self.finite_pending.replace(false)
     }
 
     /// Geometry the producer epilogue's pair store and group mapping assume.
@@ -3322,11 +3342,15 @@ impl Workspace {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        let pso = pipeline(ctx, enc, "finite")?;
-        enc.set_bytes(0, &((self.config.hidden * rows.rows) as u32));
-        enc.set_tensor(1, output);
-        enc.set_tensor(2, &self.status);
-        dispatch(enc, &pso, self.config.hidden * rows.rows);
+        if rows.defer_finite.replace(false) {
+            rows.finite_pending.set(true);
+        } else {
+            let pso = pipeline(ctx, enc, "finite")?;
+            enc.set_bytes(0, &((self.config.hidden * rows.rows) as u32));
+            enc.set_tensor(1, output);
+            enc.set_tensor(2, &self.status);
+            dispatch(enc, &pso, self.config.hidden * rows.rows);
+        }
         self.finish_ced_rows(rows)?;
         Ok(())
     }

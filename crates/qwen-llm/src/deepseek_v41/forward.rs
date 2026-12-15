@@ -48,6 +48,8 @@ pub enum PrefillExperiment {
     PvWide(bool),
     ProducerF16(bool),
     HcCollapseNorm(bool),
+    HcPostFinite(bool),
+    HcBundle(bool),
     AttentionBundle(bool),
     MaskedIndexCompact(bool),
     RadixCoalesce(bool),

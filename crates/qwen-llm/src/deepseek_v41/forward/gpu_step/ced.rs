@@ -726,6 +726,9 @@ impl Workspace {
         )?;
         self.attention
             .encode_rows_tiles(ctx, enc, layer, start, &rows.attention)?;
+        if prefill::hc_post_finite_enabled() {
+            rows.attention.defer_finite();
+        }
         self.attention.finish_rows_with_dense(
             ctx,
             enc,
@@ -735,17 +738,32 @@ impl Workspace {
             rows.dense_weight.as_ref(),
             layer as u32,
         )?;
-        metal::encode_mhc4_post_rows(
-            ctx,
-            enc,
-            c.hidden,
-            rows.hc.rows,
-            &rows.output,
-            x,
-            &rows.hc.post,
-            &rows.hc.comb,
-            &rows.half,
-        )
+        if rows.attention.take_finite_pending() {
+            metal::encode_mhc4_post_rows_finite(
+                ctx,
+                enc,
+                c.hidden,
+                rows.hc.rows,
+                &rows.output,
+                x,
+                &rows.hc.post,
+                &rows.hc.comb,
+                &rows.half,
+                self.attention.status(),
+            )
+        } else {
+            metal::encode_mhc4_post_rows(
+                ctx,
+                enc,
+                c.hidden,
+                rows.hc.rows,
+                &rows.output,
+                x,
+                &rows.hc.post,
+                &rows.hc.comb,
+                &rows.half,
+            )
+        }
         .map_err(|e| e.to_string())?;
         self.ffn
             .encode_rows_dense(

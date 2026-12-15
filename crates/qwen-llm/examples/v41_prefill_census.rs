@@ -138,6 +138,8 @@ fn execute(
                 "attention-bundle" => E::AttentionBundle(false),
                 "producer-f16" => E::ProducerF16(false),
                 "hc-collapse-norm" => E::HcCollapseNorm(false),
+                "hc-post-finite" => E::HcPostFinite(false),
+                "hc-bundle" => E::HcBundle(false),
                 "masked-index-compact" => E::MaskedIndexCompact(false),
                 "radix-coalesce" => E::RadixCoalesce(false),
                 "index-radix" => E::IndexRadixCompose(false),
@@ -148,6 +150,8 @@ fn execute(
             "attention-bundle" => E::AttentionBundle(true),
             "producer-f16" => E::ProducerF16(true),
             "hc-collapse-norm" => E::HcCollapseNorm(true),
+            "hc-post-finite" => E::HcPostFinite(true),
+            "hc-bundle" => E::HcBundle(true),
             "masked-index-compact" => E::MaskedIndexCompact(true),
             "radix-coalesce" => E::RadixCoalesce(true),
             "index-radix" => E::IndexRadixCompose(true),
@@ -195,6 +199,8 @@ fn main() -> Result<()> {
                 | "attention-bundle"
                 | "producer-f16"
                 | "hc-collapse-norm"
+                | "hc-post-finite"
+                | "hc-bundle"
                 | "masked-index-compact"
                 | "radix-coalesce"
                 | "index-radix"

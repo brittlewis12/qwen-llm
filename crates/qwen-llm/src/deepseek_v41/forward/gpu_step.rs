@@ -777,6 +777,9 @@ impl Workspace {
                             );
                         }
                         metal::dispatch_profile_label("prefill_attention_finish_post", Some(id));
+                        if prefill::hc_post_finite_enabled() {
+                            attention.defer_finite();
+                        }
                         self.attention.finish_rows_with_dense(
                             ctx,
                             &enc,
@@ -802,9 +805,24 @@ impl Workspace {
                                 row,
                             )?;
                         }
-                        metal::encode_mhc4_post_rows(
-                            ctx, &enc, c.hidden, n, &outputs, &x, &hc.post, &hc.comb, &half,
-                        )
+                        if attention.take_finite_pending() {
+                            metal::encode_mhc4_post_rows_finite(
+                                ctx,
+                                &enc,
+                                c.hidden,
+                                n,
+                                &outputs,
+                                &x,
+                                &hc.post,
+                                &hc.comb,
+                                &half,
+                                self.attention.status(),
+                            )
+                        } else {
+                            metal::encode_mhc4_post_rows(
+                                ctx, &enc, c.hidden, n, &outputs, &x, &hc.post, &hc.comb, &half,
+                            )
+                        }
                         .map_err(|e| e.to_string())?;
                         metal::dispatch_profile_label("", None);
                         if let Some(samples) = &samples {

@@ -1055,12 +1055,32 @@ crate::env_flag!(
 
 fn hc_collapse_norm_enabled() -> bool {
     #[cfg(feature = "perf-ablations")]
-    if let Some(super::PrefillExperiment::HcCollapseNorm(enabled)) =
-        super::PREFILL_EXPERIMENT.with(|s| s.get())
+    if let Some(
+        super::PrefillExperiment::HcCollapseNorm(enabled)
+        | super::PrefillExperiment::HcBundle(enabled),
+    ) = super::PREFILL_EXPERIMENT.with(|s| s.get())
     {
         return enabled;
     }
     hc_collapse_norm_env()
+}
+
+crate::env_flag!(
+    /// Prefill mHC post folds the attention output's finite check (status bit 4) into its own pass over the block, replacing the separate finite dispatch; the post output values are unchanged. Default off.
+    default_off hc_post_finite_env,
+    "QWEN_V41_HC_POST_FINITE"
+);
+
+pub(super) fn hc_post_finite_enabled() -> bool {
+    #[cfg(feature = "perf-ablations")]
+    if let Some(
+        super::PrefillExperiment::HcPostFinite(enabled)
+        | super::PrefillExperiment::HcBundle(enabled),
+    ) = super::PREFILL_EXPERIMENT.with(|s| s.get())
+    {
+        return enabled;
+    }
+    hc_post_finite_env()
 }
 
 pub(super) struct HcRows {

@@ -6,11 +6,11 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
-## 2026-12-15 - V4.1 1214 Exact Routed Decode GEMVs (+3.55% d0, Default Off)
+## 2026-12-15 - V4.1 1214 Exact Routed Decode GEMVs (+3.06% d0 / +2.33% d32K, Bitwise)
 
-- `fc7d1f8f3` packs Q3_K and IQ3_XXS decoding, reuses gate/up activations and pairs K tails for routed down projections. It preserves the per-output F32 chains and final SIMD sum. All 128 full-vocabulary rows at d0 and d32K matched landed main bitwise.
-- On M5 Ultra, d0 `suite --tg 64` ABBAAB medians were **62.67 → 64.89 tok/s** (**+3.55%, 3/3 pairs**, 0.547 ms/token saved). Isolated effective bandwidth rose from **614 → 699 GB/s** for Q3_K gate/up and **758 → 885 GB/s** for MXFP4 down. The shared gate/up fusion reached 975 GB/s in isolation and added about 0.48 ms/token in the causal-wave estimate.
-- `QWEN_V41_EXACT_ROUTED_GEMV` remains default off. Physical paging and concurrent graphics invalidated the 32K alternation and GSQ control. [Per-format pricing, exactness and raw A/B](bench/2026-12-15-v41-decode-gemv.md).
+- Enabled `QWEN_V41_EXACT_ROUTED_GEMV` in `5322a0daf` with `=0` rollback. The Apple10 singleton route keeps the incumbent F32 chains and SIMD sum. Isolated Q3_K gate/up rose **614 → 699 GB/s**, and MXFP4 down rose **758 → 885 GB/s**. Shared gate/up fusion cost about 0.48 ms/token in the causal-wave estimate.
+- `v41_decode_ab` captured one exact prefix snapshot per depth in the same loaded process. The 64-token `ABBA BAAB` medians were **56.65 → 58.39 tok/s** at d0 and **54.01 → 55.28** at 32K. The rebuilt harness confirmed **+1.86% d0 / +1.95% d32K**. Both blocks improved at each depth in both campaigns. All timed rounds recorded zero physical reads and page-ins at nice 0 and thermal pressure 0–1.
+- All greedy token IDs and final full-logit digests matched in both arms. The first-token census confirmed all 65 candidate dispatches in B. The earlier d0 cross-process test improved **3.55%** in **3/3** pairs, and all 128 full logit rows at both depths matched landed main bitwise. [Pricing, harness and qualification](bench/2026-12-15-v41-decode-gemv.md).
 
 ## 2026-12-15 - V4.1 1214 Fixed-K Mixed Decode (+1.77% d0 / +1.47% d32K, Bitwise)
 

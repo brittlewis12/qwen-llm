@@ -171,10 +171,91 @@ the GPU tiler became active during its first process. Graphics activity
 also blocked the second process. The traces are in
 `unstable-gsq-guarded/` and `paired-gsq.log`.
 
+The cross-process campaign left the route default off pending a
+resident 32K timing. Its d0 result qualified and its 32K logit witness
+matched bitwise. Zekrom passed formatting, contracts and the full
+`qwen-llm` library and `qwen-cli` suites on the candidate.
+
+## In-process snapshot qualification
+
+`v41_decode_ab` uses the same production `Forward::step` GPU path as
+`suite` and greedily samples the returned F32 logits. The timing includes
+the logits copy and greedy selection. Across arms, both use the same
+prompt, position, and KV state. The example loads the weights once,
+prefills the seeded 32K prefix once, and captures an exact causal
+snapshot. For d0 it captures the empty state and starts from the earlier
+witness's seed token 100. Snapshot restore, dispatch census, and logit
+hashing run outside the timed interval.
+
+Each arm warms the exact continuation before timing. The benchmark
+restores the snapshot before each 64-token round in `ABBA BAAB` order.
+`env_flag::scope_bools` applies repeatable `--knob` overrides on the
+synchronous decode encoder thread. Every round compares all generated
+IDs and the final complete F32 logit row's BLAKE3 digest. The untimed
+first-token census verifies which kernels each arm actually dispatched.
+The output includes per-round latency, throughput, process physical reads
+and page-ins, thermal pressure, and one-minute load. Block signs use the
+two-arm mean latencies within each four-round block.
+
+### Measurement checks
+
+The first in-process run exposed a repeatable first-round idle interval
+after the thermal pause. Both depths had roughly two seconds of zero GPU
+utilization at the start of the first A round. The `--settle-s 0` repeat
+avoided it. The harness now settles before warming the two arms.
+
+`qualification-3` exercised the revised harness and passed its witness.
+Concurrent graphics activity compromised its timings. The 32K timed
+intervals reached 36% tiler utilization and one round recorded 4.39 GB
+of physical reads and 12,870 page-ins. That run is retained as a diagnostic.
+
+### Resident results
+
+The accepted `qualification-2` ran both depths in one process on binary
+`6fcda2139`, SHA-256
+`35a3aa51cb41e50b064bc3a9ffbb2507619d94904444fea81c4a8b1b3a19deec`.
+It used `--depth 32768 --depth 0 --tokens 64 --rounds 8 --settle-s 0`
+and `--knob QWEN_V41_EXACT_ROUTED_GEMV`. The enclosing Metal lease
+checked nice 0 and settled thermal pressure before launching the harness.
+The 32K prefill took 56.4 seconds once. Its causal snapshot was
+220,217,344 bytes. The d0 snapshot was 10,502,144 bytes.
+
+| Depth | A tok/s | B tok/s | Median change | Spread A / B | ABBA / BAAB |
+|---|---|---|---:|---:|---:|
+| 0 | 57.63, 56.97, 56.34, 56.29 | 58.91, 58.30, 58.48, 58.16 | +3.06% | 2.38% / 1.28% | +2.28% / +3.56% |
+| 32K | 54.23, 54.12, 53.81, 53.91 | 55.12, 55.35, 55.48, 55.20 | +2.33% | 0.77% / 0.64% | +1.96% / +2.75% |
+
+All 16 timed rounds reported zero physical disk reads and zero page-ins.
+Thermal pressure stayed at 0, sampled tiler utilization was 0 in the
+measured intervals, and one-minute load before rounds ranged from 27.0
+to 28.3. Each first-token census found zero candidate launches in A and
+65 in B. Both depths matched all greedy IDs and final-logit hashes in
+all eight rounds. The earlier separate-process witness matched all
+128 complete rows across depths. GSQ has no eligible banks for this route.
+
+`qualification-4` confirmed the result on the rebuilt harness
+`0a8f1d655`, SHA-256
+`c9dc5db21e83e06b45e41dec24df53e529d351abee74dd72aff9b275cd496227`.
+
+| Depth | A tok/s | B tok/s | Median change | Spread A / B | ABBA / BAAB |
+|---|---|---|---:|---:|---:|
+| 0 | 56.63, 58.62, 58.75, 56.54 | 57.40, 59.82, 59.84, 57.58 | +1.86% | 3.84% / 4.15% | +1.69% / +1.84% |
+| 32K | 53.36, 54.19, 53.86, 54.73 | 54.48, 54.90, 55.25, 56.52 | +1.95% | 2.52% / 3.69% | +1.71% / +2.92% |
+
+The repeat also reported zero physical reads and page-ins in all 16
+rounds and matched the earlier final-logit digests. Thermal pressure
+was 1 and pre-round one-minute load ranged from 35.6 to 39.8. All
+four blocks per depth across the two resident campaigns favored B.
+
+A `--prompt-file` smoke run used a 32-token prefix and four rounds of
+four decode tokens. It also matched all greedy IDs and final-logit hashes.
+
+The binary digests, matching `qwen-bench build-info`, per-round JSONL,
+and host samples are in the `in-process/` subdirectory of the raw run.
+
 ## Disposition
 
-Keep `QWEN_V41_EXACT_ROUTED_GEMV` default off. The d0 A/B qualifies and
-the 32K logit witness is bitwise exact. The performance gate requires
-a resident 32K A/B with consistent paired signs. `=1` enables the route
-for a follow-up measurement. Zekrom passed formatting, contracts and
-the full `qwen-llm` library and `qwen-cli` suites on the candidate.
+`5322a0daf` enables `QWEN_V41_EXACT_ROUTED_GEMV` by default on the
+qualified Apple10 singleton path. `QWEN_V41_EXACT_ROUTED_GEMV=0`
+restores the prior kernels. The resident A/B had positive signs in both
+blocks at both depths.

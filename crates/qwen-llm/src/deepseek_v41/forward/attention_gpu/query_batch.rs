@@ -170,8 +170,8 @@ fn pv_wide_enabled() -> bool {
     pv_wide_env()
 }
 crate::env_flag!(
-    /// Let the wide PV epilogue also store the grouped F16 copy of the attention output that the output_a projections read, replacing the group_rows and F32-to-F16 convert dispatches (same F32 values, same round-to-nearest-even conversion; the F32 output is unchanged). Default off; `=1` enables it on the M5 Ultra wide PV path.
-    default_off producer_f16_env,
+    /// Let the wide PV epilogue store the grouped F16 copy of the attention output that the output_a projections read, replacing the group_rows and F32-to-F16 convert dispatches (same F32 values, same round-to-nearest-even conversion; no F32 output is written when the whole chunk is produced). Default on for the M5 Ultra wide PV path; `QWEN_V41_PRODUCER_F16=0` restores the F32 output, group_rows and the convert.
+    default_on producer_f16_env,
     "QWEN_V41_PRODUCER_F16"
 );
 pub(super) fn producer_f16_enabled() -> bool {

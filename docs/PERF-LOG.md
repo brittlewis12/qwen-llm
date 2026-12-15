@@ -6,6 +6,14 @@ from chat history. Keep entries short, factual, and tied to measurements.
 
 See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
 
+## 2026-12-15 - DeepSeek V4.1 Prefill Format Movement: Producer-Written Grouped F16 + One-Pass mHC Collapse/Norm + Folded Finite Check (`QWEN_V41_PRODUCER_F16`, `QWEN_V41_HC_COLLAPSE_NORM`, `QWEN_V41_HC_POST_FINITE`): Promoted Default-On (`+2.6%` 48K / `+2.75%` 128K GPU Time, Bitwise Exact)
+
+- Branch `perf/v41-producer-f16` (rebased on `eae7c21ba`); note `docs/bench/2026-12-14-v41-producer-f16.md`; raw `metagross:~/qwen-runs/2026-12-14-v41-f16-producer/`. Each flag defaults on with a `=0` rollback.
+- **Changes (no reduction tree touched):** (1) wide PV epilogue writes the grouped F16 `output_a` input directly (same F32 pair, same RTNE conversion), removing `group_rows` #1, its F32->F16 convert and the F32 PV output (only when every tile of the chunk takes the wide path and every `output_a` reads halves; otherwise the old route); (2) mHC prefill collapse + weighted RMS norm in one pass with the norm's per-thread elements and sum order, no collapsed intermediate; (3) the attention `finite` pass folded into the attention-site mHC post. Left alone: mHC projection (compute-bound FMA tree), post arithmetic, the Q-half and `low` conversions (need dense-tile epilogues).
+- **Exactness:** logits, full snapshot payload and next teacher step identical, flag 0 vs 1, at cold root 0..49152 and the 4K pruned chunk at 40960 (census), plus bitwise unit tests for both fused kernels; every in-process A/B round below matched the logits hash (`a18e9290...` pp49152, `4d745e41...` pp131072).
+- **Decision basis (in-process `v41_root_prefill_ab --engram warm`, all three knobs off vs on, ABBA+BAAB, 4 rounds per arm, nice 0 verified with `ps -o nice=`, thermal 0-1, settle 60 s):** GPU time positive in `2/2` blocks at both lengths. `pp49152`: `15,804.5 -> 15,401.7 ms` mean (`-402.8 ms`, `+2.6%`), median `-491.4 ms`; block deltas `-480.2` / `-325.5 ms`; arm spreads `3.96%` / `5.96%`. `pp131072`: `43,303.7 -> 42,143.5 ms` mean (`-1,160.2 ms`, `+2.75%`), median `-1,159.0 ms`; block deltas `-1,191.3` / `-1,129.2 ms`; arm spreads `0.66%` / `0.59%`. Wall is confounded and not used (48K wall spread 45-49%; 128K wall mean ratio `1.007`, median ratio `0.957`).
+- **Caveats:** the saving is about 36 ms per 4K CED chunk (`-0.40 s`/12 chunks, `-1.16 s`/32), roughly 70% of the ~50 ms/chunk census sum (the census serializes dispatches and the isolated pairs carried post-kernel noise of +-5 ms). At 48K the effect is smaller than the within-arm spread (round 0 of each arm is slowest); the 48K sign agreement rests on two blocks and should be read together with the quieter 128K result. Stage-by-stage census (isolated chain): producer slice `1.187x` on its chain, mHC slice `1.43x` cold root / `1.28x` pruned chunk.
+
 ## 2026-12-14 - DeepSeek V4.1 Exact Late-4K Publication (`QWEN_V41_PUBLICATION_4K`): Promoted Default-On (`+4.23%` 48K / `+4.42%` 128K GPU Time, Bitwise Exact)
 
 - Restored and promoted **`QWEN_V41_PUBLICATION_4K` default-on (`09932b907`, `=0` rollback)** on branch `perf/v41-publication-4k` (base `1a431ba84`), retaining `kernel_deepseek_v41_attention_compress_rows_exact`, even ratio-2 pending-byte copies, and the M5 Ultra device/shape predicate. Added a generic `#[cfg(feature = "perf-ablations")]` thread-local override (`override_bool` / `scope_bool` / `scope_bools`) inside `crate::env_flag!` (`83d19c332`, zero-cost `const fn -> None` in production builds) and the reusable in-process ABBA/BAAB harness `v41_root_prefill_ab` (`179434994`, `--engram warm|purge`, `--knob ENV_NAME`, GPU-primary reporting).
@@ -21,37 +29,6 @@ See also: `docs/PERF-ROADMAP.md` for the current state and evidence index.
   - Stage 1 cross-process `qwen-bench suite` (`pp32768` control `1/3` positive, `1.020x`; `pp131072` default warmup runs 3×128K prefills/process and hit thermal 2 twice; `pp131072 --no-warmup` `2/3` positive, `1.0386x`, confounded by `222.8 GB` cold GGUF + Engram reads and ±13% order swing).
   - Stage 2 single warm-weight cross-process `pp131072 --no-warmup` valid pair (`68.33 / 68.11 GB` Engram-only reads, thermal `0/0/0`): `51,424.6 -> 65,839.1 ms` (**`0.78107x`**, `-14.41 s`, `0/1` positive while load doubled `6.9 -> 13.0`; Pairs 2–4 invalidated by `>80 GB` cold-weight reads after UBC reclaim during the 60 s settle).
 - **Verification:** `cargo fmt --check`, `scripts/check-contracts.sh`, and full `qwen-llm --lib` + `qwen-cli` suites pass on zekrom; `env_flag` override unit tests pass both with and without `--features perf-ablations`. [Full bench note](bench/2026-12-14-v41-publication-4k.md); raw captures at `metagross:~/qwen-runs/2026-12-14-v41-pub4k/`.
-## 2026-12-14 - V4.1 mHC Prefill: One-Pass Collapse+Norm and Folded Finite Check (`QWEN_V41_HC_COLLAPSE_NORM`, `QWEN_V41_HC_POST_FINITE`): Bitwise Exact, ~22-28 ms per 4K Root Chunk (1.43x on the Chain), Default Off
-
-- Same branch `perf/v41-producer-f16`; note `docs/bench/2026-12-14-v41-producer-f16.md` (stage 2).
-- Inventory of the 121 ms mHC ledger: projection (compute-bound tree) and the post (~0.9 TB/s) left alone; collapse -> store
-  -> rms norm fused into one pass (no collapsed intermediate, same per-thread elements and sum order) and the attention
-  `finite` pass folded into the post.
-- Exact: logits, full snapshot payload and next teacher step identical, flag 0 vs both flags, cold root 0..49152 and the
-  4K pruned chunk at 40960; plus GPU unit tests bitwise vs the unfused chains.
-- Isolated (dispatch census, nice 0, thermal <= 1 per cell, warmup + 3 pairs): cold-root chunk 94.30 -> 65.92 ms (1.430x,
-  -28.4 ms; collapse+norm+finite alone saves ~22-23 ms), 40-layer pruned chunk 173.53 -> 135.37 ms (1.282x, -38.2 ms).
-  The unchanged post kernel adds +-5 ms of run-to-run noise. No native walls by instruction.
-
-## 2026-12-14 - V4.1 Producer-Written Grouped F16 (`QWEN_V41_PRODUCER_F16`): Bitwise Exact, 1.187x on the Affected Chain, Stage Gate (1.25x) Not Met, Default Off
-
-- Branch `perf/v41-producer-f16` (base `1a431ba84`), M5 Ultra, file A, `shrinking_ced`.
-  Note: `docs/bench/2026-12-14-v41-producer-f16.md`; raw
-  `metagross:~/qwen-runs/2026-12-14-v41-f16-producer/`.
-- Inventory of the 4,096-row chunk's 140 `scatter_offset_f32_to_f16` and 40
-  `group_rows` (7 conversions and 2 groupings per layer): only the grouped
-  attention output (`group_rows` #1 + its convert, ~37% of conversion bytes) has a
-  producer that can emit it without dense-tile work, the wide PV epilogue. The
-  Q-half (~37%), `low` (~9%) and the HC/shared inputs (~15%) were left.
-- Wide PV variant stores `half(x), half(y)` of the same F32 pair at the
-  `group_rows` position (no F32 output, no extra buffer); unchanged path is
-  the default and the fallback.
-- Exact: logits, full snapshot payload and next teacher step identical, flag 0
-  vs 1, cold root 0..49152 (5 pairs) and a 4K pruned chunk at 40960.
-- Isolated (dispatch census, warmup + 3 interleaved pairs): chain 176.95 -> 149.06
-  ms per 4K chunk, **1.187x** (< 1.25x); the removed dispatches cost 37.8 ms but the
-  PV epilogue adds ~8.7 ms. Native cold walls were not run (gate).
-
 ## 2026-12-06 - Qwen4 M5 Ultra Packed Prefill: Five Bitwise-Exact Routes Enabled, +26.6% to +48.3% (`1,565 -> 2,320 tok/s` at `pp32K`, Strict Beat)
 
 - Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, 2048 hidden, 16Q/2KV, 256 experts

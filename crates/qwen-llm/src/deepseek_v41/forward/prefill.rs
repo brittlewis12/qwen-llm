@@ -1048,8 +1048,8 @@ fn hc_projection_rows_fused(projection: &Linear<'_>, c: &Config, x: &MetalTensor
 }
 
 crate::env_flag!(
-    /// Prefill mHC collapse and the weighted RMS norm run as one pass over the four residual streams, with no collapsed intermediate (same per-thread elements and sum order, bitwise equal). Default off; `=1` enables it where the rms-norm threadgroup width can be matched.
-    default_off hc_collapse_norm_env,
+    /// Prefill mHC collapse and the weighted RMS norm run as one pass over the four residual streams, with no collapsed intermediate (same per-thread elements and sum order, bitwise equal). Default on where the rms-norm threadgroup width can be matched; `QWEN_V41_HC_COLLAPSE_NORM=0` restores the separate collapse and norm dispatches.
+    default_on hc_collapse_norm_env,
     "QWEN_V41_HC_COLLAPSE_NORM"
 );
 
@@ -1058,8 +1058,8 @@ fn hc_collapse_norm_enabled() -> bool {
 }
 
 crate::env_flag!(
-    /// Prefill mHC post folds the attention output's finite check (status bit 4) into its own pass over the block, replacing the separate finite dispatch; the post output values are unchanged. Default off.
-    default_off hc_post_finite_env,
+    /// Prefill mHC post folds the attention output's finite check (status bit 4) into its own pass over the block, replacing the separate finite dispatch; the post output values are unchanged. Default on; `QWEN_V41_HC_POST_FINITE=0` restores the separate finite dispatch.
+    default_on hc_post_finite_env,
     "QWEN_V41_HC_POST_FINITE"
 );
 

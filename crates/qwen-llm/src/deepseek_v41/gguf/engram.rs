@@ -402,9 +402,9 @@ impl DiskEngram {
         Ok(opened)
     }
     /// Deduplicated, offset-sorted, multi-threaded aligned `F_NOCACHE` prefill
-    /// read path behind `QWEN_V41_ENGRAM_DIRECT_IO=1`. Delivers bitwise-identical
-    /// row bytes through the same codec while avoiding serial `F_RDADVISE`
-    /// stalls and UBC page-cache pollution.
+    /// read path behind `QWEN_V41_ENGRAM_DIRECT_IO` (default on; `=0` rollback).
+    /// Delivers bitwise-identical row bytes through the same codec while
+    /// avoiding serial `F_RDADVISE` stalls and UBC page-cache pollution.
     pub(super) fn decode_rows_direct_parallel(
         &self,
         layer: usize,
@@ -863,9 +863,10 @@ crate::env_flag!(
 
 crate::env_flag!(
     /// Read batched prefill Engram rows using per-chunk deduplication,
-    /// ascending offset ordering, multi-threaded aligned F_NOCACHE direct
-    /// reads, and parallel dequantization. Default off; set to 1 to enable.
-    default_off direct_parallel_io_enabled,
+    /// ascending offset ordering, dynamic 16-thread aligned F_NOCACHE direct
+    /// reads, and 8-thread parallel dequantization. Default on; set to 0 to
+    /// restore the serial F_RDADVISE + buffered pread path.
+    default_on direct_parallel_io_enabled,
     "QWEN_V41_ENGRAM_DIRECT_IO"
 );
 

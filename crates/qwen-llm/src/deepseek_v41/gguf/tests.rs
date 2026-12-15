@@ -955,15 +955,17 @@ fn engram_standard_codecs_gather_selected_rows_with_exact_strides() {
         assert!(weights.engram.decode_rows_direct_parallel(1, &[0]).is_err());
         #[cfg(feature = "perf-ablations")]
         {
-            let _guard = crate::env_flag::scope_bool("QWEN_V41_ENGRAM_DIRECT_IO", true);
-            let via_flag = weights.engram.decode_rows_batched(0, &many).unwrap();
-            assert!(
-                via_flag
-                    .iter()
-                    .zip(&batched)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "{dtype:?} direct via env_flag scope mismatch"
-            );
+            for enabled in [false, true] {
+                let _guard = crate::env_flag::scope_bool("QWEN_V41_ENGRAM_DIRECT_IO", enabled);
+                let via_flag = weights.engram.decode_rows_batched(0, &many).unwrap();
+                assert!(
+                    via_flag
+                        .iter()
+                        .zip(&batched)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{dtype:?} direct via env_flag scope (enabled={enabled}) mismatch"
+                );
+            }
         }
         weights.engram.advise_rows(0, &[0, 47, 48, u64::MAX]);
         assert_eq!(weights.engram.decode_advised_rows(0, &ids).unwrap(), actual);

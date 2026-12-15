@@ -109,8 +109,82 @@ inline void v41_iq_unit(device const uchar *b, uint ib, threadgroup half *dst) {
     }
 }
 
+// Bitwise-identical cheaper IQ decoders. The product `dl * mag` is exact in
+// F32, and round-to-nearest-even is sign-symmetric, so narrow the unsigned
+// product once and XOR the Half sign bit instead of doing a sign multiply.
+inline half4 v41_apply_sign4(half4 v, uint s) {
+    uint2 bits = as_type<uint2>(v);
+    bits ^= uint2(((s & 1u) << 15) | ((s & 2u) << 30),
+                  ((s & 4u) << 13) | ((s & 8u) << 28));
+    return as_type<half4>(bits);
+}
+
+template <int FORMAT>
+inline void v41_iq_unit_fast(device const uchar *b, uint ib, threadgroup half *dst) {
+    device const ushort *h = (device const ushort *)b;
+    float d = float(as_type<half>(h[0]));
+    uint aux0 = 0, aux1 = 0;
+    if (FORMAT == 0) {
+        aux0 = uint(h[1 + 4 * ib]) | (uint(h[2 + 4 * ib]) << 16);
+        aux1 = uint(h[3 + 4 * ib]) | (uint(h[4 + 4 * ib]) << 16);
+    }
+    for (uint l = 0; l < 4; ++l) {
+        ulong grid;
+        uint signs, scale;
+        if (FORMAT == 0) {
+            grid = iq2_xxs_grid[(aux0 >> (8 * l)) & 255];
+            signs = iq2_xxs_signs[(aux1 >> (7 * l)) & 127];
+            scale = aux1 >> 28;
+        } else if (FORMAT == 1) {
+            uint q = h[1 + 4 * ib + l];
+            grid = mv_iq2xs_grid[q & 511];
+            signs = qt_ksigns_iq2xs[q >> 9];
+            scale = (b[66 + ib] >> (4 * (l / 2))) & 15;
+        } else {
+            uint code = uint(b[2 + 4 * ib + l])
+                      | ((uint(b[66 + ib]) << (8 - 2 * l)) & 768);
+            grid = qt_iq2s_grid[code];
+            signs = b[34 + 4 * ib + l];
+            scale = (b[74 + ib] >> (4 * (l / 2))) & 15;
+        }
+        float dl = d * (0.5f + float(scale)) * 0.25f;
+        for (uint part = 0; part < 2; ++part) {
+            uint word = uint(grid >> (part * 32));
+            float4 mag = float4(as_type<uchar4>(word));
+            half4 value = half4(dl * mag);
+            uint s = (signs >> (4 * part)) & 15;
+            *(threadgroup half4 *)(dst + 8 * l + 4 * part) =
+                v41_apply_sign4(value, s);
+        }
+    }
+}
+
+inline half4 v41_iq3_value4(uint word, float dl, uint signs) {
+    float4 mag = float4(as_type<uchar4>(word));
+    return v41_apply_sign4(half4(dl * mag), signs);
+}
+
+inline void v41_dequantize_iq3_xxs_fast(device const uchar *blk_bytes, short il,
+                                        thread half4x4 &reg) {
+    const half d_h = *((device const half *)blk_bytes);
+    device const uchar *qs = blk_bytes + 2;
+    const uint ib32 = uint(il >> 1);
+    const uint ih = uint(il & 1);
+    device const uchar *q3 = qs + 8u * ib32;
+    device const ushort *gas = (device const ushort *)(qs + QT_QK_K / 4) + 2u * ib32;
+    const uint aux32 = uint(gas[0]) | (uint(gas[1]) << 16);
+    const float dl = float(d_h) * (0.5f + float(aux32 >> 28)) * 0.5f;
+    const uint s0 = uint(qt_ksigns_iq2xs[(aux32 >> (14u * ih)) & 127u]);
+    const uint s1 = uint(qt_ksigns_iq2xs[(aux32 >> (14u * ih + 7u)) & 127u]);
+    reg[0] = v41_iq3_value4(qt_iq3xxs_grid[q3[4u * ih + 0u]], dl, s0);
+    reg[1] = v41_iq3_value4(qt_iq3xxs_grid[q3[4u * ih + 1u]], dl, s0 >> 4);
+    reg[2] = v41_iq3_value4(qt_iq3xxs_grid[q3[4u * ih + 2u]], dl, s1);
+    reg[3] = v41_iq3_value4(qt_iq3xxs_grid[q3[4u * ih + 3u]], dl, s1 >> 4);
+}
+
 template <int FORMAT, int BYTES,
-          void (*DEQ)(device const uchar *, short, thread half4x4 &)>
+          void (*DEQ)(device const uchar *, short, thread half4x4 &),
+          bool FAST = false>
 kernel void v41_sorted_gu(constant uint4 &dims [[buffer(0)]],
                           device const uchar *gate [[buffer(1)]],
                           device const uchar *up [[buffer(2)]],
@@ -163,8 +237,13 @@ kernel void v41_sorted_gu(constant uint4 &dims [[buffer(0)]],
     for (ushort i = 0; i < c0.get_capacity(); ++i) { c0[i] = 0; c1[i] = 0; }
     for (uint k = 0; k < dims.x; k += KS) {
         if (FORMAT < 3) {
-            v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
-            v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
+            if (FAST) {
+                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
+                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
+            } else {
+                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
+                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
+            }
         } else {
             for (short j = 0; j < 4; ++j) {
                 half4x4 q;
@@ -226,9 +305,16 @@ V41_SORTED_GU(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
 V41_SORTED_GU(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
 V41_SORTED_GU(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
 V41_SORTED_GU(iq3_xxs, 3, QT_IQ3_XXS_BYTES, qt_dequantize_iq3_xxs)
+#define V41_SORTED_GU_FAST(suffix, FORMAT, BYTES, DEQ) \
+    template [[host_name("v41_sorted_gu_fast_" #suffix)]] kernel v41_sorted_gu_t v41_sorted_gu<FORMAT, BYTES, DEQ, true>;
+V41_SORTED_GU_FAST(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
+V41_SORTED_GU_FAST(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
+V41_SORTED_GU_FAST(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
+V41_SORTED_GU_FAST(iq3_xxs, 3, QT_IQ3_XXS_BYTES, v41_dequantize_iq3_xxs_fast)
 
 template <int FORMAT, int BYTES,
-          void (*DEQ)(device const uchar *, short, thread half4x4 &)>
+          void (*DEQ)(device const uchar *, short, thread half4x4 &),
+          bool FAST = false>
 kernel void v41_sorted_down(constant uint4 &dims [[buffer(0)]],
                           device const uchar *gate [[buffer(1)]],
                           device const half *x [[buffer(3)]],
@@ -278,8 +364,13 @@ kernel void v41_sorted_down(constant uint4 &dims [[buffer(0)]],
     for (ushort i = 0; i < c0.get_capacity(); ++i) { c0[i] = 0; c1[i] = 0; }
     for (uint k = 0; k < dims.x; k += KS) {
         if (FORMAT < 3) {
-            v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
-            v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
+            if (FAST) {
+                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
+                v41_iq_unit_fast<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
+            } else {
+                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32, wt + tid * WS);
+                v41_iq_unit<FORMAT>(w + (k / 256) * BYTES, (k % 256) / 32 + 1, wt + tid * WS + 32);
+            }
         } else {
             for (short j = 0; j < 4; ++j) {
                 half4x4 q;
@@ -320,3 +411,9 @@ V41_SORTED_DOWN(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
 V41_SORTED_DOWN(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
 V41_SORTED_DOWN(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
 V41_SORTED_DOWN(iq3_xxs, 3, QT_IQ3_XXS_BYTES, qt_dequantize_iq3_xxs)
+#define V41_SORTED_DOWN_FAST(suffix, FORMAT, BYTES, DEQ) \
+    template [[host_name("v41_sorted_down_fast_" #suffix)]] kernel v41_sorted_down_t v41_sorted_down<FORMAT, BYTES, DEQ, true>;
+V41_SORTED_DOWN_FAST(iq2_s, 2, QT_IQ2_S_BYTES, qt_dequantize_iq2_s)
+V41_SORTED_DOWN_FAST(iq2_xs, 1, QT_IQ2_XS_BYTES, qt_dequantize_iq2_xs)
+V41_SORTED_DOWN_FAST(iq2_xxs, 0, QT_IQ2_XXS_BYTES, qt_dequantize_iq2_xxs)
+V41_SORTED_DOWN_FAST(iq3_xxs, 3, QT_IQ3_XXS_BYTES, v41_dequantize_iq3_xxs_fast)

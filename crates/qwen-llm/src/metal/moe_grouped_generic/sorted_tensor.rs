@@ -8,6 +8,12 @@ use crate::metal::checks::{
     bad_shape, check_disjoint, check_expert_bank, check_physical, require_serial,
 };
 
+crate::env_flag!(
+    /// Use the bitwise-identical cheaper IQ decoders in the V4.1 sorted expert tiles; off keeps the incumbent decoder.
+    default_off iq_fast_decode_enabled,
+    "QWEN_V41_IQ_FAST_DECODE"
+);
+
 pub(crate) fn sorted_iq_supported(dtype: GgmlType) -> bool {
     matches!(
         dtype,
@@ -175,11 +181,16 @@ impl<'a> SortedExperts<'a> {
         )?;
         check_disjoint(KERNEL, inner, &[(packed, "packed"), (output, "output")])?;
         let suffix = |w: &MetalTensor| moe_grouped_generic_layout(w.dtype).unwrap().suffix;
+        let tag = if iq_fast_decode_enabled() {
+            "fast_"
+        } else {
+            ""
+        };
         let pipelines = [
             ctx.tensor_pipeline("v41_sorted_plan")?,
             ctx.tensor_pipeline("v41_sorted_pack")?,
-            ctx.tensor_pipeline(&format!("v41_sorted_gu_{}", suffix(banks[0])))?,
-            ctx.tensor_pipeline(&format!("v41_sorted_down_{}", suffix(banks[2])))?,
+            ctx.tensor_pipeline(&format!("v41_sorted_gu_{tag}{}", suffix(banks[0])))?,
+            ctx.tensor_pipeline(&format!("v41_sorted_down_{tag}{}", suffix(banks[2])))?,
         ];
         for p in &pipelines[2..] {
             if p.threadExecutionWidth() != 32

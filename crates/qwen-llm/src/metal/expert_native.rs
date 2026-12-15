@@ -97,7 +97,7 @@ fn iq2_spec() -> bool {
 
 crate::env_flag!(
     /// Use fixed-K, four-row native GEMVs for V4.1 singleton Q3_K and IQ3_XXS gate/up and Q3_K and MXFP4 down. The F32 reduction order stays the same.
-    default_off v41_mixed_decode_spec, "QWEN_V41_MIXED_DECODE_SPEC"
+    default_on v41_mixed_decode_spec, "QWEN_V41_MIXED_DECODE_SPEC"
 );
 
 #[cfg(test)]

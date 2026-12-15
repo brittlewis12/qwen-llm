@@ -2382,6 +2382,116 @@ kernel void kernel_deepseek_v41_attention_compress_rows(
     }
 }
 
+// Exact late-4K publication fusion. The pool, BF16 GEMV, key norm and
+// RoPE repeat the incumbent per-row expressions; only the compressor RMS
+// reduction below differs from compress_rows, to retain the per-row tree.
+kernel void kernel_deepseek_v41_attention_compress_rows_exact(
+    constant compress_rows_args &a [[buffer(0)]],
+    device const float *value [[buffer(1)]],
+    device const float *gate [[buffer(2)]],
+    device const float *comp_norm [[buffer(3)]],
+    device const ushort *wk [[buffer(4)]],
+    device const float *key_norm [[buffer(5)]],
+    device const float *freq [[buffer(6)]],
+    device float *out_latent [[buffer(7)]],
+    device float *out_key [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float lat[512];
+    threadgroup float key[128];
+    threadgroup float key_partials[256];
+    threadgroup float scratch[16];
+    uint base = a.row0 + group * a.ratio;
+    for (uint d = tid; d < 512; d += 256) {
+        float v = value[base * 512 + d];
+        if (a.ratio == 2) {
+            float v1 = value[(base + 1) * 512 + d];
+            float s0 = gate[base * 512 + d];
+            float s1 = gate[(base + 1) * 512 + d];
+            float m = max(s0, s1);
+            float e0 = exp(s0 - m), e1 = exp(s1 - m), den = e0 + e1;
+            v = v * (e0 / den) + v1 * (e1 / den);
+        }
+        lat[d] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Emulate the single-row RMS kernel's >=512-thread tree with 256
+    // threads: separate lane sums for coordinates 0..255 and 256..511,
+    // then the same first-simdgroup reduction of 16 partials and 16 zeros.
+    // The old bulk tree adds both coordinates per lane and sums eight
+    // partials serially, which changes F32 rounding.
+    float s0 = simd_sum(lat[tid] * lat[tid]);
+    float s1 = simd_sum(lat[tid + 256] * lat[tid + 256]);
+    if (lane == 0) { scratch[sg] = s0; scratch[sg + 8] = s1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = simd_sum(lane < 16 ? scratch[lane] : 0.0f);
+    float latent_scale = rsqrt(total / 512.0f + a.eps);
+    for (uint d = tid; d < 512; d += 256) lat[d] = (lat[d] * latent_scale) * comp_norm[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Match kernel_mat_vec_bf16_f32_tg at K512: its first 64 threads
+    // perform one dot8 each; the other two simdgroups contribute zero.
+    // Two simdgroups per key row retain those exact lane and sum trees.
+    for (uint out = sg / 2; out < 128; out += 4) {
+        uint c8 = (sg % 2) * 32 + lane, d = c8 * 8;
+        device const ushort *w = wk + (ulong)out * 512 + d;
+        float4 lo = float4(compress_rows_bf16(w[0]), compress_rows_bf16(w[1]),
+                           compress_rows_bf16(w[2]), compress_rows_bf16(w[3]));
+        float4 hi = float4(compress_rows_bf16(w[4]), compress_rows_bf16(w[5]),
+                           compress_rows_bf16(w[6]), compress_rows_bf16(w[7]));
+        float4 x0 = *(threadgroup float4 *)(lat + d);
+        float4 x1 = *(threadgroup float4 *)(lat + d + 4);
+        float s0 = 0.0f; s0 += dot(lo, x0) + dot(hi, x1);
+        float sum = simd_sum(s0 + 0.0f);
+        if (lane == 0) key_partials[2 * out + sg % 2] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128)
+        key[tid] = (key_partials[2 * tid] + key_partials[2 * tid + 1]) + (0.0f + 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) {
+        float v = key[tid];
+        float sumsq = simd_sum(v * v);
+        if (lane == 0) scratch[sg] = sumsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = scratch[0] + scratch[1] + scratch[2] + scratch[3];
+        scratch[0] = rsqrt(total / 128.0f + a.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) key[tid] = (key[tid] * scratch[0]) * key_norm[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint position = (a.group0 + group) * a.ratio;
+    device float *olat = out_latent + (ulong)(a.group0 + group) * 512;
+    device float *okey = out_key + (ulong)(a.group0 + group) * 128;
+    // Rotary coordinates have exactly one device-memory writer. A
+    // threadgroup-memory fence does not order a bulk device copy against
+    // another simdgroup's rotated stores to those same addresses.
+    uint lrope = 512 - 2 * a.pairs;
+    uint krope = 128 - 2 * a.pairs;
+    for (uint d = tid; d < lrope; d += 256) olat[d] = lat[d];
+    if (tid < krope) okey[tid] = key[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < a.pairs) {
+        uint off = lrope + 2 * tid;
+        float angle = float(position) * freq[tid];
+        float c = cos(angle), s = sin(angle);
+        float u = lat[off], w = lat[off + 1];
+        olat[off] = u * c - w * s;
+        olat[off + 1] = u * s + w * c;
+    }
+    if (tid < a.pairs) {
+        uint off = krope + 2 * tid;
+        float angle = float(position) * freq[tid];
+        float c = cos(angle), s = sin(angle);
+        float u = key[off], w = key[off + 1];
+        okey[off] = u * c - w * s;
+        okey[off + 1] = u * s + w * c;
+    }
+}
+
 kernel void kernel_deepseek_v41_attention_softmax_rows(
     constant uint4 &a [[buffer(0)]], constant uint4 &b [[buffer(1)]],
     device const uint *ids [[buffer(5)]], device const float *sink [[buffer(6)]],
